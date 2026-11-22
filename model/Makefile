@@ -192,7 +192,9 @@ tla-mutate:
 # no task can be destroyed. They are left to the unit and property tests
 # and the mutations, as 3, 6 and 19 are; a larger machine may run them.
 # On the laptop (23 GB, capped at 20) 31 ran out of memory in 209 s and 32
-# passed 16 GB in half an hour: a known limit (the owner, 2026-11-21).
+# passed 16 GB in half an hour: a known limit (the owner, 2026-11-21). On
+# pve1's joist-cbmc (26 GB) all three were killed at 25.9 GiB (31 after
+# 610 s, 32 and 33 after 37 minutes), none with a verdict.
 CBMC_OPS  ?= 0 1 2 4 5 7 8 9 10 11 12 13 14 15 16 17 18 20 21 22 23 24 25 26 27 28 29 30 34
 CBMC_JOBS ?= 1
 cbmc:
