@@ -290,7 +290,11 @@ implementation's, so *(changeable)*.
   the laptop (23 GB, capped at 20 GB), the owner's choice: op 31 ran out
   of memory in 209 s, op 32 passed 16 GB within half an hour, and the
   owner stopped them (2026-11-21): **31-33 are a known limit**, beside
-  Phase 5's 3, 6 and 19. Found on the way: a first op-31 result in
+  Phase 5's 3, 6 and 19. Then on `joist-cbmc`, a 26 GB container on pve1
+  (`docs/testbed.md`), at the owner's suggestion: all three killed by the
+  out-of-memory killer at 25.9 GiB, 31 in propositional reduction after
+  610 s, 32 and 33 still converting SSA after 37 minutes; none reached a
+  verdict (`/srv/joist/handoff/p6-cbmc-watch/findings.md`). Found on the way: a first op-31 result in
   216 s meant nothing, since my 4-word copy loop failed its unwinding
   assertion and CBMC cuts every path past one (the loop is unrolled now).
 
