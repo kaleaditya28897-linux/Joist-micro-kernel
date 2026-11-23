@@ -73,3 +73,5 @@ abi-region-map-perms-from-r8 @@ sys/abi.c @@ e = joist_region_map(k, cs, slot_ar
 # Phase 6 step 3 (0027): task_set_pager through the ABI.
 abi-pager-is-set-fault @@ sys/abi.c @@ e = joist_task_set_pager(k, cs, slot_arg(a0), slot_arg(a1), u32_arg(a2)); @@ e = joist_task_set_fault(k, cs, slot_arg(a0), slot_arg(a1), u32_arg(a2));
 abi-pager-flags-dropped @@ sys/abi.c @@ e = joist_task_set_pager(k, cs, slot_arg(a0), slot_arg(a1), u32_arg(a2)); @@ e = joist_task_set_pager(k, cs, slot_arg(a0), slot_arg(a1), 0);
+# Phase 6 step 5 (0033): cap_read's endpoint identity in R10.
+abi-ident-not-returned @@ sys/abi.c @@ : c.type == JOIST_OBJ_ENDPOINT ? joist_cap_ident(k, &c) @@ : c.type == JOIST_OBJ_ENDPOINT ? 0u

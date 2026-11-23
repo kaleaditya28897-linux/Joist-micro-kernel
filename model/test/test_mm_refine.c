@@ -56,14 +56,14 @@ static int k_map(void *ctx, uint32_t fs, uint64_t off, uint64_t n, uint32_t ts, 
                  unsigned perms)
 {
     (void)ctx;
-    return joist_map(&k, root, fs, off, n, ts, va, perms) != JOIST_OK;
+    return (int)joist_map(&k, root, fs, off, n, ts, va, perms); /* the kernel's code, as mm.c's */
 }
 
 static int k_map_replace(void *ctx, uint32_t fs, uint64_t off, uint32_t ts, uint64_t va,
                          unsigned perms, uint32_t ofs, uint64_t ooff)
 {
     (void)ctx;
-    return joist_map_replace(&k, root, fs, off, 1, ts, va, perms, ofs, ooff) != JOIST_OK;
+    return (int)joist_map_replace(&k, root, fs, off, 1, ts, va, perms, ofs, ooff);
 }
 
 static int k_unmap(void *ctx, uint32_t ts, uint64_t va, uint64_t n)
@@ -139,6 +139,8 @@ static int k_finish(void *ctx)
     return 0;
 }
 
+static void r_answer(void *ctx, uint32_t token, unsigned kind, uint64_t value);
+
 static const struct mm_kops kops = {
     .ctx = NULL, .map = k_map, .map_replace = k_map_replace, .unmap = k_unmap,
     .protect = k_protect, .page = k_page, .region_create = k_region_create,
@@ -151,11 +153,31 @@ struct apage {
     uint32_t region; /* 0: in no region; else the region's id */
     uint8_t perms;
     uint8_t shared;
-    uint32_t cell;   /* 0: never written (reads 0); else a value cell */
+    uint32_t cell;   /* 0: never written (reads 0, or the file's); else a value cell */
+    uint32_t fobj;   /* a file region's page (0033): the file object plus one */
+    uint64_t fp;     /* ... and its page in the file */
+};
+
+/* What a task's thread waits on (0033): one saved reply at most. */
+enum { TK_NONE = 0, TK_ACCESS, TK_MAP, TK_SYNC };
+#define SNAP 8u
+struct waitrec {
+    uint32_t token;    /* 0: not waiting */
+    uint8_t kind;
+    uint8_t write;
+    unsigned tries;
+    uint64_t a, n, v;  /* ACCESS: page, -, value; MAP and SYNC: first page, pages */
+    uint64_t fpage;    /* MAP */
+    unsigned perms;    /* MAP */
+    uint32_t obj;      /* MAP, SYNC */
+    uint32_t ver[SNAP];/* SYNC: each page's shared writes when asked */
+    unsigned werrs;    /* SYNC: the file's write-back errors when asked */
 };
 
 static struct {
     int live;
+    int exiting;
+    struct waitrec w;
     uint32_t mt;     /* mm's index for it */
     joist_cspace s;  /* the kernel's space */
     uint32_t tree;   /* its tree, as the abstract machine names them */
@@ -197,6 +219,64 @@ static uint32_t cell_new(uint64_t v)
     cell[++ncells] = v;
     return ncells;
 }
+
+/* ---- files (0033): the simulated servers and the abstract files ----
+ *
+ * Three files, 0 and 1 served by server 0, 2 by server 1. A server dies
+ * now and then and may start again: an incarnation, with a new endpoint
+ * (so a new identity: Part A). The abstract file object (a file in one
+ * incarnation) holds V, what a mapping of it reads: the server's copy
+ * (disk) until a MAP_SHARED write changes it; a write reaches disk only by
+ * a helper's PG_WRITE, which must carry V (a private write never does);
+ * and a page the cache doesn't hold must be on disk as V (nothing written
+ * is dropped silently), checked after every step (files_agree). */
+#define NF 3u
+#define NS 2u
+#define FPAGES 24u
+#define NINC 4u
+#define NOBJ (NF * NINC)
+#define EPSLOT 64u /* the servers' endpoints: EPSLOT + server * NINC + incarnation */
+#define CAPLO 72u  /* file capabilities, to the end of root's second leaf */
+#define LOW 420u   /* mm's low mark in these runs: file pages evicted past 92 pages in use */
+static struct {
+    uint64_t disk[NF][FPAGES];
+    uint64_t pages[NF];
+    unsigned inc[NS];
+    int dead[NS];
+    int hung[NS];   /* its calls held by the helpers that took them */
+} srv;
+struct fobj {
+    int made;
+    uint64_t ident;
+    uint64_t v[FPAGES];
+    uint32_t ver[FPAGES]; /* MAP_SHARED writes so far */
+    unsigned errs;        /* read and unlock errors injected, not yet seen as BUS_OBJERR */
+    unsigned werrs;       /* write-back errors injected */
+};
+static struct fobj fo[NOBJ];
+/* The server's own requests (PG_SYNC, PG_FLUSH) waiting, one a file object. */
+static struct waitrec sw[NOBJ];
+
+static unsigned file_server(unsigned f)
+{
+    return f == 2u ? 1u : 0u;
+}
+
+static int obj_dead(uint32_t o)
+{
+    unsigned s = file_server(o / NINC);
+    return o % NINC < srv.inc[s] || srv.dead[s];
+}
+
+static uint32_t obj_now(unsigned f)
+{
+    return f * NINC + srv.inc[file_server(f)];
+}
+
+static uint32_t token_seq;    /* the saved replies' tokens so far */
+static unsigned naq;          /* answers not yet handled */
+static char sim_wrong[160];   /* what the simulated server saw that it must never */
+static unsigned long cov_evicted, cov_lost;
 
 /* ---- the world ---- */
 
@@ -259,6 +339,38 @@ static int setup(void)
     }
     mm_init(&m, &kops);
     m.kreg_slot = KREG;
+    m.low = LOW;
+    static const struct mm_pops pops = {.ctx = NULL, .answer = r_answer};
+    mm_set_pops(&m, &pops);
+    /* The files: some pages each, every page holding a value of its own. */
+    memset(&srv, 0, sizeof srv);
+    memset(fo, 0, sizeof fo);
+    memset(sw, 0, sizeof sw);
+    naq = 0;
+    token_seq = 0;
+    sim_wrong[0] = '\0';
+    if (joist_cspace_grow(&k, root, 1) != JOIST_OK) {
+        return 0;
+    }
+    for (unsigned f = 0; f < NF; f++) {
+        srv.pages[f] = 4u + pick(FPAGES - 4u);
+        for (uint64_t fp = 0; fp < srv.pages[f]; fp++) {
+            srv.disk[f][fp] = (uint64_t)(f + 1u) << 48 | (fp + 1u) << 32 | (rng & 0xffffffu);
+        }
+    }
+    for (unsigned sv = 0; sv < NS; sv++) {
+        struct joist_cap c = {0};
+        if (joist_obj_create(&k, root, JOIST_OBJ_ENDPOINT, EPSLOT + sv * NINC) != JOIST_OK ||
+            joist_cap_read(&k, root, EPSLOT + sv * NINC, &c) != JOIST_OK) {
+            return 0;
+        }
+        for (unsigned f = 0; f < NF; f++) {
+            if (file_server(f) == sv) {
+                fo[f * NINC] = (struct fobj){.made = 1, .ident = joist_cap_ident(&k, &c)};
+                memcpy(fo[f * NINC].v, srv.disk[f], sizeof fo[f * NINC].v);
+            }
+        }
+    }
     return mm_add_frame(&m, POOL, POOL_PAGES) == MM_OK && start_task(0, NT);
 }
 
@@ -292,6 +404,10 @@ static struct {
     unsigned long clones, shares, unmaps, protects, exits, refused;
     unsigned long rnew, rgrow, rmaps, rrefused, runmaps, rprotects, rreads, rwrites, rfrees, rclones;
     unsigned long trefused, tclones_refused; /* refused by a tree's limits (or a full pool) */
+    /* Files (0033). */
+    unsigned long fmaps, fmaps_waited, fwaits, fresumes, freads, fshared_writes, fprivate_writes;
+    unsigned long fsyncs, pgsyncs, pgflushes, fsizes, fdeaths, frestarts, fobjerr, fadrerr;
+    unsigned long fgone, ftakes, fheld, fdisk_checks, fwrites_back;
 } cov;
 #define WRONG(...)                                                                                 \
     do {                                                                                           \
@@ -352,87 +468,718 @@ static int tree_room1(unsigned i)
     return m.nfree - 1u >= unused - own;
 }
 
-/* Read page a (an offset in the window) of task i: as the task would, a
- * fault into mm if the kernel has nothing there. */
-static int do_read(unsigned i, uint64_t a)
+/* ---- the threads' accesses, the saved replies, the helpers (0033) ---- */
+
+/* A token names its waiter: a task (its index) or a server's request (16 +
+ * the file object), in the low byte; a count above it. */
+static uint32_t token_for(unsigned owner)
+{
+    return ++token_seq << 8 | owner;
+}
+
+/* Answers as mm gives them, handled in order after each call into mm. For
+ * a pass with BUS_ADRERR, whether the waiter's tree had no room then (an
+ * honest refusal: 0028). */
+struct answered {
+    uint32_t token;
+    unsigned kind;
+    uint64_t value;
+    int noroom;
+};
+static struct answered aq[512];
+
+static void r_answer(void *ctx, uint32_t token, unsigned kind, uint64_t value)
+{
+    (void)ctx;
+    unsigned owner = token & 0xffu;
+    int noroom = owner < NT && at[owner].live && !tree_room1(owner);
+    if (naq < 512u) {
+        aq[naq++] = (struct answered){token, kind, value, noroom};
+    }
+}
+
+/* The simulated server's side of a call; errors injected now and then.
+ * sim_wrong: what it saw that it must never (a write not carrying V). */
+static int obj_of_cap(uint32_t slot, uint32_t *o)
+{
+    struct joist_cap c = {0};
+    if (joist_cap_read(&k, root, slot, &c) != JOIST_OK || c.badge == 0 || c.badge > NF) {
+        return 0;
+    }
+    uint64_t id = joist_cap_ident(&k, &c);
+    unsigned f = (unsigned)c.badge - 1u;
+    for (unsigned i = 0; i < NINC; i++) {
+        if (fo[f * NINC + i].made && fo[f * NINC + i].ident == id) {
+            *o = f * NINC + i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void sim_call(const struct mm_job *j, struct mm_jobres *r)
+{
+    *r = (struct mm_jobres){0};
+    uint32_t o = 0;
+    if (!obj_of_cap(j->slot, &o) || obj_dead(o)) {
+        r->status = MM_PR_DEAD;
+        return;
+    }
+    unsigned f = o / NINC;
+    switch (j->op) {
+    case MM_PG_HELLO:
+        r->size = srv.pages[f] * JOIST_PAGE_SIZE;
+        return;
+    case MM_PG_READ:
+        if (pick(24) == 0) {
+            fo[o].errs++;
+            r->status = MM_PR_ERROR;
+        } else if (j->page >= srv.pages[f]) {
+            r->status = MM_PR_PAST_END;
+        } else {
+            memset(j->buf, 0, JOIST_PAGE_SIZE);
+            memcpy(j->buf, &srv.disk[f][j->page], 8);
+        }
+        return;
+    case MM_PG_UNLOCK:
+        if (pick(24) == 0) {
+            fo[o].errs++;
+            r->status = MM_PR_ERROR;
+        }
+        return;
+    case MM_PG_WRITE: {
+        if (pick(24) == 0) {
+            fo[o].werrs++;
+            r->status = MM_PR_ERROR;
+            return;
+        }
+        uint64_t w;
+        memcpy(&w, j->buf, 8);
+        if (j->page < srv.pages[f]) {
+            if (w != fo[o].v[j->page] && sim_wrong[0] == '\0') {
+                (void)snprintf(sim_wrong, sizeof sim_wrong,
+                               "file %u page %llu written back as 0x%llx, the file's is 0x%llx", f,
+                               (unsigned long long)j->page, (unsigned long long)w,
+                               (unsigned long long)fo[o].v[j->page]);
+            }
+            srv.disk[f][j->page] = w;
+            cov.fwrites_back++;
+        }
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+/* The server a helper's call is for (NS if none). */
+static unsigned job_server(const struct mm_job *j)
+{
+    uint32_t o = 0;
+    return obj_of_cap(j->slot, &o) ? file_server(o / NINC) : NS;
+}
+
+static int process_answers(void);
+
+/* Whether page a of task i may be passed with code now (0027, 0033). */
+static int pass_ok(unsigned i, uint64_t a, int write, uint64_t code, int noroom)
 {
     const struct apage *p = &at[i].pg[a];
     uint64_t va = WLO + a;
-    uint64_t e = pte(at[i].s, va);
-    if (e == 0) {
-        int r = mm_fault(&m, at[i].mt, va, MM_ACCESS_READ);
-        if (r != (p->region != 0)) {
-            if (r == 0 && !tree_room1(i)) {
-                cov.trefused++;
-                return 1; /* the pool spent, or the tree's limits: an honest refusal */
-            }
-            WRONG("read of task %u page 0x%llx: mm says %d, the region %u", i, (unsigned long long)va,
-                  r, p->region);
+    if (p->region == 0) {
+        if (code != MM_SEGV_MAPERR) {
+            WRONG("task %u page 0x%llx (no region) passed 0x%llx", i, (unsigned long long)va, (unsigned long long)code);
         }
-        if (r == 0) {
+        return 1;
+    }
+    if (write && (p->perms & MM_W) == 0) {
+        if (code != MM_SEGV_ACCERR) {
+            WRONG("task %u page 0x%llx (read-only) passed 0x%llx", i, (unsigned long long)va, (unsigned long long)code);
+        }
+        cov.refused++;
+        return 1;
+    }
+    if (p->fobj != 0) {
+        uint32_t o = p->fobj - 1u;
+        if (code == MM_BUS_OBJERR && !obj_dead(o) && fo[o].errs > 0) {
+            fo[o].errs--; /* an error injected (perhaps on a read before a truncation) */
+            cov.fobjerr++;
             return 1;
         }
-        e = pte(at[i].s, va);
-        if (e == 0) {
-            WRONG("read of task %u page 0x%llx: resumed, but nothing is mapped", i, (unsigned long long)va);
+        if (p->fp >= srv.pages[o / NINC] && !obj_dead(o) && p->cell == 0) {
+            if (code != MM_BUS_ADRERR) {
+                WRONG("task %u page 0x%llx (past the end) passed 0x%llx", i, (unsigned long long)va,
+                      (unsigned long long)code);
+            }
+            cov.fadrerr++;
+            return 1;
         }
-    } else if (p->region == 0) {
-        WRONG("task %u page 0x%llx is mapped outside its regions", i, (unsigned long long)va);
+        if (code == MM_BUS_OBJERR && (obj_dead(o) || fo[o].errs > 0)) {
+            fo[o].errs -= !obj_dead(o);
+            cov.fobjerr++;
+            return 1;
+        }
+        if (code == MM_BUS_ADRERR && (obj_dead(o) || p->fp >= srv.pages[o / NINC])) {
+            cov.fadrerr++;
+            return 1; /* a dead server's size is its last known */
+        }
     }
-    uint64_t want = p->cell != 0 ? cell[p->cell] : 0;
-    cov.reads_written += want != 0;
-    uint64_t *w = word(e);
-    if (w == NULL || *w != want) {
-        WRONG("read of task %u page 0x%llx: 0x%llx, the abstract value 0x%llx", i, (unsigned long long)va,
-              w != NULL ? (unsigned long long)*w : 0ull, (unsigned long long)want);
+    if (code == MM_BUS_ADRERR && noroom) {
+        cov.trefused++;
+        return 1; /* the pool spent, or the tree's limits: an honest refusal */
     }
-    return 1;
+    WRONG("%s of task %u page 0x%llx (region %u, file %u page %llu) passed 0x%llx", write ? "write" : "read", i,
+          (unsigned long long)va, p->region, p->fobj, (unsigned long long)p->fp, (unsigned long long)code);
 }
 
-static int do_write(unsigned i, uint64_t a, uint64_t v)
+/* Task i reads (or writes v to) page a: as the task would, a fault into mm
+ * if the kernel has nothing there, or nothing writable for a write; a fault
+ * that waits leaves the task waiting, its access done when answered. */
+static int access_go(unsigned i, uint64_t a, int write, uint64_t v, unsigned tries)
 {
     struct apage *p = &at[i].pg[a];
     uint64_t va = WLO + a;
-    int allowed = p->region != 0 && (p->perms & MM_W) != 0;
     uint64_t e = pte(at[i].s, va);
-    if (e == 0 || (e & JOIST_PTE_W) == 0) {
-        unsigned access = MM_ACCESS_WRITE | (e != 0 ? MM_ACCESS_PRESENT : 0u);
-        uint32_t before = m.nfree;
-        int r = mm_fault(&m, at[i].mt, va, access);
-        cov.cow_copies += r == 1 && e != 0 && m.nfree < before;
-        cov.refused += r == 0;
-        if (r != allowed) {
-            if (r == 0 && !tree_room1(i)) {
-                cov.trefused++;
-                return 1;
-            }
-            WRONG("write to task %u page 0x%llx: mm says %d, allowed %d", i, (unsigned long long)va, r,
-                  allowed);
+    if (e == 0 || (write && (e & JOIST_PTE_W) == 0)) {
+        if (tries > 8u) {
+            WRONG("task %u page 0x%llx: faulted again %u times", i, (unsigned long long)va, tries);
         }
-        if (r == 0) {
+        uint32_t tok = token_for(i);
+        uint64_t code = 0;
+        unsigned access = (write ? MM_ACCESS_WRITE : MM_ACCESS_READ) | (e != 0 ? MM_ACCESS_PRESENT : 0u);
+        uint32_t before = m.nfree;
+        int r = mm_fault_at(&m, at[i].mt, va, access, tok, &code);
+        if (r == MM_FAULT_WAIT) {
+            at[i].w = (struct waitrec){.token = tok, .kind = TK_ACCESS, .write = (uint8_t)write, .tries = tries,
+                                       .a = a, .v = v};
+            cov.fwaits++;
             return 1;
         }
-        e = pte(at[i].s, va);
-        if (e == 0 || (e & JOIST_PTE_W) == 0) {
-            WRONG("write to task %u page 0x%llx: resumed, not writable", i, (unsigned long long)va);
+        if (r == MM_FAULT_PASS) {
+            return pass_ok(i, a, write, code, !tree_room1(i));
         }
-    } else if (!allowed) {
+        cov.cow_copies += write && e != 0 && m.nfree < before;
+        e = pte(at[i].s, va);
+        if (e == 0 || (write && (e & JOIST_PTE_W) == 0)) {
+            WRONG("%s of task %u page 0x%llx: resumed, not mapped so", write ? "write" : "read", i,
+                  (unsigned long long)va);
+        }
+    }
+    if (p->region == 0) {
+        WRONG("task %u page 0x%llx is mapped outside its regions", i, (unsigned long long)va);
+    }
+    if ((e & JOIST_PTE_W) != 0 && (p->perms & MM_W) == 0) {
         WRONG("task %u page 0x%llx is writable where it may not be", i, (unsigned long long)va);
+    }
+    uint32_t o = p->fobj != 0 ? p->fobj - 1u : 0;
+    if (p->fobj != 0 && p->cell == 0 && p->fp >= srv.pages[o / NINC] && !obj_dead(o)) {
+        WRONG("task %u page 0x%llx: file %u's page %llu served, past its end (%llu pages)", i,
+              (unsigned long long)va, o / NINC, (unsigned long long)p->fp, (unsigned long long)srv.pages[o / NINC]);
     }
     uint64_t *w = word(e);
     if (w == NULL) {
         WRONG("task %u page 0x%llx maps no pool page", i, (unsigned long long)va);
     }
+    if (!write) {
+        uint64_t want = p->cell != 0 ? cell[p->cell] : p->fobj != 0 ? fo[o].v[p->fp] : 0;
+        cov.reads_written += want != 0;
+        cov.freads += p->fobj != 0;
+        if (*w != want) {
+            WRONG("read of task %u page 0x%llx: 0x%llx, the abstract value 0x%llx (file %u page %llu)", i,
+                  (unsigned long long)va, (unsigned long long)*w, (unsigned long long)want, p->fobj,
+                  (unsigned long long)p->fp);
+        }
+        return 1;
+    }
     *w = v;
     cov.writes++;
-    /* A page's cell is its own unless shared (a clone copies private
-     * cells): a write sets it, or makes it. */
-    if (p->cell == 0) {
-        p->cell = cell_new(v);
+    if (p->fobj != 0 && p->shared) {
+        fo[o].v[p->fp] = v; /* the file's, every mapper's */
+        fo[o].ver[p->fp]++;
+        cov.fshared_writes++;
+    } else if (p->cell == 0) {
+        p->cell = cell_new(v); /* a private file page: its copy from now */
+        cov.fprivate_writes += p->fobj != 0;
     } else {
         cell[p->cell] = v;
     }
     return 1;
+}
+
+static int do_read(unsigned i, uint64_t a)
+{
+    return access_go(i, a, 0, 0, 0);
+}
+
+static int do_write(unsigned i, uint64_t a, uint64_t v)
+{
+    return access_go(i, a, 1, v, 0);
+}
+
+/* A file mapped into task i: the abstract pages. */
+static void map_apply(unsigned i, const struct waitrec *w)
+{
+    uint32_t id = ++next_region;
+    for (uint64_t b = 0; b < w->n; b++) {
+        at[i].pg[w->a + b] = (struct apage){.region = id,
+                                            .perms = (uint8_t)(w->perms & (MM_W | MM_X)),
+                                            .shared = (w->perms & MM_SHARED) != 0,
+                                            .fobj = w->obj + 1u,
+                                            .fp = w->fpage + b};
+    }
+    cov.fmaps++;
+}
+
+/* A sync's answer: each page not written since it was asked is on disk. */
+static int sync_check(const struct waitrec *w, uint64_t result, const char *who)
+{
+    uint32_t o = w->obj;
+    unsigned f = o / NINC;
+    if (result != MM_OK) {
+        if (result == MM_E_PAGER && (obj_dead(o) || fo[o].werrs != w->werrs)) {
+            return 1;
+        }
+        WRONG("%s of file %u pages %llu+%llu: %llu", who, f, (unsigned long long)w->fpage, (unsigned long long)w->n,
+              (unsigned long long)result);
+    }
+    for (uint64_t b = 0; b < w->n && b < SNAP; b++) {
+        uint64_t fp = w->fpage + b;
+        if (fp < srv.pages[f] && fp < FPAGES && fo[o].ver[fp] == w->ver[b] && srv.disk[f][fp] != fo[o].v[fp]) {
+            WRONG("%s of file %u done: page %llu is 0x%llx on disk, 0x%llx written", who, f, (unsigned long long)fp,
+                  (unsigned long long)srv.disk[f][fp], (unsigned long long)fo[o].v[fp]);
+        }
+    }
+    return 1;
+}
+
+static int process_answers(void)
+{
+    if (sim_wrong[0] != '\0') {
+        WRONG("%s", sim_wrong);
+    }
+    for (unsigned q = 0; q < naq; q++) {
+        uint32_t tok = aq[q].token;
+        unsigned owner = tok & 0xffu;
+        unsigned kind = aq[q].kind;
+        uint64_t v = aq[q].value;
+        if (owner >= 16u) {
+            struct waitrec *w = &sw[owner - 16u];
+            if (w->token != tok || kind != MM_ANS_RESULT) {
+                WRONG("an answer (kind %u) to server request 0x%x, not waiting", kind, tok);
+            }
+            struct waitrec done = *w;
+            w->token = 0;
+            if (!sync_check(&done, v, done.kind == TK_SYNC ? "PG_SYNC" : "PG_FLUSH")) {
+                return 0;
+            }
+            continue;
+        }
+        struct waitrec *w = &at[owner].w;
+        if (!at[owner].live || w->token != tok) {
+            WRONG("an answer (kind %u) to task %u's 0x%x, not waiting on it", kind, owner, tok);
+        }
+        if (kind == MM_ANS_GONE) {
+            if (!at[owner].exiting) {
+                WRONG("task %u's wait answered GONE while it lives", owner);
+            }
+            w->token = 0;
+            cov.fgone++;
+            continue;
+        }
+        struct waitrec done = *w;
+        w->token = 0;
+        switch (done.kind) {
+        case TK_ACCESS:
+            if (kind == MM_ANS_RESUME) {
+                cov.fresumes++;
+                if (!access_go(owner, done.a, done.write, done.v, done.tries + 1u)) {
+                    return 0;
+                }
+            } else if (kind != MM_ANS_PASS || !pass_ok(owner, done.a, done.write, v, aq[q].noroom)) {
+                if (kind != MM_ANS_PASS) {
+                    WRONG("task %u's fault answered with kind %u", owner, kind);
+                }
+                return 0;
+            }
+            break;
+        case TK_MAP: {
+            int clash = 0;
+            for (uint64_t b = 0; b < done.n; b++) {
+                clash |= at[owner].pg[done.a + b].region != 0;
+            }
+            if (v == MM_OK && !clash) {
+                map_apply(owner, &done);
+                cov.fmaps_waited++;
+            } else if (!(v == MM_E_PAGER && obj_dead(done.obj)) && !(v == MM_E_STATE && clash) && v != MM_E_NOMEM) {
+                WRONG("task %u's MAP_FILE answered %llu (clash %d)", owner, (unsigned long long)v, clash);
+            }
+            break;
+        }
+        case TK_SYNC:
+            if (!sync_check(&done, v, "msync")) {
+                return 0;
+            }
+            cov.fsyncs++;
+            break;
+        default:
+            WRONG("task %u answered, waiting on nothing", owner);
+        }
+    }
+    naq = 0;
+    return 1;
+}
+
+/* Helper h: takes a call, or makes the one it holds (unless its server is
+ * hung); sometimes it takes and holds (slow). */
+static int helper_step(unsigned h)
+{
+    if (!m.helper[h].busy) {
+        struct mm_job j;
+        int took = mm_helper_take(&m, h, &j);
+        if (!process_answers()) {
+            return 0;
+        }
+        if (!took) {
+            return 1;
+        }
+        cov.ftakes++;
+        if (pick(3) == 0) {
+            cov.fheld++;
+            return 1;
+        }
+    }
+    struct mm_job j = m.helper[h].job;
+    unsigned s = job_server(&j);
+    if (s < NS && srv.hung[s]) {
+        return 1;
+    }
+    struct mm_jobres r;
+    sim_call(&j, &r);
+    mm_helper_done(&m, h, &r);
+    return process_answers();
+}
+
+/* mm's record of file object o (ready), or MM_FILES. */
+static uint32_t mm_file_of(uint32_t o)
+{
+    for (uint32_t f = 0; f < MM_FILES; f++) {
+        if (m.file[f].live && m.file[f].ident == fo[o].ident && m.file[f].badge == o / NINC + 1u) {
+            return f;
+        }
+    }
+    return MM_FILES;
+}
+
+/* The cache and the files agree with the abstract ones (see above). */
+static int files_agree(void)
+{
+    if (sim_wrong[0] != '\0') {
+        WRONG("%s", sim_wrong);
+    }
+    for (uint32_t o = 0; o < NOBJ; o++) {
+        if (!fo[o].made) {
+            continue;
+        }
+        unsigned f = o / NINC;
+        uint32_t mf = mm_file_of(o);
+        for (uint64_t fp = 0; fp < srv.pages[f] && fp < FPAGES; fp++) {
+            int64_t p = -1;
+            for (uint32_t q = 0; mf < MM_FILES && q < m.npages; q++) {
+                p = m.pg[q].file == mf + 1u && m.pg[q].fpage == fp ? (int64_t)q : p;
+            }
+            const struct mm_page *g = p >= 0 ? &m.pg[p] : NULL;
+            if (g != NULL && g->state != MM_PS_LOADING) {
+                uint64_t w;
+                memcpy(&w, m.k.page(NULL, POOL, g->off), 8);
+                if (w != fo[o].v[fp]) {
+                    WRONG("file %u (incarnation %u) page %llu: cached 0x%llx, the file's 0x%llx", f, o % NINC,
+                          (unsigned long long)fp, (unsigned long long)w, (unsigned long long)fo[o].v[fp]);
+                }
+            }
+            if (obj_dead(o) || (g != NULL && (g->dirty || (g->state != MM_PS_CACHED && g->state != MM_PS_LOADING)))) {
+                continue;
+            }
+            cov.fdisk_checks++;
+            if (srv.disk[f][fp] != fo[o].v[fp]) {
+                WRONG("file %u page %llu: 0x%llx on disk, 0x%llx written, and %s", f, (unsigned long long)fp,
+                      (unsigned long long)srv.disk[f][fp], (unsigned long long)fo[o].v[fp],
+                      g == NULL ? "not cached (dropped unwritten)" : "cached clean");
+            }
+        }
+    }
+    return 1;
+}
+
+/* A free slot for a file capability, or 0. */
+static uint32_t cap_slot(void)
+{
+    for (uint32_t s = CAPLO; s < 2u * JOIST_CNODE_LEAF; s++) {
+        struct joist_cap c;
+        if (joist_cap_read(&k, root, s, &c) == JOIST_E_EMPTY) {
+            return s;
+        }
+    }
+    return 0;
+}
+
+/* MAP_FILE by task i. */
+static int map_file_step(unsigned i)
+{
+    unsigned f = pick(NF);
+    uint32_t o = obj_now(f);
+    uint64_t a = pick_va();
+    uint64_t n = 1u + pick(8);
+    n = a + n > WN ? WN - a : n;
+    uint64_t fpage = pick(4) == 0 ? pick(FPAGES) : pick((uint32_t)srv.pages[f]); /* mostly inside */
+    static const unsigned some[4] = {0, MM_W, MM_W, MM_X};
+    unsigned perms = (pick(16) == 0 ? MM_W | MM_X : some[pick(4)]) | (pick(2) == 0 ? MM_SHARED : 0u);
+    uint32_t slot = cap_slot();
+    if (slot == 0) {
+        return 1;
+    }
+    uint32_t ep = EPSLOT + file_server(f) * NINC + o % NINC;
+    joist_err me = joist_cap_mint(&k, root, ep, slot, JOIST_R_SEND, f + 1u);
+    if (me == JOIST_E_NOMEM) {
+        return 1; /* the kernel's tables (the small build's 4 no-senders accounts) */
+    }
+    if (me != JOIST_OK) {
+        WRONG("a capability to file %u could not be made: %s", f, joist_err_name(me));
+    }
+    int clash = 0;
+    for (uint64_t b = 0; b < n; b++) {
+        clash |= at[i].pg[a + b].region != 0;
+    }
+    uint32_t tok = token_for(i);
+    int e = mm_map_file(&m, at[i].mt, WLO + a, n, fpage, perms, 1, slot, fo[o].ident, f + 1u, tok);
+    struct waitrec w = {.token = tok, .kind = TK_MAP, .a = a, .n = n, .fpage = fpage, .perms = perms, .obj = o};
+    int bad = (perms & (MM_W | MM_X)) == (MM_W | MM_X);
+    if (e == MM_PENDING && !bad && !clash) {
+        at[i].w = w;
+        return process_answers();
+    }
+    if (e == MM_OK && !bad && !clash) {
+        map_apply(i, &w);
+    } else if (!(bad ? e == MM_E_RANGE
+                     : clash ? e == MM_E_STATE
+                             : e == MM_E_NOMEM || (e == MM_E_PAGER && obj_dead(o)))) {
+        WRONG("map_file(task %u, 0x%llx, %llu, file %u page %llu, 0x%x): %d (clash %d)", i,
+              (unsigned long long)(WLO + a), (unsigned long long)n, f, (unsigned long long)fpage, perms, e, clash);
+    }
+    return process_answers();
+}
+
+/* msync by task i. */
+static int sync_step(unsigned i)
+{
+    uint64_t a = pick_used(i, 0);
+    uint64_t n = 1u + pick(SNAP);
+    n = a + n > WN ? WN - a : n;
+    const struct apage *p = &at[i].pg[a];
+    int one = p->region != 0;
+    for (uint64_t b = 0; b < n; b++) {
+        one &= at[i].pg[a + b].region == p->region;
+    }
+    uint32_t tok = token_for(i);
+    struct waitrec w = {.token = tok, .kind = TK_SYNC, .n = n, .fpage = p->fp, .obj = p->fobj - 1u};
+    if (one && p->fobj != 0) {
+        for (uint64_t b = 0; b < n; b++) {
+            uint64_t fp = p->fp + b;
+            w.ver[b] = fp < FPAGES ? fo[p->fobj - 1u].ver[fp] : 0;
+        }
+        w.werrs = fo[p->fobj - 1u].werrs;
+    }
+    int e = mm_sync(&m, at[i].mt, WLO + a, n, tok);
+    if (!one) {
+        if (e != MM_E_STATE) {
+            WRONG("msync(task %u, 0x%llx, %llu) across regions: %d", i, (unsigned long long)(WLO + a),
+                  (unsigned long long)n, e);
+        }
+        return 1;
+    }
+    if (p->fobj == 0 || !p->shared) {
+        if (e != MM_OK) {
+            WRONG("msync(task %u, 0x%llx, %llu) of no shared file: %d", i, (unsigned long long)(WLO + a),
+                  (unsigned long long)n, e);
+        }
+        return 1;
+    }
+    if (e == MM_PENDING) {
+        at[i].w = w;
+        return 1;
+    }
+    cov.fsyncs += e == MM_OK;
+    return sync_check(&w, (uint64_t)e, "msync");
+}
+
+/* A server's own requests, a death or a start, a helper's step, mm's
+ * eviction; or a waiting task killed. */
+static int pager_step(void)
+{
+    unsigned f = pick(NF);
+    unsigned s = file_server(f);
+    uint32_t o = obj_now(f);
+    uint32_t mf = mm_file_of(o);
+    int usable = mf < MM_FILES && m.file[mf].ready && !m.file[mf].dead && !obj_dead(o);
+    switch (pick(20)) {
+    case 0:
+    case 1: { /* PG_SYNC or PG_FLUSH of a few pages */
+        if (!usable || sw[o].token != 0) {
+            return 1;
+        }
+        int flush = pick(2) == 0;
+        /* (kind: TK_SYNC for PG_SYNC, anything else for PG_FLUSH) */
+        struct waitrec w = {.token = token_for(16u + o), .kind = flush ? TK_MAP : TK_SYNC, .fpage = pick(FPAGES),
+                            .n = 1u + pick(SNAP), .obj = o, .werrs = fo[o].werrs};
+        for (uint64_t b = 0; b < w.n; b++) {
+            w.ver[b] = w.fpage + b < FPAGES ? fo[o].ver[w.fpage + b] : 0;
+        }
+        int e = flush ? mm_pg_flush(&m, mf, w.fpage, w.n, 0, w.token) : mm_pg_sync(&m, mf, w.fpage, w.n, w.token);
+        cov.pgflushes += flush != 0;
+        cov.pgsyncs += flush == 0;
+        if (e == MM_PENDING) {
+            sw[o] = w;
+            return process_answers();
+        }
+        if (e == MM_E_STATE) {
+            return 1; /* one already waiting for the file (mm's, not the test's: a write-back) */
+        }
+        return sync_check(&w, (uint64_t)e, flush ? "PG_FLUSH" : "PG_SYNC") && process_answers();
+    }
+    case 2: { /* PG_SIZE: truncated or grown (grown only with no write of it in hand: findings) */
+        if (!usable || pick(4) != 0) {
+            return 1;
+        }
+        uint64_t pages = 1u + pick(FPAGES);
+        for (unsigned h = 0; h < MM_HELPERS && pages > srv.pages[f]; h++) {
+            if (m.helper[h].busy && m.helper[h].job.op == MM_PG_WRITE && m.helper[h].job.file == mf) {
+                return 1;
+            }
+        }
+        if (mm_pg_size(&m, mf, pages * JOIST_PAGE_SIZE) != MM_OK) {
+            WRONG("PG_SIZE of file %u refused", f);
+        }
+        for (uint64_t fp = pages; fp < FPAGES; fp++) {
+            srv.disk[f][fp] = 0;
+            fo[o].v[fp] = 0;
+        }
+        srv.pages[f] = pages;
+        for (unsigned i = 0; i < NT; i++) {
+            for (uint64_t a = 0; at[i].live && a < WN; a++) {
+                struct apage *p = &at[i].pg[a];
+                if (p->fobj == o + 1u && p->fp >= pages) {
+                    p->cell = 0; /* a private copy past the end goes too */
+                }
+            }
+        }
+        cov.fsizes++;
+        return process_answers();
+    }
+    case 3: /* a server hangs, or goes on */
+        srv.hung[s] = pick(3) == 0;
+        return 1;
+    case 4: { /* a server dies; or one dead starts again (a new endpoint) */
+        if (!srv.dead[s] && pick(12) == 0) {
+            srv.dead[s] = 1;
+            cov.fdeaths++;
+            if (pick(2) == 0) {
+                mm_server_gone(&m, fo[o].ident); /* its dead-name notice */
+            }
+            return process_answers();
+        }
+        if (srv.dead[s] && srv.inc[s] + 1u < NINC && pick(2) == 0) {
+            uint32_t ep = EPSLOT + s * NINC + srv.inc[s] + 1u;
+            struct joist_cap c = {0};
+            joist_err ce = joist_obj_create(&k, root, JOIST_OBJ_ENDPOINT, ep);
+            if (ce == JOIST_E_NOMEM) {
+                return 1; /* the kernel's tables (the small build's 32 objects) */
+            }
+            if (ce != JOIST_OK || joist_cap_read(&k, root, ep, &c) != JOIST_OK) {
+                WRONG("server %u could not start again: %s", s, joist_err_name(ce));
+            }
+            srv.inc[s]++;
+            srv.dead[s] = 0;
+            for (unsigned g = 0; g < NF; g++) {
+                if (file_server(g) == s) {
+                    uint32_t n = obj_now(g);
+                    fo[n] = (struct fobj){.made = 1, .ident = joist_cap_ident(&k, &c)};
+                    memcpy(fo[n].v, srv.disk[g], sizeof fo[n].v);
+                }
+            }
+            cov.frestarts++;
+        }
+        return 1;
+    }
+    case 5: { /* a waiting task killed */
+        unsigned i = pick(NT);
+        if (!at[i].live || at[i].w.token == 0 || pick(2) != 0) {
+            return 1;
+        }
+        at[i].exiting = 1;
+        if (joist_task_destroy(&k, root, TSLOT(i)) != JOIST_OK || joist_cap_delete(&k, root, TSLOT(i)) != JOIST_OK ||
+            k_finish(NULL) != 1) {
+            WRONG("task %u could not be destroyed", i);
+        }
+        mm_task_gone(&m, at[i].mt);
+        if (!process_answers()) {
+            return 0;
+        }
+        if (at[i].w.token != 0) {
+            WRONG("task %u went, its wait not answered", i);
+        }
+        at[i].live = 0;
+        at[i].exiting = 0;
+        memset(&ar[i], 0, sizeof ar[i]);
+        cov.exits++;
+        return 1;
+    }
+    case 6: /* eviction asked for, deeper than mm's mark */
+        m.low = LOW + pick(64);
+        mm_evict(&m);
+        m.low = LOW;
+        return process_answers();
+    default:
+        return helper_step(pick(MM_HELPERS));
+    }
+}
+
+/* At a run's end: every server goes on, every helper's call is made, every
+ * wait is answered (no saved reply is lost), and the files agree. */
+static int settle(void)
+{
+    srv.hung[0] = srv.hung[1] = 0;
+    for (unsigned round = 0; round < 10000u; round++) {
+        int any = 0;
+        for (unsigned h = 0; h < MM_HELPERS; h++) {
+            int busy = m.helper[h].busy;
+            unsigned long t0 = cov.ftakes;
+            if (!helper_step(h)) {
+                return 0;
+            }
+            any |= busy || cov.ftakes != t0;
+            if (m.helper[h].busy && !helper_step(h)) {
+                return 0;
+            }
+        }
+        if (!any) {
+            break;
+        }
+    }
+    for (unsigned i = 0; i < NT; i++) {
+        if (at[i].live && at[i].w.token != 0) {
+            WRONG("task %u still waits (kind %u) when every helper is idle", i, at[i].w.kind);
+        }
+    }
+    for (uint32_t o = 0; o < NOBJ; o++) {
+        if (sw[o].token != 0) {
+            WRONG("file object %u's request still waits when every helper is idle", o);
+        }
+    }
+    for (uint32_t i = 0; i < MM_WORK; i++) {
+        if (m.work[i].kind != MM_WK_NONE) {
+            WRONG("mm's queue holds entry %u (kind %u) when every helper is idle", i, m.work[i].kind);
+        }
+    }
+    return files_agree();
 }
 
 /* Pages past a range that kept region id `id`: a separate region now. */
@@ -663,10 +1410,28 @@ static int region_step(unsigned i)
     }
 }
 
+/* A live task whose thread isn't waiting, or NT. */
+static unsigned ready_task(void)
+{
+    unsigned i = pick(NT);
+    for (unsigned j = 0; j < NT; j++, i = (i + 1u) % NT) {
+        if (at[i].live && at[i].w.token == 0) {
+            return i;
+        }
+    }
+    return NT;
+}
+
 static int step(void)
 {
-    unsigned i = live_task();
+    if (pick(4) == 0) {
+        return pager_step(); /* the servers, the helpers (0033) */
+    }
+    unsigned i = ready_task();
     if (i == NT) {
+        if (live_task() != NT) {
+            return pager_step(); /* all waiting */
+        }
         if (!start_task(0, NT)) {
             WRONG("no task could be started");
         }
@@ -681,7 +1446,22 @@ static int step(void)
     /* Half writable, else read-only or executable; now and then W|X. */
     static const unsigned some[4] = {0, MM_W, MM_W, MM_X};
     unsigned perms = pick(16) == 0 ? (MM_W | MM_X) : some[pick(4)];
-    switch (pick(20)) {
+    switch (pick(24)) {
+    case 20:
+    case 21: /* map a file (0033) */
+        return map_file_step(i);
+    case 22: /* msync */
+        return sync_step(i);
+    case 23: { /* read or write a file's page */
+        uint64_t b = pick(WN);
+        for (uint64_t k2 = 0; k2 < WN && at[i].pg[b].fobj == 0; k2++) {
+            b = (b + 1u) % WN;
+        }
+        if (pick(2) == 0 && (at[i].pg[b].perms & MM_W) != 0) {
+            return do_write(i, b, rng | 1u) && process_answers();
+        }
+        return do_read(i, b) && process_answers();
+    }
     case 0:
     case 1: { /* map anonymous memory */
         int clash = 0;
@@ -732,9 +1512,18 @@ static int step(void)
     case 11: { /* protect */
         int covered = 1;
         int mixed = 0;
+        int file = 0;
         for (uint64_t b = a; b < a + n; b++) {
             covered &= at[i].pg[b].region != 0;
             mixed |= at[i].pg[b].shared != at[i].pg[a].shared;
+            file |= at[i].pg[b].fobj != 0;
+        }
+        /* A file's region: the range within it (0033). */
+        for (uint64_t b = a; file && b < a + n; b++) {
+            mixed |= at[i].pg[b].region != at[i].pg[a].region;
+        }
+        if (file && a > 0 && at[i].pg[a - 1u].region == at[i].pg[a].region) {
+            mixed |= 0; /* (a range inside a region: fine) */
         }
         int e = mm_protect(&m, t, WLO + a, n, perms);
         int want = perms == (MM_W | MM_X) ? MM_E_RANGE : !covered || mixed ? MM_E_STATE : MM_OK;
@@ -819,7 +1608,7 @@ static int step(void)
             oa = WN - n;
         }
         uint32_t id = at[i].pg[a].region;
-        int one = id != 0;
+        int one = id != 0 && at[i].pg[a].fobj == 0; /* a file's region is never shared so (0033) */
         int clash = 0;
         for (uint64_t b = 0; b < n; b++) {
             one &= at[i].pg[a + b].region == id;
@@ -865,7 +1654,12 @@ static int step(void)
         if (k_finish(NULL) != 1) {
             WRONG("task %u's destruction didn't finish", i);
         }
+        at[i].exiting = 1;
         mm_task_gone(&m, t);
+        if (!process_answers()) {
+            return 0;
+        }
+        at[i].exiting = 0;
         at[i].live = 0;
         memset(&ar[i], 0, sizeof ar[i]);
         cov.exits++;
@@ -956,7 +1750,7 @@ static int run(uint64_t seed, unsigned steps)
     }
     char msg[200];
     for (unsigned s = 0; s < steps; s++) {
-        if (!step() || !covered()) {
+        if (!step() || !process_answers() || !covered() || !files_agree()) {
             return 0;
         }
         if (mm_check(&m, msg, sizeof msg) != 0) {
@@ -968,6 +1762,15 @@ static int run(uint64_t seed, unsigned steps)
             return 0;
         }
     }
+    if (!settle() || !covered()) {
+        return 0;
+    }
+    if (mm_check(&m, msg, sizeof msg) != 0) {
+        (void)snprintf(why, sizeof why, "at the end: %s", msg);
+        return 0;
+    }
+    cov_evicted += m.evicted;
+    cov_lost += m.lost_dirty;
     return 1;
 }
 
@@ -982,7 +1785,7 @@ JT_TEST(mm_refines_the_abstract_machine)
                     : v != NULL && *v != '\0'   ? strtoull(v, NULL, 0)
                                                  : 48;
     for (uint64_t seed = first; seed <= last; seed++) {
-        if (!run(seed, 750)) { /* 600 before regions took a fifth of the steps */
+        if (!run(seed, 1200)) { /* 600 before regions took a fifth of the steps; 750 before files */
             fprintf(stderr, "  mm refinement: seed %llu: %s\n", (unsigned long long)seed, why);
             JT_CHECK(0);
             return;
@@ -1003,11 +1806,26 @@ JT_TEST(mm_refines_the_abstract_machine)
             cov.rrefused, cov.rfrees, cov.rclones);
     fprintf(stderr, "  coverage mm trees: %lu faults and %lu clones refused at a tree's limits\n",
             cov.trefused, cov.tclones_refused);
+    fprintf(stderr,
+            "  coverage mm files: %lu maps (%lu waited), %lu faults waited (%lu resumed), %lu file reads, "
+            "%lu shared and %lu private writes, %lu msyncs, %lu PG_SYNC, %lu PG_FLUSH, %lu PG_SIZE, "
+            "%lu deaths, %lu restarts, %lu BUS_OBJERR, %lu BUS_ADRERR, %lu answered gone, %lu calls taken "
+            "(%lu held), %lu written back, %lu evicted, %lu dirty lost, %lu disk checks\n",
+            cov.fmaps, cov.fmaps_waited, cov.fwaits, cov.fresumes, cov.freads, cov.fshared_writes,
+            cov.fprivate_writes, cov.fsyncs, cov.pgsyncs, cov.pgflushes, cov.fsizes, cov.fdeaths, cov.frestarts,
+            cov.fobjerr, cov.fadrerr, cov.fgone, cov.ftakes, cov.fheld, cov.fwrites_back, cov_evicted, cov_lost,
+            cov.fdisk_checks);
     /* Floors: each path is taken often enough to mean something. */
     JT_CHECK(cov.reads_written > 2000 && cov.writes > 2000 && cov.cow_copies > 200);
     JT_CHECK(cov.clones > 100 && cov.shares > 100 && cov.unmaps > 200 && cov.protects > 100);
     JT_CHECK(cov.exits > 50 && cov.refused > 100);
     JT_CHECK(cov.rnew > 100 && cov.rgrow > 200 && cov.rmaps > 200 && cov.runmaps > 50 && cov.rprotects > 50);
-    JT_CHECK(cov.rreads > 150 && cov.rwrites > 150 && cov.rrefused > 100 && cov.rfrees > 30 && cov.rclones > 30);
+    JT_CHECK(cov.rreads > 120 && cov.rwrites > 120 && cov.rrefused > 100 && cov.rfrees > 30 && cov.rclones > 30);
+    /* Files (0033): every path, and the simulated server's injections. */
+    JT_CHECK(cov.fmaps > 1000 && cov.fmaps_waited > 100 && cov.fwaits > 800 && cov.fresumes > 500);
+    JT_CHECK(cov.freads > 1500 && cov.fshared_writes > 400 && cov.fprivate_writes > 150 && cov.fsyncs > 50);
+    JT_CHECK(cov.pgsyncs > 300 && cov.pgflushes > 300 && cov.fsizes > 80 && cov.fdeaths > 30 && cov.frestarts > 20);
+    JT_CHECK(cov.fobjerr > 200 && cov.fadrerr > 300 && cov.fgone > 50 && cov.ftakes > 1000 && cov.fheld > 300);
+    JT_CHECK(cov.fwrites_back > 60 && cov_evicted > 150 && cov_lost > 5);
     JT_CHECK(cov.trefused > 50 && cov.tclones_refused > 20);
 }

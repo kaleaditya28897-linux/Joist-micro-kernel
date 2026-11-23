@@ -117,14 +117,24 @@ static int task_map_replace(struct mm *m, uint32_t t, uint32_t frame_slot, uint6
     return e;
 }
 
-/* Page p no longer charged to its tree. */
+/* Page p no longer charged to its tree (or to mm's own count). */
 static void page_uncharge(struct mm *m, uint32_t p)
 {
+    if (m->pg[p].tree == MM_TREE_MM) {
+        m->pg[p].tree = 0;
+        m->own--;
+        return;
+    }
     uint32_t r = m->pg[p].tree - 1u;
     m->pg[p].tree = 0;
     m->tree[r].pages--;
     tree_drop(m, r);
 }
+
+static void cache_unmapped(struct mm *m, uint32_t p);
+static void answer(struct mm *m, uint32_t token, unsigned kind, uint64_t value);
+static void work_free(struct mm *m, uint32_t i);
+static void files_tidy(struct mm *m);
 
 /* A free page, zeroed, with one reference, charged to tree r; -1 if none
  * is left, or r may not take it. */
@@ -146,7 +156,11 @@ static int64_t page_new(struct mm *m, uint32_t r)
 
 static void page_unref(struct mm *m, uint32_t p)
 {
-    if (--m->pg[p].refs == 0) {
+    if (--m->pg[p].refs == 0 && m->pg[p].file != 0) {
+        cache_unmapped(m, p); /* a cached page stays, unless its server is dead and it is dirty */
+        return;
+    }
+    if (m->pg[p].refs == 0) {
         page_uncharge(m, p);
         m->pg[p].next = m->free;
         m->free = p + 1u;
@@ -267,8 +281,8 @@ static int64_t run_take(struct mm *m, uint32_t n, uint32_t i, uint32_t r)
 {
     uint32_t len = 0;
     for (uint32_t p = 0; p < m->npages; p++) {
-        if (m->pg[p].refs != 0 || m->pg[p].kreg != 0) {
-            len = 0;
+        if (m->pg[p].refs != 0 || m->pg[p].kreg != 0 || m->pg[p].file != 0) {
+            len = 0; /* in use (a cached page with no mapper too: 0033) */
             continue;
         }
         len = len != 0 && m->pg[p].frame == m->pg[p - 1u].frame ? len + 1u : 1u;
@@ -389,6 +403,13 @@ void mm_init(struct mm *m, const struct mm_kops *k)
 {
     memset(m, 0, sizeof *m);
     m->k = *k;
+    m->low = MM_LOW;
+    m->fresh = MM_FRESH;
+}
+
+void mm_set_pops(struct mm *m, const struct mm_pops *p)
+{
+    m->pops = *p;
 }
 
 int mm_add_frame(struct mm *m, uint32_t frame_slot, uint64_t npages)
@@ -481,6 +502,21 @@ void mm_task_gone(struct mm *m, uint32_t t)
         return;
     }
     struct mm_task *tk = &m->task[t];
+    /* Its threads' waiting faults and requests (0033): answered into
+     * nothing; one in a helper's hands is let go when the call ends (a page
+     * it brings stays cached). */
+    for (uint32_t i = 0; i < MM_WORK; i++) {
+        struct mm_work *w = &m->work[i];
+        if ((w->kind == MM_WK_FAULT || w->kind == MM_WK_MAP || w->kind == MM_WK_SYNC) && w->task == t &&
+            !w->gone) {
+            answer(m, w->token, MM_ANS_GONE, 0);
+            if (w->busy) {
+                w->gone = 1;
+            } else {
+                work_free(m, i);
+            }
+        }
+    }
     /* Its space is gone with its tables: only mm's records are left. */
     for (uint32_t i = tk->nmap; i-- > 0;) {
         page_unref(m, tk->map[i].page); /* the last first: see mm_unmap */
@@ -504,7 +540,19 @@ void mm_task_gone(struct mm *m, uint32_t t)
     m->tree[r].tables -= (uint64_t)tk->ngrow * MM_TABLE_GROW;
     memset(tk, 0, sizeof *tk);
     m->tree[r].tasks--;
+    if (m->tree[r].tasks == 0) {
+        /* Its tree's last task: the cached pages charged to it are mm's
+         * own from now (0033), whoever maps them. */
+        for (uint32_t p = 0; p < m->npages; p++) {
+            if (m->pg[p].file != 0 && m->pg[p].tree == r + 1u) {
+                m->pg[p].tree = MM_TREE_MM;
+                m->tree[r].pages--;
+                m->own++;
+            }
+        }
+    }
     tree_drop(m, r);
+    files_tidy(m);
 }
 
 /* ---- requests ---- */
@@ -563,8 +611,13 @@ static int regions_cut(struct mm_task *tk, uint64_t va, uint64_t n)
         } else if (r->va < va && va + n < end) {
             for (unsigned j = 0; j < MM_REGIONS; j++) {
                 if (tk->reg[j].n == 0) {
-                    tk->reg[j] = (struct mm_region){
-                        .va = va + n, .n = end - (va + n), .perms = r->perms, .shared = r->shared};
+                    tk->reg[j] = (struct mm_region){.va = va + n,
+                                                    .n = end - (va + n),
+                                                    .foff = r->file != 0 ? r->foff + (va + n - r->va) : 0,
+                                                    .perms = r->perms,
+                                                    .file = r->file,
+                                                    .shared = r->shared,
+                                                    .fwrite = r->fwrite};
                     break;
                 }
             }
@@ -573,6 +626,7 @@ static int regions_cut(struct mm_task *tk, uint64_t va, uint64_t n)
             r->n = va - r->va; /* its tail */
         } else {
             r->n = end - (va + n); /* its head */
+            r->foff += r->file != 0 ? va + n - r->va : 0;
             r->va = va + n;
         }
     }
@@ -595,7 +649,9 @@ int mm_unmap(struct mm *m, uint32_t t, uint64_t va, uint64_t n)
     if (e != MM_OK) {
         return e;
     }
-    return unmap_pages(m, tk, va, n);
+    e = unmap_pages(m, tk, va, n);
+    files_tidy(m); /* a dead server's file no region maps any more */
+    return e;
 }
 
 /* The kernel's mappings of task tk's pages in [va, va + n) removed, a
@@ -641,10 +697,17 @@ static int unmap_pages(struct mm *m, struct mm_task *tk, uint64_t va, uint64_t n
 }
 
 /* The permissions page p takes in a region with perms: in a private
- * region, no write while COW-shared (it is copied on the first write). */
+ * region, no write while COW-shared (it is copied on the first write). A
+ * file's page (0033): never writable in a private region (a write copies
+ * it); in a MAP_SHARED one, only while dirty (the first write after it is
+ * clean is a PG_UNLOCK) and not in a helper's hands. */
 static unsigned page_perms(const struct mm *m, uint32_t p, unsigned perms, int shared)
 {
-    return !shared && m->pg[p].refs > 1u ? perms & ~MM_W : perms;
+    const struct mm_page *g = &m->pg[p];
+    if (g->file != 0) {
+        return shared && g->dirty && g->state == MM_PS_CACHED ? perms : perms & ~MM_W;
+    }
+    return !shared && g->refs > 1u ? perms & ~MM_W : perms;
 }
 
 int mm_protect(struct mm *m, uint32_t t, uint64_t va, uint64_t n, unsigned perms)
@@ -658,10 +721,23 @@ int mm_protect(struct mm *m, uint32_t t, uint64_t va, uint64_t n, unsigned perms
     struct mm_task *tk = &m->task[t];
     /* Every page of the range must be in a region (as mprotect's ENOMEM). */
     /* ...and all of them shared, or none (the range becomes one region). */
+    /* A file's region (0033): the range lies within it, and MAP_SHARED
+     * takes W only if its capability allowed writing. */
     uint64_t covered = 0;
     int shared = -1;
+    struct mm_region fr = {0};
     for (unsigned i = 0; i < MM_REGIONS; i++) {
         const struct mm_region *r = &tk->reg[i];
+        if (r->n != 0 && r->file != 0 && va < r->va + r->n && r->va < va + n) {
+            if (va < r->va || va + n > r->va + r->n) {
+                return MM_E_STATE;
+            }
+            if (r->shared && (perms & MM_W) != 0 && !r->fwrite) {
+                return MM_E_RANGE;
+            }
+            fr = *r;
+            fr.foff = r->foff + (va - r->va);
+        }
         if (r->n != 0 && va < r->va + r->n && r->va < va + n) {
             uint64_t lo = r->va > va ? r->va : va;
             uint64_t hi = r->va + r->n < va + n ? r->va + r->n : va + n;
@@ -692,7 +768,13 @@ int mm_protect(struct mm *m, uint32_t t, uint64_t va, uint64_t n, unsigned perms
     (void)regions_cut(tk, va, n);
     for (unsigned i = 0; i < MM_REGIONS; i++) {
         if (tk->reg[i].n == 0) {
-            tk->reg[i] = (struct mm_region){.va = va, .n = n, .perms = perms, .shared = (uint8_t)shared};
+            tk->reg[i] = (struct mm_region){.va = va,
+                                            .n = n,
+                                            .foff = fr.foff,
+                                            .perms = perms,
+                                            .file = fr.file,
+                                            .shared = (uint8_t)shared,
+                                            .fwrite = fr.fwrite};
             break;
         }
     }
@@ -807,14 +889,12 @@ unsigned mm_fault_refusal(const struct mm *m, uint32_t t, uint64_t va, unsigned 
     return 0;
 }
 
-int mm_fault(struct mm *m, uint32_t t, uint64_t va, unsigned access)
+/* A fault mm serves in anonymous region r of task t: 1 if the page is
+ * there now. */
+static int anon_fault(struct mm *m, uint32_t t, const struct mm_region *r, uint64_t va,
+                      unsigned access)
 {
-    if (!task_ok(m, t) || mm_fault_refusal(m, t, va, access) != 0) {
-        return 0;
-    }
     struct mm_task *tk = &m->task[t];
-    int ri = region_of(tk, va);
-    const struct mm_region *r = &tk->reg[ri];
     int write = (access & MM_ACCESS_WRITE) != 0;
     int64_t mi = map_at(tk, va);
     if (mi < 0) {
@@ -1132,9 +1212,11 @@ int mm_clone(struct mm *m, uint32_t parent, uint32_t child)
     for (i = 0; i < pt->nmap; i++) {
         const struct mm_map *e = &pt->map[i];
         const struct mm_region *r = &pt->reg[region_of(pt, e->va)];
-        unsigned perms = r->shared ? r->perms : r->perms & ~MM_W;
         ct->map[ct->nmap++] = *e;
         m->pg[e->page].refs++;
+        /* Private: read-only (shared by COW now); shared: as it is (a file's
+         * page writable only while dirty). */
+        unsigned perms = page_perms(m, e->page, r->perms, r->shared);
         if (perms == MM_NONE) {
             continue; /* kept, as in the parent, but not mapped */
         }
@@ -1165,6 +1247,9 @@ int mm_share(struct mm *m, uint32_t t, uint64_t va, uint64_t n, uint32_t o, uint
     const struct mm_region r = tk->reg[ri];
     if (r.perms == MM_NONE) {
         return MM_E_STATE; /* no pages to share */
+    }
+    if (r.file != 0) {
+        return MM_E_STATE; /* a file's pages are shared by mapping the file (0033) */
     }
     unsigned ofree = 0;
     for (unsigned i = 0; i < MM_REGIONS; i++) {
@@ -1256,6 +1341,1178 @@ int mm_share(struct mm *m, uint32_t t, uint64_t va, uint64_t n, uint32_t o, uint
     return run_flush(m, &run); /* o's last run */
 }
 
+/* ---- file pages (0033; Phase 6 step 5) ----
+ *
+ * A file region maps pages of a file through mm's page cache: mm.pg's pages
+ * with a file. A page not cached is read in by a helper (PG_READ into a
+ * pool page) while the fault waits; a MAP_PRIVATE write copies it (the copy
+ * anonymous, its tree's); a MAP_SHARED write first makes it dirty (PG_UNLOCK
+ * by a helper), and it goes back to the file at a sync, a flush or an
+ * eviction (PG_WRITE). At most one helper is busy on one server (the
+ * endpoint identity of the files' capabilities: Part A), the oldest
+ * takeable work first, so a hung server holds one helper and its own
+ * files' work. */
+
+static void answer(struct mm *m, uint32_t token, unsigned kind, uint64_t value)
+{
+    if (m->pops.answer != NULL) {
+        m->pops.answer(m->pops.ctx, token, kind, value);
+    }
+}
+
+static uint64_t file_pages(const struct mm_file *f)
+{
+    return f->size / PAGE_BYTES + (f->size % PAGE_BYTES != 0);
+}
+
+static int file_ok(const struct mm *m, uint32_t f)
+{
+    return f < MM_FILES && m->file[f].live;
+}
+
+/* The cached page (any state) of file f's page fp, or -1. */
+static int64_t cache_find(const struct mm *m, uint32_t f, uint64_t fp)
+{
+    for (uint32_t p = 0; p < m->npages; p++) {
+        if (m->pg[p].file == f + 1u && m->pg[p].fpage == fp) {
+            return p;
+        }
+    }
+    return -1;
+}
+
+static int in_transit(const struct mm_page *g)
+{
+    return g->state == MM_PS_LOADING || g->state == MM_PS_WRITING || g->state == MM_PS_FLUSH_WRITING;
+}
+
+/* A cached page with no mapper dropped: uncharged, back in the pool. */
+static void cache_drop(struct mm *m, uint32_t p)
+{
+    struct mm_page *g = &m->pg[p];
+    page_uncharge(m, p);
+    g->file = 0;
+    g->fpage = 0;
+    g->age = 0;
+    g->dirty = 0;
+    g->state = MM_PS_CACHED;
+    g->wbwant = 0;
+    g->wberr = 0;
+    g->next = m->free;
+    m->free = p + 1u;
+    m->nfree++;
+}
+
+/* The last mapping of cached page p went: kept, unless its server is dead
+ * and it is dirty (it can never be written: dropped, the loss counted). */
+static void cache_unmapped(struct mm *m, uint32_t p)
+{
+    struct mm_page *g = &m->pg[p];
+    if (m->file[g->file - 1u].dead && g->dirty && g->state == MM_PS_CACHED) {
+        m->lost_dirty++;
+        cache_drop(m, p);
+    }
+}
+
+/* A page for the cache: refs 0, charged to tree r (or mm's own); -1 if none
+ * is left or r may not take it. Not zeroed: a read fills it. */
+static int64_t cache_take(struct mm *m, uint32_t r, uint32_t f, uint64_t fp)
+{
+    if (m->free == 0 || (r != MM_TREE_MM && !tree_room(m, r, 1))) {
+        return -1;
+    }
+    uint32_t p = m->free - 1u;
+    struct mm_page *g = &m->pg[p];
+    m->free = g->next;
+    g->next = 0;
+    g->refs = 0;
+    m->nfree--;
+    if (r == MM_TREE_MM) {
+        g->tree = MM_TREE_MM;
+        m->own++;
+    } else {
+        g->tree = r + 1u;
+        m->tree[r].pages++;
+    }
+    g->file = f + 1u;
+    g->fpage = fp;
+    g->dirty = 0;
+    g->state = MM_PS_LOADING;
+    g->wbwant = 0;
+    g->wberr = 0;
+    return p;
+}
+
+/* Every mapping, in every task, of a page marked (mm_page.wbwant's
+ * neighbour: mark[] below) taken away, the kernel's first: the scan of the
+ * tasks' maps (the owner's choice: no reverse map; its cost is counted in
+ * scan_maps and measured by test_mm.c). The pages' references go; the
+ * caller decides what becomes of them. */
+static uint8_t mark[MM_PAGES];
+
+static void unmap_marked(struct mm *m)
+{
+    for (uint32_t t = 0; t < MM_MAX_TASKS; t++) {
+        struct mm_task *tk = &m->task[t];
+        if (!tk->live) {
+            continue;
+        }
+        uint32_t j = 0;
+        for (uint32_t i = 0; i < tk->nmap; i++) {
+            m->scan_maps++;
+            uint32_t p = tk->map[i].page;
+            if (mark[p]) {
+                (void)m->k.unmap(m->k.ctx, tk->slot, tk->map[i].va, 1);
+                m->pg[p].refs--;
+                continue;
+            }
+            tk->map[j++] = tk->map[i];
+        }
+        tk->nmap = j;
+    }
+}
+
+/* Every mapping of the marked pages given the permissions it takes now
+ * (page_perms): after a page goes clean, its MAP_SHARED mappers lose W, so
+ * the next write faults and marks it dirty again. */
+static void remap_marked(struct mm *m)
+{
+    for (uint32_t t = 0; t < MM_MAX_TASKS; t++) {
+        const struct mm_task *tk = &m->task[t];
+        for (uint32_t i = 0; tk->live && i < tk->nmap; i++) {
+            m->scan_maps++;
+            uint32_t p = tk->map[i].page;
+            if (!mark[p]) {
+                continue;
+            }
+            const struct mm_region *r = &tk->reg[region_of(tk, tk->map[i].va)];
+            if (r->perms != MM_NONE) {
+                (void)m->k.protect(m->k.ctx, tk->slot, tk->map[i].va, 1,
+                                   page_perms(m, p, r->perms, r->shared));
+            }
+        }
+    }
+}
+
+/* Cached page p handed to a write-back: clean from now (a write meanwhile
+ * faults: read-only everywhere first), in the helper's hands. */
+static void write_start(struct mm *m, uint32_t p, uint8_t state)
+{
+    struct mm_page *g = &m->pg[p];
+    g->wbwant = 0;
+    g->state = state; /* (page_perms: no W from here) */
+    mark[p] = 1;
+    remap_marked(m);
+    mark[p] = 0;
+    g->dirty = 0; /* last: a restart that finds it dirty writes it again (0029) */
+}
+
+/* A PG_EVICTED notice for a helper to send (best effort: dropped, counted,
+ * when the ring is full). */
+static void note_add(struct mm *m, uint32_t f, uint64_t fp)
+{
+    for (uint32_t i = 0; i < MM_NOTES; i++) {
+        if (m->note[i].file == 0) {
+            m->note[i] = (struct mm_note){.file = f + 1u, .page = fp};
+            return;
+        }
+    }
+    m->notes_lost++;
+}
+
+/* Whether cached page p may be evicted now; clean: as it is, else written
+ * first. Never one in a helper's hands or being flushed, nor one whose last
+ * write failed (a sync retries it). A dead server's only once unmapped
+ * (kept and served while mapped: the plan's choice 6). */
+static int evictable(const struct mm *m, uint32_t p, int clean, uint64_t horizon)
+{
+    const struct mm_page *g = &m->pg[p];
+    if (g->file == 0 || g->state != MM_PS_CACHED || g->wberr || mark[p] || g->age > horizon) {
+        return 0;
+    }
+    if (m->file[g->file - 1u].dead) {
+        return g->refs == 0 && clean;
+    }
+    return clean ? !g->dirty : g->dirty && !g->wbwant;
+}
+
+void mm_evict(struct mm *m)
+{
+    if (m->nfree >= m->low) {
+        return;
+    }
+    uint64_t want = m->low - m->nfree;
+    /* Never the last pages read in: one just read for a fault stays until
+     * its thread has used it. */
+    uint64_t horizon = m->clock > m->fresh ? m->clock - m->fresh : 0;
+    /* The oldest clean pages, unmapped from every mapper in one scan. */
+    uint64_t marked = 0;
+    while (marked < want) {
+        int64_t best = -1;
+        for (uint32_t p = 0; p < m->npages; p++) {
+            if (evictable(m, p, 1, horizon) && (best < 0 || m->pg[p].age < m->pg[best].age)) {
+                best = p;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        mark[best] = 1;
+        marked++;
+    }
+    if (marked != 0) {
+        unmap_marked(m);
+        for (uint32_t p = 0; p < m->npages; p++) {
+            if (mark[p]) {
+                mark[p] = 0;
+                uint32_t f = m->pg[p].file - 1u;
+                uint64_t fp = m->pg[p].fpage;
+                cache_drop(m, p);
+                m->evicted++;
+                if (!m->file[f].dead) {
+                    note_add(m, f, fp);
+                }
+            }
+        }
+    }
+    /* Still short: the oldest dirty ones written back first (a helper's),
+     * evicted once clean. */
+    uint64_t pending = 0;
+    for (uint32_t p = 0; p < m->npages; p++) {
+        pending += m->pg[p].file != 0 && (m->pg[p].wbwant || m->pg[p].state == MM_PS_WRITING);
+    }
+    while (marked + pending < want) {
+        int64_t best = -1;
+        for (uint32_t p = 0; p < m->npages; p++) {
+            if (evictable(m, p, 0, horizon) && (best < 0 || m->pg[p].age < m->pg[best].age)) {
+                best = p;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        m->pg[best].wbwant = 1;
+        pending++;
+    }
+}
+
+/* ---- the work queue ---- */
+
+static int queue_add(struct mm *m, const struct mm_work *w)
+{
+    unsigned threads = 0;
+    int at = -1;
+    for (uint32_t i = 0; i < MM_WORK; i++) {
+        const struct mm_work *o = &m->work[i];
+        threads += o->kind == MM_WK_FAULT || o->kind == MM_WK_MAP || o->kind == MM_WK_SYNC;
+        if (o->kind == MM_WK_NONE) {
+            at = at < 0 ? (int)i : at;
+        } else if ((w->kind == MM_WK_PGSYNC || w->kind == MM_WK_PGFLUSH) &&
+                   (o->kind == MM_WK_PGSYNC || o->kind == MM_WK_PGFLUSH) && o->file == w->file) {
+            return -2; /* one a file */
+        }
+    }
+    int thread = w->kind == MM_WK_FAULT || w->kind == MM_WK_MAP || w->kind == MM_WK_SYNC;
+    if (at < 0 || (thread && threads >= MM_FAULTERS)) {
+        return -1;
+    }
+    m->work[at] = *w;
+    m->work[at].seq = ++m->seq;
+    return at;
+}
+
+static void work_free(struct mm *m, uint32_t i)
+{
+    memset(&m->work[i], 0, sizeof m->work[i]);
+}
+
+/* The file a fault at page va of task t would need: its region's, or -1. */
+static int fault_file(const struct mm *m, uint32_t t, uint64_t va)
+{
+    if (!task_ok(m, t)) {
+        return -1;
+    }
+    int ri = region_of(&m->task[t], va);
+    return ri < 0 || m->task[t].reg[ri].file == 0 ? -1 : (int)m->task[t].reg[ri].file - 1;
+}
+
+static int work_file(const struct mm *m, const struct mm_work *w)
+{
+    return w->kind == MM_WK_FAULT ? fault_file(m, w->task, w->va) : (int)w->file;
+}
+
+/* Whether a helper is busy on the server of file f. */
+static int server_busy(const struct mm *m, uint32_t f)
+{
+    for (unsigned h = 0; h < MM_HELPERS; h++) {
+        if (m->helper[h].busy && m->file[m->helper[h].job.file].ident == m->file[f].ident) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Whether file f is in use: a region maps it, an entry or a helper names
+ * it, or the cache holds a page of it. */
+static int file_used(const struct mm *m, uint32_t f, int pages)
+{
+    for (uint32_t t = 0; t < MM_MAX_TASKS; t++) {
+        for (unsigned i = 0; m->task[t].live && i < MM_REGIONS; i++) {
+            if (m->task[t].reg[i].n != 0 && m->task[t].reg[i].file == f + 1u) {
+                return 1;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < MM_WORK; i++) {
+        if (m->work[i].kind != MM_WK_NONE && work_file(m, &m->work[i]) == (int)f) {
+            return 1;
+        }
+    }
+    for (unsigned h = 0; h < MM_HELPERS; h++) {
+        if (m->helper[h].busy && m->helper[h].job.file == f) {
+            return 1;
+        }
+    }
+    for (uint32_t p = 0; pages && p < m->npages; p++) {
+        if (m->pg[p].file == f + 1u) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* File f's record gone: its capabilities deleted. */
+static void file_release(struct mm *m, uint32_t f)
+{
+    for (uint32_t i = 0; i < MM_NOTES; i++) {
+        if (m->note[i].file == f + 1u) {
+            m->note[i] = (struct mm_note){0};
+        }
+    }
+    (void)m->k.del(m->k.ctx, m->file[f].slot);
+    if (m->file[f].mmcap != 0) {
+        (void)m->k.del(m->k.ctx, m->file[f].mmcap);
+    }
+    memset(&m->file[f], 0, sizeof m->file[f]);
+}
+
+/* Files nothing needs any more (dead, or never answered PG_HELLO) let go. A
+ * live one stays, its pages cached for the next mapper, until its record is
+ * wanted (mm_map_file). */
+static void files_tidy(struct mm *m)
+{
+    for (uint32_t f = 0; f < MM_FILES; f++) {
+        if (!m->file[f].live || !(m->file[f].dead || !m->file[f].ready) || file_used(m, f, 0)) {
+            continue;
+        }
+        /* No region maps it: its pages have no mapper, and a dead server's
+         * are never wanted again (a dirty one's loss counted). */
+        int held = 0;
+        for (uint32_t p = 0; p < m->npages; p++) {
+            if (m->pg[p].file == f + 1u) {
+                if (in_transit(&m->pg[p])) {
+                    held = 1;
+                } else {
+                    m->lost_dirty += m->pg[p].dirty;
+                    cache_drop(m, p);
+                }
+            }
+        }
+        if (!held) {
+            file_release(m, f);
+        }
+    }
+}
+
+/* ---- faults ---- */
+
+enum { FC_RESUME = 1, FC_PASS, FC_READ, FC_UNLOCK, FC_WAIT };
+
+/* A fault on file region r (index ri) of task t at page va: served from
+ * the cache, passed (*code), or work for a helper: read the page (file *f,
+ * page *fp) or unlock page *p; or wait (the page is in a helper's hands). */
+static int file_fault(struct mm *m, uint32_t t, int ri, uint64_t va, unsigned access, uint64_t *code,
+                      uint32_t *f, uint64_t *fp, uint32_t *pp)
+{
+    struct mm_task *tk = &m->task[t];
+    const struct mm_region *r = &tk->reg[ri];
+    *f = r->file - 1u;
+    *fp = r->foff + (va - r->va);
+    const struct mm_file *fl = &m->file[*f];
+    int write = (access & MM_ACCESS_WRITE) != 0;
+    int64_t mi = map_at(tk, va);
+    if (mi < 0) {
+        if (*fp >= file_pages(fl)) {
+            *code = MM_BUS_ADRERR; /* past the file's end */
+            return FC_PASS;
+        }
+        int64_t c = cache_find(m, *f, *fp);
+        if (c < 0) {
+            if (fl->dead) {
+                *code = MM_BUS_OBJERR;
+                return FC_PASS;
+            }
+            return FC_READ;
+        }
+        const struct mm_page *g = &m->pg[c];
+        if (g->state != MM_PS_CACHED && g->state != MM_PS_WRITING) {
+            return FC_WAIT; /* read in or flushed by a helper now */
+        }
+        if (map_add(tk, va, (uint32_t)c) != MM_OK) {
+            *code = MM_BUS_ADRERR;
+            return FC_PASS;
+        }
+        m->pg[c].refs++;
+        int e = task_map(m, t, m->frame[g->frame].slot, g->off, 1, va,
+                         page_perms(m, (uint32_t)c, r->perms, r->shared));
+        if (e != 0 && e != MM_KE_OCCUPIED) {
+            int64_t i = map_at(tk, va);
+            memmove(&tk->map[i], &tk->map[i + 1], (tk->nmap - (uint32_t)i - 1u) * sizeof tk->map[0]);
+            tk->nmap--;
+            page_unref(m, (uint32_t)c);
+            *code = MM_BUS_ADRERR;
+            return FC_PASS;
+        }
+        if (!write) {
+            return FC_RESUME;
+        }
+        mi = map_at(tk, va);
+    } else if ((access & MM_ACCESS_PRESENT) == 0) {
+        uint32_t p = tk->map[mi].page;
+        int e = task_map(m, t, m->frame[m->pg[p].frame].slot, m->pg[p].off, 1, va,
+                         page_perms(m, p, r->perms, r->shared));
+        if (e != 0 && e != MM_KE_OCCUPIED) {
+            *code = MM_BUS_ADRERR;
+            return FC_PASS;
+        }
+        if (!write || (page_perms(m, p, r->perms, r->shared) & MM_W) != 0) {
+            return FC_RESUME;
+        }
+    } else if (!write) {
+        return FC_RESUME; /* another thread's fault got there first */
+    }
+    /* A write to a page that is there, not writable. */
+    uint32_t p = tk->map[mi].page;
+    const struct mm_page *g = &m->pg[p];
+    if (g->file == 0) {
+        /* A private copy (anonymous): as anonymous memory's. */
+        if (g->refs > 1u) {
+            return cow_break(m, t, (uint32_t)mi, r->perms) == MM_OK ? FC_RESUME
+                                                                    : (*code = MM_BUS_ADRERR, FC_PASS);
+        }
+        return m->k.protect(m->k.ctx, tk->slot, va, 1, r->perms) == 0 ? FC_RESUME
+                                                                      : (*code = MM_BUS_ADRERR, FC_PASS);
+    }
+    if (!r->shared) {
+        /* MAP_PRIVATE: copied; the copy is anonymous, its tree's. */
+        return cow_break(m, t, (uint32_t)mi, r->perms) == MM_OK ? FC_RESUME
+                                                                : (*code = MM_BUS_ADRERR, FC_PASS);
+    }
+    if (g->dirty && g->state == MM_PS_CACHED) {
+        return m->k.protect(m->k.ctx, tk->slot, va, 1, r->perms) == 0 ? FC_RESUME
+                                                                      : (*code = MM_BUS_ADRERR, FC_PASS);
+    }
+    if (fl->dead) {
+        *code = MM_BUS_OBJERR; /* no PG_UNLOCK to be had */
+        return FC_PASS;
+    }
+    if (g->state != MM_PS_CACHED) {
+        return FC_WAIT; /* being written back */
+    }
+    *pp = p;
+    return FC_UNLOCK;
+}
+
+static int fault_core(struct mm *m, uint32_t t, uint64_t va, unsigned access, uint64_t *code,
+                      uint32_t *f, uint64_t *fp, uint32_t *pp)
+{
+    if (!task_ok(m, t)) {
+        *code = MM_SEGV_MAPERR;
+        return FC_PASS;
+    }
+    unsigned why = mm_fault_refusal(m, t, va, access);
+    if (why != 0) {
+        *code = why == MM_REFUSE_MAPERR ? MM_SEGV_MAPERR : MM_SEGV_ACCERR;
+        return FC_PASS;
+    }
+    int ri = region_of(&m->task[t], va);
+    const struct mm_region *r = &m->task[t].reg[ri];
+    if (r->file == 0) {
+        if (anon_fault(m, t, r, va, access)) {
+            return FC_RESUME;
+        }
+        *code = MM_BUS_ADRERR; /* no page to be had */
+        return FC_PASS;
+    }
+    return file_fault(m, t, ri, va, access, code, f, fp, pp);
+}
+
+int mm_fault_at(struct mm *m, uint32_t t, uint64_t va, unsigned access, uint32_t token,
+                uint64_t *code)
+{
+    uint32_t f = 0;
+    uint64_t fp = 0;
+    uint32_t p = 0;
+    *code = 0;
+    int r = fault_core(m, t, va, access, code, &f, &fp, &p);
+    if (r == FC_READ || r == FC_UNLOCK || r == FC_WAIT) {
+        struct mm_work w = {.kind = MM_WK_FAULT, .task = t, .va = va, .access = access, .token = token};
+        if (queue_add(m, &w) < 0) {
+            *code = MM_BUS_ADRERR; /* more waiting than threads: not reached */
+            r = FC_PASS;
+        } else {
+            r = FC_WAIT;
+        }
+    }
+    mm_evict(m);
+    return r == FC_RESUME ? MM_FAULT_RESUME : r == FC_PASS ? MM_FAULT_PASS : MM_FAULT_WAIT;
+}
+
+int mm_fault(struct mm *m, uint32_t t, uint64_t va, unsigned access)
+{
+    uint64_t code;
+    return mm_fault_at(m, t, va, access, 0, &code) == MM_FAULT_RESUME;
+}
+
+/* ---- requests ---- */
+
+/* A file region [va, va + n) for task t, checked as map_anon checks. */
+static int file_region_add(struct mm *m, uint32_t t, uint64_t va, uint64_t n, unsigned perms,
+                           uint32_t f, uint64_t foff, int fwrite)
+{
+    struct mm_task *tk = &m->task[t];
+    int free_at = -1;
+    for (unsigned i = 0; i < MM_REGIONS; i++) {
+        const struct mm_region *r = &tk->reg[i];
+        if (r->n == 0) {
+            free_at = free_at < 0 ? (int)i : free_at;
+        } else if (va < r->va + r->n && r->va < va + n) {
+            return MM_E_STATE;
+        }
+    }
+    if (meets_kreg(m, t, va, n)) {
+        return MM_E_STATE;
+    }
+    if (free_at < 0) {
+        return MM_E_NOMEM;
+    }
+    tk->reg[free_at] = (struct mm_region){.va = va,
+                                          .n = n,
+                                          .foff = foff,
+                                          .perms = perms & (MM_W | MM_X),
+                                          .file = (uint16_t)(f + 1u),
+                                          .shared = (perms & MM_SHARED) != 0,
+                                          .fwrite = (uint8_t)(fwrite != 0)};
+    return MM_OK;
+}
+
+/* A file's record to reuse: a live one no region, entry or helper needs,
+ * no page of it dirty or in a helper's hands; its clean pages dropped. */
+static int file_reclaim(struct mm *m)
+{
+    for (uint32_t f = 0; f < MM_FILES; f++) {
+        if (!m->file[f].live || file_used(m, f, 0)) {
+            continue;
+        }
+        int busy = 0;
+        for (uint32_t p = 0; p < m->npages; p++) {
+            busy |= m->pg[p].file == f + 1u && (m->pg[p].dirty || m->pg[p].state != MM_PS_CACHED);
+        }
+        if (busy) {
+            continue;
+        }
+        for (uint32_t p = 0; p < m->npages; p++) {
+            if (m->pg[p].file == f + 1u) {
+                cache_drop(m, p); /* no region: no mapper */
+            }
+        }
+        file_release(m, f);
+        return (int)f;
+    }
+    return -1;
+}
+
+int mm_map_file(struct mm *m, uint32_t t, uint64_t va, uint64_t n, uint64_t fpage, unsigned perms,
+                int fwrite, uint32_t slot, uint64_t ident, uint64_t badge, uint32_t token)
+{
+    int e = MM_OK;
+    unsigned p = perms & ~MM_SHARED;
+    if (!task_ok(m, t)) {
+        e = MM_E_STATE;
+    } else if (bad_range(va, n) || fpage > UINT64_MAX - n || (p & ~(MM_W | MM_X)) != 0 ||
+               p == (MM_W | MM_X) || ((perms & MM_SHARED) != 0 && (p & MM_W) != 0 && !fwrite)) {
+        e = MM_E_RANGE;
+    } else {
+        const struct mm_task *tk = &m->task[t];
+        int room = 0;
+        for (unsigned i = 0; i < MM_REGIONS; i++) {
+            const struct mm_region *r = &tk->reg[i];
+            room |= r->n == 0;
+            if (r->n != 0 && va < r->va + r->n && r->va < va + n) {
+                e = MM_E_STATE;
+            }
+        }
+        e = e == MM_OK && meets_kreg(m, t, va, n) ? MM_E_STATE : e;
+        e = e == MM_OK && !room ? MM_E_NOMEM : e;
+    }
+    if (e != MM_OK) {
+        (void)m->k.del(m->k.ctx, slot);
+        return e;
+    }
+    /* One record a file: the same endpoint and badge are the same file. */
+    int f = -1;
+    for (uint32_t i = 0; i < MM_FILES; i++) {
+        if (m->file[i].live && m->file[i].ident == ident && m->file[i].badge == badge) {
+            f = (int)i;
+        }
+    }
+    for (uint32_t i = 0; f < 0 && i < MM_FILES; i++) {
+        if (m->file[i].live && m->file[i].ident == ident && m->file[i].dead) {
+            (void)m->k.del(m->k.ctx, slot);
+            return MM_E_PAGER; /* its server is known dead */
+        }
+    }
+    if (f >= 0) {
+        (void)m->k.del(m->k.ctx, slot); /* the duplicate */
+        if (m->file[f].dead) {
+            return MM_E_PAGER;
+        }
+        if (m->file[f].ready) {
+            return file_region_add(m, t, va, n, perms, (uint32_t)f, fpage, fwrite);
+        }
+    } else {
+        for (uint32_t i = 0; i < MM_FILES && f < 0; i++) {
+            f = m->file[i].live ? -1 : (int)i;
+        }
+        f = f < 0 ? file_reclaim(m) : f;
+        if (f < 0) {
+            (void)m->k.del(m->k.ctx, slot);
+            return MM_E_NOMEM;
+        }
+        m->file[f] = (struct mm_file){.live = 1, .slot = slot, .ident = ident, .badge = badge};
+    }
+    struct mm_work w = {.kind = MM_WK_MAP,
+                        .file = (uint32_t)f,
+                        .task = t,
+                        .va = va,
+                        .access = perms,
+                        .page = fpage,
+                        .n = n,
+                        .fwrite = (uint8_t)(fwrite != 0),
+                        .token = token};
+    if (queue_add(m, &w) < 0) {
+        files_tidy(m);
+        return MM_E_NOMEM;
+    }
+    return MM_PENDING;
+}
+
+/* Whether file f has a page in [page, page + n) dirty or on its way to the
+ * file (in a helper's hands, or being flushed). */
+static int range_dirty(const struct mm *m, uint32_t f, uint64_t page, uint64_t n)
+{
+    for (uint32_t p = 0; p < m->npages; p++) {
+        const struct mm_page *g = &m->pg[p];
+        if (g->file == f + 1u && g->fpage >= page && g->fpage - page < n &&
+            (g->dirty || g->state != MM_PS_CACHED)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int mm_sync(struct mm *m, uint32_t t, uint64_t va, uint64_t n, uint32_t token)
+{
+    if (!task_ok(m, t)) {
+        return MM_E_STATE;
+    }
+    if (bad_range(va, n)) {
+        return MM_E_RANGE;
+    }
+    const struct mm_task *tk = &m->task[t];
+    int ri = region_of(tk, va);
+    if (ri < 0 || va + n > tk->reg[ri].va + tk->reg[ri].n) {
+        return MM_E_STATE; /* within one region */
+    }
+    const struct mm_region *r = &tk->reg[ri];
+    if (r->file == 0 || !r->shared) {
+        return MM_OK; /* nothing of it reaches a file */
+    }
+    uint32_t f = r->file - 1u;
+    if (m->file[f].dead) {
+        return MM_E_PAGER;
+    }
+    uint64_t fp = r->foff + (va - r->va);
+    if (!range_dirty(m, f, fp, n)) {
+        return MM_OK;
+    }
+    struct mm_work w = {.kind = MM_WK_SYNC, .file = f, .task = t, .page = fp, .n = n, .token = token};
+    return queue_add(m, &w) < 0 ? MM_E_NOMEM : MM_PENDING;
+}
+
+static int pg_file_ok(const struct mm *m, uint32_t f)
+{
+    return file_ok(m, f) && m->file[f].ready && !m->file[f].dead;
+}
+
+int mm_pg_sync(struct mm *m, uint32_t f, uint64_t page, uint64_t n, uint32_t token)
+{
+    if (!pg_file_ok(m, f)) {
+        return MM_E_STATE;
+    }
+    if (n == 0 || page > UINT64_MAX - n) {
+        return MM_E_RANGE;
+    }
+    if (!range_dirty(m, f, page, n)) {
+        return MM_OK;
+    }
+    struct mm_work w = {.kind = MM_WK_PGSYNC, .file = f, .page = page, .n = n, .token = token};
+    int i = queue_add(m, &w);
+    return i == -2 ? MM_E_STATE : i < 0 ? MM_E_NOMEM : MM_PENDING;
+}
+
+int mm_pg_flush(struct mm *m, uint32_t f, uint64_t page, uint64_t n, int ret, uint32_t token)
+{
+    if (!pg_file_ok(m, f)) {
+        return MM_E_STATE;
+    }
+    if (n == 0 || page > UINT64_MAX - n) {
+        return MM_E_RANGE;
+    }
+    for (uint32_t i = 0; i < MM_WORK; i++) {
+        if ((m->work[i].kind == MM_WK_PGSYNC || m->work[i].kind == MM_WK_PGFLUSH) && m->work[i].file == f) {
+            return MM_E_STATE; /* one a file */
+        }
+    }
+    /* The range's cached pages unmapped from every mapper now (no write can
+     * reach them after), clean ones dropped; dirty ones wait for a helper
+     * (or are dropped, for pager_return). One being read in is the file's
+     * own: left. */
+    int any = 0;
+    for (uint32_t p = 0; p < m->npages; p++) {
+        const struct mm_page *g = &m->pg[p];
+        if (g->file == f + 1u && g->fpage >= page && g->fpage - page < n &&
+            (g->state == MM_PS_CACHED || g->state == MM_PS_WRITING)) {
+            mark[p] = 1;
+            any = 1;
+        }
+    }
+    if (any) {
+        unmap_marked(m);
+    }
+    int left = 0;
+    for (uint32_t p = 0; p < m->npages; p++) {
+        if (!mark[p]) {
+            continue;
+        }
+        mark[p] = 0;
+        struct mm_page *g = &m->pg[p];
+        if (g->state == MM_PS_WRITING) {
+            g->state = MM_PS_FLUSH_WRITING;
+            left = 1;
+        } else if (g->dirty && !ret) {
+            g->state = MM_PS_FLUSHING;
+            left = 1;
+        } else {
+            cache_drop(m, p);
+        }
+    }
+    if (!left) {
+        return MM_OK;
+    }
+    struct mm_work w = {.kind = MM_WK_PGFLUSH, .file = f, .page = page, .n = n, .ret = (uint8_t)(ret != 0),
+                        .token = token};
+    return queue_add(m, &w) < 0 ? MM_E_NOMEM : MM_PENDING;
+}
+
+int mm_pg_size(struct mm *m, uint32_t f, uint64_t bytes)
+{
+    if (!pg_file_ok(m, f)) {
+        return MM_E_STATE;
+    }
+    m->file[f].size = bytes;
+    uint64_t end = file_pages(&m->file[f]);
+    /* Every mapping past the end goes (the cache's pages and private
+     * copies: as a truncation unmaps them), then the cache's pages. */
+    for (uint32_t t = 0; t < MM_MAX_TASKS; t++) {
+        struct mm_task *tk = &m->task[t];
+        for (unsigned i = 0; tk->live && i < MM_REGIONS; i++) {
+            const struct mm_region *r = &tk->reg[i];
+            if (r->n == 0 || r->file != f + 1u || r->foff + r->n <= end) {
+                continue;
+            }
+            uint64_t lo = r->foff >= end ? r->va : r->va + (end - r->foff);
+            (void)unmap_pages(m, tk, lo, r->va + r->n - lo);
+        }
+    }
+    for (uint32_t p = 0; p < m->npages; p++) {
+        const struct mm_page *g = &m->pg[p];
+        if (g->file == f + 1u && g->fpage >= end && g->refs == 0 &&
+            (g->state == MM_PS_CACHED || g->state == MM_PS_FLUSHING)) {
+            cache_drop(m, p); /* (in a helper's hands: at its end) */
+        }
+    }
+    return MM_OK;
+}
+
+static void work_settle(struct mm *m, uint32_t i);
+
+void mm_server_gone(struct mm *m, uint64_t ident)
+{
+    for (uint32_t f = 0; f < MM_FILES; f++) {
+        if (m->file[f].live && m->file[f].ident == ident) {
+            m->file[f].dead = 1;
+        }
+    }
+    /* Dirty pages no mapper has can never be written: dropped, counted. */
+    for (uint32_t p = 0; p < m->npages; p++) {
+        struct mm_page *g = &m->pg[p];
+        if (g->file == 0 || !m->file[g->file - 1u].dead || in_transit(g)) {
+            continue;
+        }
+        g->wbwant = 0;
+        if (g->state == MM_PS_FLUSHING || (g->refs == 0 && g->dirty)) {
+            m->lost_dirty += g->dirty;
+            cache_drop(m, p);
+        }
+    }
+    /* What waits on it, answered now (no call is needed or possible). */
+    for (uint32_t i = 0; i < MM_WORK; i++) {
+        int f = m->work[i].kind != MM_WK_NONE && !m->work[i].busy ? work_file(m, &m->work[i]) : -1;
+        if (f >= 0 && m->file[f].dead) {
+            work_settle(m, i);
+        }
+    }
+    files_tidy(m);
+}
+
+/* ---- helpers ---- */
+
+/* Entry i's next step for helper h (MM_HELPERS: none may be given: only
+ * what needs no call is done): 1, a call handed out in *job; 0, the entry
+ * finished (answered, freed); 2, it waits (a page in another's hands). */
+static int work_step(struct mm *m, uint32_t i, unsigned h, struct mm_job *job)
+{
+    struct mm_work *w = &m->work[i];
+    struct mm_helper *hp = h < MM_HELPERS ? &m->helper[h] : NULL;
+    switch (w->kind) {
+    case MM_WK_FAULT: {
+        uint64_t code = 0;
+        uint32_t f = 0;
+        uint64_t fp = 0;
+        uint32_t p = 0;
+        int r = fault_core(m, w->task, w->va, w->access, &code, &f, &fp, &p);
+        if (r == FC_RESUME || r == FC_PASS) {
+            answer(m, w->token, r == FC_RESUME ? MM_ANS_RESUME : MM_ANS_PASS, code);
+            work_free(m, i);
+            return 0;
+        }
+        if (r == FC_WAIT || hp == NULL) {
+            return 2;
+        }
+        if (r == FC_READ) {
+            int64_t q = cache_take(m, m->task[w->task].tree, f, fp);
+            if (q < 0) {
+                mm_evict(m);
+                q = cache_take(m, m->task[w->task].tree, f, fp);
+            }
+            if (q < 0) {
+                answer(m, w->token, MM_ANS_PASS, MM_BUS_ADRERR); /* no page to be had */
+                work_free(m, i);
+                return 0;
+            }
+            p = (uint32_t)q;
+            *job = (struct mm_job){.op = MM_PG_READ, .file = f, .slot = m->file[f].slot, .page = fp,
+                                   .buf = bytes(m, p)};
+        } else {
+            *job = (struct mm_job){.op = MM_PG_UNLOCK, .file = f, .slot = m->file[f].slot,
+                                   .page = m->pg[p].fpage};
+        }
+        *hp = (struct mm_helper){.busy = 1, .work = i + 1u, .job = *job, .pg = p + 1u};
+        w->busy = (uint8_t)(h + 1u);
+        return 1;
+    }
+    case MM_WK_MAP: {
+        struct mm_file *fl = &m->file[w->file];
+        if (fl->dead || (fl->ready && !task_ok(m, w->task))) {
+            answer(m, w->token, MM_ANS_RESULT, fl->dead ? MM_E_PAGER : MM_E_STATE);
+            work_free(m, i);
+            files_tidy(m);
+            return 0;
+        }
+        if (fl->ready) {
+            int e = file_region_add(m, w->task, w->va, w->n, w->access, w->file, w->page, w->fwrite);
+            answer(m, w->token, MM_ANS_RESULT, (uint64_t)e);
+            work_free(m, i);
+            return 0;
+        }
+        if (hp == NULL) {
+            return 2;
+        }
+        *job = (struct mm_job){.op = MM_PG_HELLO, .file = w->file, .slot = fl->slot, .badge = w->file + 1u};
+        *hp = (struct mm_helper){.busy = 1, .work = i + 1u, .job = *job};
+        w->busy = (uint8_t)(h + 1u);
+        return 1;
+    }
+    case MM_WK_SYNC:
+    case MM_WK_PGSYNC:
+    case MM_WK_PGFLUSH: {
+        uint32_t f = w->file;
+        int flush = w->kind == MM_WK_PGFLUSH;
+        /* The range's page with the lowest file page past the cursor that
+         * still wants writing; pager_return's (or a dead server's) flushed
+         * pages dropped on the way. */
+        int64_t next = -1;
+        for (uint32_t p = 0; p < m->npages; p++) {
+            struct mm_page *g = &m->pg[p];
+            if (g->file != f + 1u || g->fpage < w->page || g->fpage - w->page >= w->n) {
+                continue;
+            }
+            if (flush ? g->state == MM_PS_FLUSH_WRITING : g->state == MM_PS_WRITING) {
+                return 2; /* its write in another's hands (the server's helper: not reached) */
+            }
+            if (flush && g->state == MM_PS_FLUSHING && (w->ret || m->file[f].dead)) {
+                m->lost_dirty += m->file[f].dead && g->dirty;
+                cache_drop(m, p); /* pager_return: dropped, not written */
+                continue;
+            }
+            if (g->fpage - w->page < w->at || m->file[f].dead ||
+                !(flush ? g->state == MM_PS_FLUSHING : g->state == MM_PS_CACHED && g->dirty)) {
+                continue; /* clean, or tried already (a failed write isn't retried by this request) */
+            }
+            if (next < 0 || g->fpage < m->pg[next].fpage) {
+                next = p;
+            }
+        }
+        if (next >= 0) {
+            if (hp == NULL) {
+                return 2;
+            }
+            uint32_t p = (uint32_t)next;
+            write_start(m, p, flush ? MM_PS_FLUSH_WRITING : MM_PS_WRITING);
+            w->at = m->pg[p].fpage - w->page + 1u;
+            *job = (struct mm_job){.op = MM_PG_WRITE, .file = f, .slot = m->file[f].slot,
+                                   .page = m->pg[p].fpage, .buf = bytes(m, p)};
+            *hp = (struct mm_helper){.busy = 1, .work = i + 1u, .job = *job, .pg = p + 1u};
+            w->busy = (uint8_t)(h + 1u);
+            return 1;
+        }
+        answer(m, w->token, MM_ANS_RESULT, w->failed || m->file[f].dead ? MM_E_PAGER : MM_OK);
+        work_free(m, i);
+        return 0;
+    }
+    default:
+        work_free(m, i);
+        return 0;
+    }
+}
+
+/* Entry i, its server dead: whatever needs no call, done. */
+static void work_settle(struct mm *m, uint32_t i)
+{
+    (void)work_step(m, i, MM_HELPERS, NULL);
+}
+
+int mm_helper_take(struct mm *m, unsigned h, struct mm_job *job)
+{
+    if (h >= MM_HELPERS || m->helper[h].busy) {
+        return 0;
+    }
+    /* The oldest entry whose server has no helper busy: each tried once a
+     * round, a round again whenever one finishes without a call. */
+    static uint8_t tried[MM_WORK];
+    memset(tried, 0, sizeof tried);
+    for (;;) {
+        int best = -1;
+        for (uint32_t i = 0; i < MM_WORK; i++) {
+            const struct mm_work *w = &m->work[i];
+            if (w->kind == MM_WK_NONE || w->busy || tried[i]) {
+                continue;
+            }
+            int f = work_file(m, w);
+            if (f >= 0 && server_busy(m, (uint32_t)f)) {
+                continue;
+            }
+            if (best < 0 || w->seq < m->work[best].seq) {
+                best = (int)i;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        int r = work_step(m, (uint32_t)best, h, job);
+        if (r == 1) {
+            return 1;
+        }
+        if (r == 0) {
+            memset(tried, 0, sizeof tried);
+        } else {
+            tried[best] = 1;
+        }
+    }
+    /* mm's own: a write-back eviction asked for, the oldest first ... */
+    int64_t best = -1;
+    for (uint32_t p = 0; p < m->npages; p++) {
+        const struct mm_page *g = &m->pg[p];
+        if (g->file != 0 && g->wbwant && g->state == MM_PS_CACHED && g->dirty &&
+            !m->file[g->file - 1u].dead && !server_busy(m, g->file - 1u) &&
+            (best < 0 || g->age < m->pg[best].age)) {
+            best = p;
+        }
+    }
+    if (best >= 0) {
+        uint32_t p = (uint32_t)best;
+        uint32_t f = m->pg[p].file - 1u;
+        write_start(m, p, MM_PS_WRITING);
+        *job = (struct mm_job){.op = MM_PG_WRITE, .file = f, .slot = m->file[f].slot, .page = m->pg[p].fpage,
+                               .buf = bytes(m, p)};
+        m->helper[h] = (struct mm_helper){.busy = 1, .job = *job, .pg = p + 1u};
+        return 1;
+    }
+    /* ... then a PG_EVICTED notice. */
+    for (uint32_t i = 0; i < MM_NOTES; i++) {
+        const struct mm_note *n = &m->note[i];
+        if (n->file == 0 || server_busy(m, n->file - 1u)) {
+            continue;
+        }
+        uint32_t f = n->file - 1u;
+        *job = (struct mm_job){.op = MM_PG_EVICTED, .file = f, .slot = m->file[f].slot, .page = n->page};
+        m->helper[h] = (struct mm_helper){.busy = 1, .job = *job};
+        m->note[i] = (struct mm_note){0};
+        return 1;
+    }
+    return 0;
+}
+
+/* Queued faults on file f's page fp, cached now: served. */
+static void serve_waiting(struct mm *m, uint32_t f, uint64_t fp)
+{
+    for (uint32_t i = 0; i < MM_WORK; i++) {
+        const struct mm_work *w = &m->work[i];
+        if (w->kind != MM_WK_FAULT || w->busy || fault_file(m, w->task, w->va) != (int)f) {
+            continue;
+        }
+        const struct mm_region *r = &m->task[w->task].reg[region_of(&m->task[w->task], w->va)];
+        if (r->foff + (w->va - r->va) == fp) {
+            (void)work_step(m, i, MM_HELPERS, NULL);
+        }
+    }
+}
+
+void mm_helper_done(struct mm *m, unsigned h, const struct mm_jobres *res)
+{
+    if (h >= MM_HELPERS || !m->helper[h].busy) {
+        return;
+    }
+    struct mm_helper hp = m->helper[h];
+    m->helper[h] = (struct mm_helper){0};
+    struct mm_work *w = hp.work != 0 ? &m->work[hp.work - 1u] : NULL;
+    uint32_t wi = hp.work - 1u;
+    if (w != NULL) {
+        w->busy = 0;
+    }
+    uint32_t f = hp.job.file;
+    struct mm_file *fl = &m->file[f];
+    int st = res->status;
+    switch (hp.job.op) {
+    case MM_PG_HELLO:
+        if (st == MM_PR_OK) {
+            fl->ready = 1;
+            fl->size = res->size;
+            fl->mmcap = res->mmcap;
+        }
+        if (w->gone) {
+            work_free(m, wi); /* answered into nothing when its task went: no region made */
+        } else if (st == MM_PR_OK) {
+            (void)work_step(m, wi, MM_HELPERS, NULL);
+        } else if (st != MM_PR_DEAD) {
+            if (res->mmcap != 0) {
+                (void)m->k.del(m->k.ctx, res->mmcap);
+            }
+            answer(m, w->token, MM_ANS_RESULT, MM_E_PAGER);
+            work_free(m, wi);
+            /* Others waiting on its PG_HELLO are refused too: the file never
+             * was (its record, never ready, is let go below). */
+            for (uint32_t i = 0; i < MM_WORK; i++) {
+                if (m->work[i].kind == MM_WK_MAP && m->work[i].file == f) {
+                    answer(m, m->work[i].token, MM_ANS_RESULT, MM_E_PAGER);
+                    work_free(m, i);
+                }
+            }
+        }
+        break;
+    case MM_PG_READ: {
+        uint32_t p = hp.pg - 1u;
+        struct mm_page *g = &m->pg[p];
+        if (st == MM_PR_OK && g->fpage < file_pages(fl)) {
+            g->state = MM_PS_CACHED;
+            g->age = ++m->clock;
+        } else {
+            cache_drop(m, p);
+        }
+        if (w->gone) {
+            work_free(m, wi); /* answered into nothing when its task went */
+        } else if (st == MM_PR_OK) {
+            (void)work_step(m, wi, MM_HELPERS, NULL); /* served now (or again in the queue) */
+        } else {
+            answer(m, w->token, MM_ANS_PASS, st == MM_PR_PAST_END ? MM_BUS_ADRERR : MM_BUS_OBJERR);
+            work_free(m, wi);
+        }
+        if (st == MM_PR_OK) {
+            serve_waiting(m, f, hp.job.page);
+        }
+        break;
+    }
+    case MM_PG_UNLOCK: {
+        uint32_t p = hp.pg - 1u;
+        struct mm_page *g = &m->pg[p];
+        if (st == MM_PR_OK && g->file == f + 1u && g->fpage == hp.job.page && g->state == MM_PS_CACHED) {
+            g->dirty = 1;
+            g->wberr = 0;
+        }
+        if (w->gone) {
+            work_free(m, wi);
+        } else if (st == MM_PR_OK) {
+            (void)work_step(m, wi, MM_HELPERS, NULL);
+        } else {
+            answer(m, w->token, MM_ANS_PASS, MM_BUS_OBJERR);
+            work_free(m, wi);
+        }
+        break;
+    }
+    case MM_PG_WRITE: {
+        uint32_t p = hp.pg - 1u;
+        struct mm_page *g = &m->pg[p];
+        int flushing = g->state == MM_PS_FLUSH_WRITING;
+        g->state = MM_PS_CACHED;
+        if (st != MM_PR_OK) {
+            g->dirty = 1; /* stays dirty, counted */
+            g->wberr = st == MM_PR_ERROR;
+            m->wb_errors += st == MM_PR_ERROR;
+            if (w != NULL) {
+                w->failed = 1;
+            }
+        } else {
+            g->wberr = 0;
+        }
+        if ((st == MM_PR_OK && flushing) || (g->refs == 0 && g->fpage >= file_pages(fl) && !fl->dead)) {
+            cache_drop(m, p); /* flushed, or past a new end */
+        }
+        if (w != NULL && w->gone) {
+            work_free(m, wi); /* a sync whose task went: the rest left to eviction and later syncs */
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    if (st == MM_PR_DEAD) {
+        mm_server_gone(m, fl->ident);
+    }
+    files_tidy(m);
+    mm_evict(m);
+}
+
 /* ---- the self-check ---- */
 
 #define FAULT(...)                                                                                 \
@@ -1276,6 +2533,155 @@ static int snprintf(char *s, unsigned long n, const char *fmt, ...)
     return 0;
 }
 #endif
+
+/* The file table, the cache, the queue and the helpers (0033). `before`:
+ * faults already found (only the first is described). */
+static unsigned check_files(const struct mm *m, char *msg, unsigned msglen, unsigned before)
+{
+    unsigned bad = before;
+    for (uint32_t f = 0; f < MM_FILES; f++) {
+        const struct mm_file *a = &m->file[f];
+        if (!a->live) {
+            if (a->ready || a->dead || a->slot != 0 || a->ident != 0 || a->mmcap != 0) {
+                FAULT("mm: free file record %u carries state", f);
+            }
+            continue;
+        }
+        for (uint32_t g = f + 1u; g < MM_FILES; g++) {
+            if (m->file[g].live && m->file[g].ident == a->ident && m->file[g].badge == a->badge) {
+                FAULT("mm: files %u and %u are one file (endpoint 0x%llx, badge %llu)", f, g,
+                      (unsigned long long)a->ident, (unsigned long long)a->badge);
+            }
+            if (m->file[g].live && m->file[g].ident == a->ident && m->file[g].dead != a->dead) {
+                FAULT("mm: files %u and %u of one server, one dead", f, g);
+            }
+        }
+    }
+    /* The cache: one page a (file, page), of a file mm has; in a helper's
+     * hands exactly when a helper names it; past the end only so. */
+    static uint8_t held[MM_PAGES];
+    for (uint32_t p = 0; p < MM_PAGES; p++) {
+        held[p] = 0;
+    }
+    uint32_t busy_on[MM_HELPERS];
+    for (unsigned h = 0; h < MM_HELPERS; h++) {
+        const struct mm_helper *hp = &m->helper[h];
+        busy_on[h] = MM_FILES;
+        if (!hp->busy) {
+            if (hp->work != 0 || hp->pg != 0 || hp->job.op != 0) {
+                FAULT("mm: helper %u idle but holds work", h);
+            }
+            continue;
+        }
+        if (!file_ok(m, hp->job.file) || hp->job.op < MM_PG_HELLO || hp->job.op > MM_PG_EVICTED ||
+            hp->work > MM_WORK || hp->pg > m->npages) {
+            FAULT("mm: helper %u holds a call on no file mm has", h);
+            continue;
+        }
+        busy_on[h] = hp->job.file;
+        for (unsigned o = 0; o < h; o++) {
+            if (busy_on[o] < MM_FILES && m->file[busy_on[o]].ident == m->file[hp->job.file].ident) {
+                FAULT("mm: helpers %u and %u both busy on server 0x%llx", o, h,
+                      (unsigned long long)m->file[hp->job.file].ident);
+            }
+        }
+        if (hp->work != 0 && (m->work[hp->work - 1u].kind == MM_WK_NONE || m->work[hp->work - 1u].busy != h + 1u)) {
+            FAULT("mm: helper %u's entry %u isn't marked its", h, hp->work - 1u);
+        }
+        int wants_page = hp->job.op == MM_PG_READ || hp->job.op == MM_PG_WRITE;
+        if (wants_page != (hp->pg != 0) && hp->job.op != MM_PG_UNLOCK) {
+            FAULT("mm: helper %u's call %u and its page %u", h, hp->job.op, hp->pg);
+        }
+        if (wants_page && hp->pg != 0) {
+            const struct mm_page *g = &m->pg[hp->pg - 1u];
+            int want = hp->job.op == MM_PG_READ ? g->state == MM_PS_LOADING
+                                                 : g->state == MM_PS_WRITING || g->state == MM_PS_FLUSH_WRITING;
+            if (!want || g->file != hp->job.file + 1u || g->fpage != hp->job.page) {
+                FAULT("mm: helper %u's page %u isn't in its hands", h, hp->pg - 1u);
+            }
+            held[hp->pg - 1u]++;
+        }
+    }
+    for (uint32_t p = 0; p < m->npages; p++) {
+        const struct mm_page *g = &m->pg[p];
+        if (g->file == 0) {
+            if (g->dirty || g->state != 0 || g->wbwant || g->wberr || g->fpage != 0) {
+                FAULT("mm: page %u, no file's, carries cache state", p);
+            }
+            continue;
+        }
+        if (!file_ok(m, g->file - 1u)) {
+            FAULT("mm: page %u is file %u's, not a file mm has", p, g->file);
+            continue;
+        }
+        if ((in_transit(g) ? 1u : 0u) != held[p] || g->state > MM_PS_FLUSH_WRITING) {
+            FAULT("mm: page %u in state %u, %u helpers hold it", p, g->state, held[p]);
+        }
+        if ((g->state == MM_PS_LOADING || g->state == MM_PS_FLUSHING || g->state == MM_PS_FLUSH_WRITING) &&
+            g->refs != 0) {
+            FAULT("mm: page %u in state %u is mapped", p, g->state);
+        }
+        if (g->state == MM_PS_LOADING && g->dirty) {
+            FAULT("mm: page %u dirty before it is read in", p);
+        }
+        if (!in_transit(g) && g->fpage >= file_pages(&m->file[g->file - 1u])) {
+            FAULT("mm: page %u is file %u's page %llu, past its end", p, g->file, (unsigned long long)g->fpage);
+        }
+        if (m->file[g->file - 1u].dead && g->refs == 0 && g->dirty && !in_transit(g)) {
+            FAULT("mm: page %u dirty, unmapped, its server dead: not dropped", p);
+        }
+        for (uint32_t q = p + 1u; q < m->npages; q++) {
+            if (m->pg[q].file == g->file && m->pg[q].fpage == g->fpage) {
+                FAULT("mm: pages %u and %u are both file %u's page %llu", p, q, g->file,
+                      (unsigned long long)g->fpage);
+            }
+        }
+    }
+    /* The queue: what a thread waits on, at most MM_FAULTERS; one PG_SYNC or
+     * PG_FLUSH a file; busy exactly when a helper holds it. */
+    unsigned threads = 0;
+    for (uint32_t i = 0; i < MM_WORK; i++) {
+        const struct mm_work *w = &m->work[i];
+        if (w->kind == MM_WK_NONE) {
+            if (w->busy || w->token != 0 || w->seq != 0) {
+                FAULT("mm: free entry %u carries state", i);
+            }
+            continue;
+        }
+        if (w->kind > MM_WK_PGFLUSH || w->seq == 0 || w->seq > m->seq) {
+            FAULT("mm: entry %u of kind %u is malformed", i, w->kind);
+            continue;
+        }
+        int thread = w->kind == MM_WK_FAULT || w->kind == MM_WK_MAP || w->kind == MM_WK_SYNC;
+        threads += (unsigned)thread;
+        if (thread && !w->gone && !task_ok(m, w->task)) {
+            FAULT("mm: entry %u waits for task %u, gone", i, w->task);
+        }
+        if (w->gone && !w->busy) {
+            FAULT("mm: entry %u answered into nothing, still queued", i);
+        }
+        if (w->kind != MM_WK_FAULT && !file_ok(m, w->file)) {
+            FAULT("mm: entry %u names file %u, not one mm has", i, w->file);
+        }
+        if (w->busy && (w->busy > MM_HELPERS || m->helper[w->busy - 1u].work != i + 1u)) {
+            FAULT("mm: entry %u marked busy by helper %u, which doesn't hold it", i, w->busy - 1u);
+        }
+        for (uint32_t j = i + 1u; !thread && j < MM_WORK; j++) {
+            if ((m->work[j].kind == MM_WK_PGSYNC || m->work[j].kind == MM_WK_PGFLUSH) && m->work[j].file == w->file) {
+                FAULT("mm: entries %u and %u are both file %u's", i, j, w->file);
+            }
+        }
+    }
+    if (threads > MM_FAULTERS) {
+        FAULT("mm: %u entries threads wait on, past MM_FAULTERS", threads);
+    }
+    for (uint32_t i = 0; i < MM_NOTES; i++) {
+        if (m->note[i].file != 0 && !file_ok(m, m->note[i].file - 1u)) {
+            FAULT("mm: notice %u names file %u, not one mm has", i, m->note[i].file);
+        }
+    }
+    return bad - before;
+}
 
 unsigned mm_check(const struct mm *m, char *msg, unsigned msglen)
 {
@@ -1327,7 +2733,29 @@ unsigned mm_check(const struct mm *m, char *msg, unsigned msglen)
                 continue;
             }
             refs[e->page]++;
-            shared_refs[e->page] += ri >= 0 && tk->reg[ri].shared;
+            shared_refs[e->page] += ri >= 0 && tk->reg[ri].shared && m->pg[e->page].file == 0;
+            /* 0033: a file region maps its file's pages at their place (or,
+             * MAP_PRIVATE, its own copies); nothing else maps a file's. */
+            const struct mm_page *g = &m->pg[e->page];
+            const struct mm_region *r = ri >= 0 ? &tk->reg[ri] : NULL;
+            if (r != NULL && g->file != 0 &&
+                (r->file != g->file || g->fpage != r->foff + (e->va - r->va) ||
+                 (g->state != MM_PS_CACHED && g->state != MM_PS_WRITING))) {
+                FAULT("mm: task %u maps file %u page %llu at 0x%llx, not its place (state %u)", t, g->file,
+                      (unsigned long long)g->fpage, (unsigned long long)e->va, g->state);
+            }
+            if (r != NULL && g->file == 0 && r->file != 0 && r->shared) {
+                FAULT("mm: task %u maps an anonymous page in a MAP_SHARED file region at 0x%llx", t,
+                      (unsigned long long)e->va);
+            }
+        }
+        for (unsigned i = 0; i < MM_REGIONS; i++) {
+            const struct mm_region *a = &tk->reg[i];
+            if (a->n != 0 && a->file != 0 &&
+                (a->file > MM_FILES || !m->file[a->file - 1u].live || !m->file[a->file - 1u].ready ||
+                 a->foff > UINT64_MAX - a->n)) {
+                FAULT("mm: task %u region %u maps file %u, not a file mm has", t, i, a->file);
+            }
         }
     }
     /* Region capabilities (0030): each page of an extent is that region's
@@ -1402,6 +2830,9 @@ unsigned mm_check(const struct mm *m, char *msg, unsigned msglen)
             FAULT("mm: page %u is in %u extents, marked %u, with %u mappings", p, kpages[p],
                   m->pg[p].kreg, m->pg[p].refs);
         }
+        if (m->pg[p].file != 0 && m->pg[p].kreg != 0) {
+            FAULT("mm: page %u is a file's and a region capability's", p);
+        }
         if (m->pg[p].refs != refs[p]) {
             FAULT("mm: page %u counts %u references, %u mappings name it", p, m->pg[p].refs, refs[p]);
         }
@@ -1411,7 +2842,7 @@ unsigned mm_check(const struct mm *m, char *msg, unsigned msglen)
             FAULT("mm: page %u is mapped in %u shared and %u private regions", p, shared_refs[p],
                   refs[p] - shared_refs[p]);
         }
-        nfree += m->pg[p].refs == 0 && m->pg[p].kreg == 0;
+        nfree += m->pg[p].refs == 0 && m->pg[p].kreg == 0 && m->pg[p].file == 0;
     }
     if (nfree != m->nfree) {
         FAULT("mm: %u pages free, nfree says %u", nfree, m->nfree);
@@ -1428,10 +2859,15 @@ unsigned mm_check(const struct mm *m, char *msg, unsigned msglen)
         ttables[r] = 0;
     }
     uint64_t charged = 0;
+    uint64_t own = 0;
     for (uint32_t p = 0; p < m->npages; p++) {
         const struct mm_page *g = &m->pg[p];
         int lostp = g->kreg != 0 && g->kreg <= MM_KREGIONS && m->kreg[g->kreg - 1u].lost;
-        int used = (g->refs != 0 || g->kreg != 0) && !lostp;
+        int used = (g->refs != 0 || g->kreg != 0 || g->file != 0) && !lostp;
+        if (g->tree == MM_TREE_MM && g->file != 0) {
+            own++; /* a cached page whose tree went: mm's own (0033) */
+            continue;
+        }
         if ((g->tree != 0) != used || g->tree > MM_MAX_TASKS ||
             (g->tree != 0 && !m->tree[g->tree - 1u].live)) {
             FAULT("mm: page %u charged to tree %u, in use %d", p, g->tree, used);
@@ -1479,14 +2915,19 @@ unsigned mm_check(const struct mm *m, char *msg, unsigned msglen)
             FAULT("mm: tree %u has no tasks but keeps a reservation, or is kept for nothing", r);
         }
     }
-    if (m->nfree + m->lost + charged != m->npages || m->nfree < unused_all(m)) {
-        FAULT("mm: %u free, %llu lost, %llu charged of %u pages; %llu reserved unused", m->nfree,
-              (unsigned long long)m->lost, (unsigned long long)charged, m->npages,
-              (unsigned long long)unused_all(m));
+    if (own != m->own) {
+        FAULT("mm: %llu pages counted mm's own, %llu charged to it", (unsigned long long)m->own,
+              (unsigned long long)own);
     }
+    if (m->nfree + m->lost + charged + own != m->npages || m->nfree < unused_all(m)) {
+        FAULT("mm: %u free, %llu lost, %llu charged, %llu mm's of %u pages; %llu reserved unused", m->nfree,
+              (unsigned long long)m->lost, (unsigned long long)charged, (unsigned long long)own,
+              m->npages, (unsigned long long)unused_all(m));
+    }
+    bad += check_files(m, msg, msglen, bad);
     uint32_t listed = 0;
     for (uint32_t p = m->free; p != 0 && listed <= m->npages; p = m->pg[p - 1u].next) {
-        if (p > m->npages || m->pg[p - 1u].refs != 0 || m->pg[p - 1u].kreg != 0) {
+        if (p > m->npages || m->pg[p - 1u].refs != 0 || m->pg[p - 1u].kreg != 0 || m->pg[p - 1u].file != 0) {
             FAULT("mm: the free list names page %u, in use or past the pool", p - 1u);
             break;
         }

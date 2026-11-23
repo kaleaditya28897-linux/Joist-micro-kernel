@@ -57,8 +57,35 @@
 #define MM_SPAN 512u   /* the kernel's JOIST_MAP_SPAN: one call's pages */
 #define MM_AROUND 16u  /* pages a read fault maps at most (0023) */
 
-/* Results (as joist_err: 0 is success). */
-enum { MM_OK = 0, MM_E_RANGE = 1, MM_E_NOMEM = 2, MM_E_STATE = 3, MM_E_KERNEL = 4 };
+/* File pages (0033; Phase 6 step 5): the files mm maps, the faults and
+ * requests waiting on a pager (one an entry: a faulting or calling thread's,
+ * at most MM_FAULTERS, and a file's PG_SYNC or PG_FLUSH), the helpers that
+ * make the calls, and the PG_EVICTED notices waiting for one. */
+#ifndef MM_FILES
+#define MM_FILES 64u
+#endif
+#ifndef MM_FAULTERS
+#define MM_FAULTERS 128u /* the kernel's threads: one waits on at most one entry */
+#endif
+#define MM_WORK (MM_FAULTERS + MM_FILES)
+#ifndef MM_HELPERS
+#define MM_HELPERS 4u
+#endif
+#ifndef MM_NOTES
+#define MM_NOTES 64u
+#endif
+#ifndef MM_LOW
+#define MM_LOW 16u /* eviction keeps at least this many pages free (mm.low) */
+#endif
+#ifndef MM_FRESH
+#define MM_FRESH 8u /* (mm.fresh) */
+#endif
+
+/* Results (as joist_err: 0 is success). MM_E_PAGER: the pager refused, failed
+ * or is gone. MM_PENDING: the reply waits for a helper (answered later through
+ * mm_pops.answer with the token given); never sent to a client. */
+enum { MM_OK = 0, MM_E_RANGE = 1, MM_E_NOMEM = 2, MM_E_STATE = 3, MM_E_KERNEL = 4, MM_E_PAGER = 5,
+       MM_PENDING = 0x100 };
 
 /* Permissions, as the kernel's (JOIST_MAP_W, JOIST_MAP_X); a region with
  * neither may be read. MM_NONE, alone: no access at all (PROT_NONE, and a
@@ -69,6 +96,18 @@ enum { MM_OK = 0, MM_E_RANGE = 1, MM_E_NOMEM = 2, MM_E_STATE = 3, MM_E_KERNEL = 
 #define MM_W 1u
 #define MM_X 2u
 #define MM_NONE 4u
+/* MAP_FILE only: MAP_SHARED (writes reach the file); without it, MAP_PRIVATE. */
+#define MM_SHARED 8u
+
+/* What mm passes on (0027; the owner's answer of 2026-11-21): glibc's
+ * si_code in bits 0-15, the signal in bits 16-23, as JOIST_PASS_CODE. */
+#define MM_SIGBUS 7u
+#define MM_SIGSEGV 11u
+#define MM_PASS_CODE(sig, c) ((uint64_t)(sig) << 16 | (uint64_t)(c))
+#define MM_SEGV_MAPERR MM_PASS_CODE(MM_SIGSEGV, 1u)
+#define MM_SEGV_ACCERR MM_PASS_CODE(MM_SIGSEGV, 2u)
+#define MM_BUS_ADRERR MM_PASS_CODE(MM_SIGBUS, 2u)
+#define MM_BUS_OBJERR MM_PASS_CODE(MM_SIGBUS, 3u)
 
 /* The kernel's errors mm tells apart (JOIST_E_*, J_E_*): a page mapped
  * already (map), or not the old page (map_replace). */
@@ -129,8 +168,11 @@ struct mm_kops {
 
 struct mm_region {
     uint64_t va, n;    /* first page, pages; n == 0: unused */
+    uint64_t foff;     /* a file region: the file's page at va */
     unsigned perms;    /* MM_W, MM_X, or MM_NONE alone */
-    uint8_t shared;    /* shared with another task (mm_share): never COW */
+    uint16_t file;     /* a file region (0033): the file's index plus one; 0: anonymous */
+    uint8_t shared;    /* shared with another task (mm_share), or a file's MAP_SHARED: never COW */
+    uint8_t fwrite;    /* a file region: its capability allowed writing (MAP_SHARED with W) */
 };
 
 struct mm_map {
@@ -170,10 +212,96 @@ struct mm_task {
 struct mm_page {
     uint32_t frame;  /* index into mm.frame */
     uint32_t off;    /* the page's offset in it */
-    uint32_t refs;   /* mappings of it; 0 and kreg 0: free */
+    uint32_t refs;   /* mappings of it; 0, kreg 0 and file 0: free */
     uint32_t next;   /* the free list (an index plus one) */
     uint32_t kreg;   /* the region capability whose extent holds it, plus one */
-    uint32_t tree;   /* the tree it is charged to, plus one; 0 while free */
+    uint32_t tree;   /* the tree it is charged to, plus one (MM_TREE_MM: mm's own); 0 while free */
+    /* The page cache (0033): a page of file `file` (index plus one; 0: not a
+     * file's), its page fpage, kept with or without mappers. */
+    uint32_t file;
+    uint64_t fpage;
+    uint64_t age;    /* when it was read in (eviction takes the oldest first) */
+    uint8_t dirty;   /* written since the file last had it (MAP_SHARED) */
+    uint8_t state;   /* MM_PG_*: in a helper's hands, or being flushed */
+    uint8_t wbwant;  /* eviction wants it written back */
+    uint8_t wberr;   /* its last write-back failed: eviction leaves it */
+};
+#define MM_TREE_MM 0xffffffffu /* a page's tree: mm's own count (0028, 0033) */
+enum { MM_PS_CACHED = 0, MM_PS_LOADING = 1, MM_PS_WRITING = 2, MM_PS_FLUSHING = 3,
+       MM_PS_FLUSH_WRITING = 4 };
+
+/* A file (0033): mm's capability to its pager (slot), which endpoint that
+ * names (cap_read's identity: the server) and its badge (the file there);
+ * its size; the capability to mm's endpoint it gave the server at PG_HELLO
+ * (badged with the index plus one); dead once the server is. */
+struct mm_file {
+    uint8_t live;
+    uint8_t ready;  /* PG_HELLO answered */
+    uint8_t dead;
+    uint32_t slot;
+    uint64_t ident;
+    uint64_t badge;
+    uint64_t size;  /* bytes */
+    uint32_t mmcap; /* mm's slot of the capability it gave (0: none yet) */
+};
+
+/* An entry of the work queue: a thread's (a fault, MAP_FILE's PG_HELLO, a
+ * client's SYNC) or a file's (PG_SYNC, PG_FLUSH, pager_return), answered
+ * through mm_pops.answer with its token. */
+enum { MM_WK_NONE = 0, MM_WK_FAULT, MM_WK_MAP, MM_WK_SYNC, MM_WK_PGSYNC, MM_WK_PGFLUSH };
+struct mm_work {
+    uint8_t kind;
+    uint8_t busy;   /* a helper has its call in hand: that helper plus one */
+    uint8_t gone;   /* its task went while it was in hand: answered into nothing */
+    uint8_t failed; /* a write-back of it failed */
+    uint8_t ret;    /* PG_FLUSH: pager_return (dirty pages dropped, not written) */
+    uint8_t fwrite; /* MAP */
+    uint32_t file;  /* index (all but FAULT) */
+    uint32_t task;  /* FAULT, MAP, SYNC */
+    uint64_t va;    /* FAULT: the page; MAP: the first */
+    unsigned access;/* FAULT: the access; MAP: permissions | MM_SHARED */
+    uint64_t page, n; /* file pages [page, page + n): MAP, SYNC, PG_SYNC, PG_FLUSH */
+    uint64_t at;    /* SYNC, PG_SYNC, PG_FLUSH: pages before page + at are done (each tried once) */
+    uint64_t seq;   /* its age: the oldest takeable first */
+    uint32_t token;
+};
+
+/* A pager call, as a helper makes it (0033's requests from mm). */
+enum { MM_PG_HELLO = 1, MM_PG_READ, MM_PG_WRITE, MM_PG_UNLOCK, MM_PG_EVICTED };
+struct mm_job {
+    unsigned op;
+    uint32_t file;  /* the file's index */
+    uint32_t slot;  /* mm's capability to its pager */
+    uint64_t badge; /* HELLO: the badge of the capability to mm to give it */
+    uint64_t page;  /* READ, WRITE, UNLOCK, EVICTED */
+    uint8_t *buf;   /* READ: where the page goes (a pool page); WRITE: the page */
+};
+/* Its outcome: OK, the page past the file's end (READ), the pager's error,
+ * or the pager gone (E_PEER, E_GONE). HELLO: the size, and mm's slot of the
+ * capability it gave. */
+enum { MM_PR_OK = 0, MM_PR_PAST_END, MM_PR_ERROR, MM_PR_DEAD };
+struct mm_jobres {
+    int status;
+    uint64_t size;
+    uint32_t mmcap;
+};
+struct mm_helper {
+    uint8_t busy;
+    uint32_t work;  /* its entry plus one; 0: mm's own (a write-back for eviction, a notice) */
+    struct mm_job job;
+    uint32_t pg;    /* READ, WRITE: the page, plus one */
+};
+struct mm_note {
+    uint32_t file;  /* index plus one; 0: empty */
+    uint64_t page;
+};
+
+/* What mm answers a saved reply with: a fault's verdict (resume, or a pass
+ * with its code), a request's result, or nothing (its task is gone). */
+enum { MM_ANS_RESUME = 1, MM_ANS_PASS, MM_ANS_RESULT, MM_ANS_GONE };
+struct mm_pops {
+    void *ctx;
+    void (*answer)(void *ctx, uint32_t token, unsigned kind, uint64_t value);
 };
 
 /* A region capability (0030) mm made for a task: the kernel's object, in
@@ -215,6 +343,24 @@ struct mm {
     uint64_t lost; /* pages of lost regions: out of the pool for good */
     struct mm_kregion kreg[MM_KREGIONS];
     uint32_t kreg_slot; /* mm's slot for kreg[0]'s capability: the server sets it */
+    /* File pages (0033). */
+    struct mm_pops pops;
+    struct mm_file file[MM_FILES];
+    struct mm_work work[MM_WORK];
+    struct mm_helper helper[MM_HELPERS];
+    struct mm_note note[MM_NOTES];
+    uint64_t seq;       /* the queue's clock */
+    uint64_t clock;     /* the cache's clock (mm_page.age) */
+    uint32_t fresh;     /* the pages read in last that eviction leaves (MM_FRESH): a thread
+                         * whose fault waited for one gets to use it (no livelock) */
+    uint64_t own;       /* pages charged to mm itself (MM_TREE_MM) */
+    uint32_t low;       /* eviction's low mark: MM_LOW, a test may set it */
+    /* Counted (reported; never reset). */
+    uint64_t lost_dirty;   /* dirty pages dropped: their server dead */
+    uint64_t wb_errors;    /* write-backs the pager refused */
+    uint64_t evicted;      /* cached pages evicted */
+    uint64_t notes_lost;   /* PG_EVICTED notices dropped, the ring full */
+    uint64_t scan_maps;    /* mappings looked at by the scans (eviction, flush, write-back) */
 };
 
 void mm_init(struct mm *m, const struct mm_kops *k);
@@ -277,6 +423,55 @@ int mm_fault(struct mm *m, uint32_t t, uint64_t va, unsigned access);
  * it serves but can't as SIGBUS's BUS_ADRERR. Changes nothing. */
 enum { MM_REFUSE_MAPERR = 1, MM_REFUSE_ACCERR = 2 };
 unsigned mm_fault_refusal(const struct mm *m, uint32_t t, uint64_t va, unsigned access);
+
+/* ---- file pages (0033; Phase 6 step 5) ----
+ *
+ * The pager's side: mm_pops.answer is called for every reply that waited
+ * (MM_PENDING, MM_FAULT_WAIT), with its token. */
+void mm_set_pops(struct mm *m, const struct mm_pops *p);
+
+/* A fault, whatever its region: MM_FAULT_RESUME; MM_FAULT_PASS with *code
+ * (MM_SEGV_*, MM_BUS_*); or MM_FAULT_WAIT, queued for a helper, answered
+ * later with token (a file page not cached, a MAP_SHARED page's first
+ * write). mm_fault is this, 1 for RESUME. */
+enum { MM_FAULT_RESUME = 1, MM_FAULT_PASS = 2, MM_FAULT_WAIT = 3 };
+int mm_fault_at(struct mm *m, uint32_t t, uint64_t va, unsigned access, uint32_t token,
+                uint64_t *code);
+
+/* MM_REQ_MAP_FILE: pages [va, va + n) of task t from file page fpage of the
+ * file whose pager capability mm now holds in slot (cap_read: the endpoint's
+ * identity ident, the badge), perms (MM_W, MM_X) | MM_SHARED; fwrite if the
+ * capability allows writing. One file a (ident, badge): a second capability
+ * to a file mm has is deleted. MM_OK, an error (slot deleted), or
+ * MM_PENDING: the file is new, its PG_HELLO waits for a helper, and the
+ * answer comes with token. */
+int mm_map_file(struct mm *m, uint32_t t, uint64_t va, uint64_t n, uint64_t fpage, unsigned perms,
+                int fwrite, uint32_t slot, uint64_t ident, uint64_t badge, uint32_t token);
+/* MM_REQ_SYNC (msync): the dirty pages of [va, va + n), within one region,
+ * written back: MM_OK (nothing to write), MM_PENDING, or an error. */
+int mm_sync(struct mm *m, uint32_t t, uint64_t va, uint64_t n, uint32_t token);
+/* The server's requests on file f (its badge less one): MM_REQ_PG_SYNC,
+ * MM_REQ_PG_FLUSH (ret: pager_return, dirty pages dropped unwritten), each
+ * MM_OK, MM_PENDING or an error (MM_E_STATE: one already waiting for f);
+ * MM_REQ_PG_SIZE (bytes): pages past it dropped, faults past it SIGBUS. */
+int mm_pg_sync(struct mm *m, uint32_t f, uint64_t page, uint64_t n, uint32_t token);
+int mm_pg_flush(struct mm *m, uint32_t f, uint64_t page, uint64_t n, int ret, uint32_t token);
+int mm_pg_size(struct mm *m, uint32_t f, uint64_t bytes);
+/* The server with that endpoint identity is gone (a dead-name notice on a
+ * file's capability; or a helper's call ended E_PEER): its files dead. */
+void mm_server_gone(struct mm *m, uint64_t ident);
+
+/* Helper h: take a call to make (1, *job filled) or none (0); and its
+ * outcome. Between the two, mm's records may change (other requests and
+ * faults go on); the pool page a READ or WRITE names is the helper's. */
+int mm_helper_take(struct mm *m, unsigned h, struct mm_job *job);
+void mm_helper_done(struct mm *m, unsigned h, const struct mm_jobres *r);
+
+/* Eviction (0033): while fewer than mm.low pages are free, the oldest clean
+ * file pages not mapped writable are unmapped from every task (a scan of the
+ * tasks' maps) and dropped; dirty ones are marked for write-back first.
+ * Every request and helper outcome runs it; a test may too. */
+void mm_evict(struct mm *m);
 
 /* mm's records, checked (for its tests and mm's own self-check): 0 if
  * sound, else the number of faults found, the first in msg. */

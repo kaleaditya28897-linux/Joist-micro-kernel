@@ -67,7 +67,8 @@ const char *const jx_op_name[JX_OPS] = {[JX_SPACE_CREATE] = "space_create",
                                         [JX_TICK] = "tick",
                                         [JX_SC_FALLBACK] = "sc_bind_fallback",
                                         [JX_REGION] = "region",
-                                        [JX_SET_PAGER] = "task_set_pager"};
+                                        [JX_SET_PAGER] = "task_set_pager",
+                                        [JX_CAP_READ] = "cap_read"};
 
 /* Relative frequency of each operation, out of their sum. */
 static const uint8_t weight[JX_OPS] = {
@@ -85,7 +86,7 @@ static const uint8_t weight[JX_OPS] = {
     [JX_MAP_QUERY] = 3,
     [JX_CONTINUE] = 4,     [JX_GIVE] = 4,
     [JX_OBJ_KILL] = 2,     [JX_COPY_BATCH] = 4,    [JX_TICK] = 6,        [JX_SC_FALLBACK] = 3,
-    [JX_REGION] = 6,       [JX_SET_PAGER] = 3};
+    [JX_REGION] = 6,       [JX_SET_PAGER] = 3,     [JX_CAP_READ] = 4};
 
 static uint64_t boot_budget;
 
@@ -558,6 +559,86 @@ static int hooks_agree(const struct joist_kernel *k, char *why, unsigned whylen)
     return 1;
 }
 
+/* Endpoint identities (0033), as seen through cap_read, kept apart from
+ * the kernel's generations: for each object index, the identity read for
+ * the endpoint there now (0: none read yet), and every identity an index
+ * has had before, retired when the executor sees its object go (after any
+ * step, the index holding no endpoint). A retired identity must never be
+ * read again; two endpoints never share one; one endpoint has one. (An
+ * endpoint freed and another made at its index within one step is missed:
+ * the shadow is conservative there.) */
+#define ID_RETIRED 4096u
+static struct {
+    uint64_t cur[JOIST_MAX_OBJECTS];
+    uint64_t retired[ID_RETIRED];
+    uint32_t nretired;
+    uint8_t had[JOIST_MAX_OBJECTS]; /* an identity retired at this index */
+} idsh;
+
+static int id_retired(uint64_t id)
+{
+    for (uint32_t i = 0; i < idsh.nretired && i < ID_RETIRED; i++) {
+        if (idsh.retired[i] == id) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* After each step: an index whose endpoint went retires its identity. */
+static void id_sweep(const struct joist_kernel *k)
+{
+    for (uint32_t i = 0; i < JOIST_MAX_OBJECTS; i++) {
+        if (idsh.cur[i] != 0 && k->obj[i].type != JOIST_OBJ_ENDPOINT) {
+            idsh.retired[idsh.nretired++ % ID_RETIRED] = idsh.cur[i];
+            idsh.cur[i] = 0;
+            idsh.had[i] = 1;
+        }
+    }
+}
+
+/* One capability read: its identity checked against the shadow. 0 if wrong. */
+static int id_check(const struct joist_kernel *k, uint32_t cs, uint32_t slot, uint32_t *obj,
+                    uint64_t *id, struct jx_stats *st, char *why, unsigned whylen)
+{
+    struct joist_cap c = {0};
+    joist_err e = joist_cap_read(k, cs, slot, &c);
+    *id = joist_cap_ident(k, &c);
+    *obj = 0;
+    int endpoint = e == JOIST_OK && c.type == JOIST_OBJ_ENDPOINT;
+    if (!endpoint) {
+        if (*id != 0) {
+            (void)snprintf(why, whylen, "0033: a %s capability (type %u) has identity 0x%llx",
+                           joist_err_name(e), c.type, (unsigned long long)*id);
+            return 0;
+        }
+        return 1;
+    }
+    *obj = c.obj;
+    st->idents++;
+    uint32_t o = c.obj - 1u;
+    if (*id == 0 || id_retired(*id)) {
+        (void)snprintf(why, whylen, "0033: endpoint %u read as 0x%llx: %s", o,
+                       (unsigned long long)*id, *id == 0 ? "none" : "an identity it had before");
+        return 0;
+    }
+    if (idsh.cur[o] != 0 && idsh.cur[o] != *id) {
+        (void)snprintf(why, whylen, "0033: endpoint %u was 0x%llx, now reads 0x%llx", o,
+                       (unsigned long long)idsh.cur[o], (unsigned long long)*id);
+        return 0;
+    }
+    for (uint32_t i = 0; i < JOIST_MAX_OBJECTS; i++) {
+        if (i != o && idsh.cur[i] == *id) {
+            (void)snprintf(why, whylen, "0033: endpoints %u and %u both read 0x%llx", i, o,
+                           (unsigned long long)*id);
+            return 0;
+        }
+    }
+    st->ident_reused += (unsigned long)(idsh.cur[o] == 0 && idsh.had[o]);
+    idsh.cur[o] = *id;
+    return 1;
+}
+
 void jx_begin(struct joist_kernel *k, struct jx_source *src)
 {
     joist_cspace root;
@@ -569,6 +650,7 @@ void jx_begin(struct joist_kernel *k, struct jx_source *src)
     }
     joist_init(k);
     memset(&hshadow, 0, sizeof hshadow);
+    memset(&idsh, 0, sizeof idsh);
     memset(jx_mem, 0xa5, sizeof jx_mem); /* lent pages must be zeroed before use */
     k->hooks = (struct joist_hooks){.space_new = hk_space_new,
                                     .space_gone = hk_space_gone,
@@ -637,7 +719,39 @@ struct last {
     uint64_t r1;      /* REPLY: its second (for a pass: the code) */
     int paged;        /* FAULT: the thread's task had a usable pager (0027) */
     uint64_t kind;    /* FAULT: the kind raised */
+    uint32_t rcs[2];  /* CAP_READ: two capabilities to read (space, slot) */
+    uint32_t rslot[2];
 };
+
+/* A slot of any live space naming object obj (plus one), chosen among them
+ * all; 0 if there is none (*cs, *slot unchanged). */
+static int pick_same(const struct joist_kernel *k, struct jx_source *src, uint32_t obj,
+                     uint32_t *cs, uint32_t *slot)
+{
+    uint32_t count = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t r = pass == 0 ? 0 : ch(src, count);
+        for (uint32_t s = 0; s < JOIST_MAX_CSPACES; s++) {
+            for (uint32_t i = 0; k->cs[s].live && i < JOIST_CSPACE_SLOTS; i++) {
+                const struct joist_cap *c = joist__slot_c(k, s, i);
+                if (c == NULL || c->obj != obj) {
+                    continue;
+                }
+                if (pass == 0) {
+                    count++;
+                } else if (r-- == 0) {
+                    *cs = s;
+                    *slot = i;
+                    return 1;
+                }
+            }
+        }
+        if (count == 0) {
+            return 0;
+        }
+    }
+    return 0;
+}
 
 /* Before a reply to `caller` (plus one): note whether it is a fault call,
  * and if so, resume it half the time (r[0] = JOIST_FAULT_RESUME) and
@@ -1136,6 +1250,21 @@ static joist_err apply(struct joist_kernel *k, struct jx_source *src, unsigned o
         joist_slot ts = pick_slot(k, src, cs, ch(src, 8) == 0 ? JOIST_OBJ_THREAD : JOIST_OBJ_TASK);
         return joist_task_set_pager(k, cs, ts, ps, flags);
     }
+    case JX_CAP_READ: {
+        /* Two capabilities read (0033), checked in jx_step: an endpoint's
+         * usually, any slot now and then; the second, half the time, one
+         * naming the first's object (another copy, perhaps in another
+         * space), so one endpoint is read through two. */
+        ls->rcs[0] = cs;
+        ls->rslot[0] = pick_slot(k, src, cs, ch(src, 4) == 0 ? JOIST_OBJ_NONE : JOIST_OBJ_ENDPOINT);
+        ls->rcs[1] = pick_space(k, src);
+        ls->rslot[1] = pick_slot(k, src, ls->rcs[1], JOIST_OBJ_ENDPOINT);
+        const struct joist_cap *c = cs < JOIST_MAX_CSPACES ? joist__slot_c(k, cs, ls->rslot[0]) : NULL;
+        if (c != NULL && c->obj != 0 && ch(src, 2) == 0) {
+            (void)pick_same(k, src, c->obj, &ls->rcs[1], &ls->rslot[1]);
+        }
+        return JOIST_OK;
+    }
     case JX_GROW:
     case JX_SHRINK: {
         /* A real leaf index (1 .. root - 1) 3 times in 4; else any, 0 and
@@ -1201,6 +1330,27 @@ int jx_step(struct joist_kernel *k, struct jx_source *src, struct jx_stats *st, 
     st->steps++;
     if (bad) {
         return 0;
+    }
+    /* 0033: identities of endpoints gone this step retire; then a read's
+     * identities checked against the shadow, and two reads of one endpoint
+     * agree (two of different ones can't: id_check keeps one identity an
+     * index). */
+    id_sweep(k);
+    if (op == JX_CAP_READ) {
+        uint32_t o[2];
+        uint64_t id[2];
+        for (int i = 0; i < 2; i++) {
+            if (!id_check(k, ls.rcs[i], ls.rslot[i], &o[i], &id[i], st, why, whylen)) {
+                return 0;
+            }
+        }
+        if (o[0] != 0 && o[1] != 0 && (o[0] == o[1]) != (id[0] == id[1])) {
+            (void)snprintf(why, whylen, "0033: endpoints %u and %u read as 0x%llx and 0x%llx",
+                           o[0] - 1u, o[1] - 1u, (unsigned long long)id[0],
+                           (unsigned long long)id[1]);
+            return 0;
+        }
+        st->ident_pairs += (unsigned long)(o[0] != 0 && o[0] == o[1]);
     }
     st->result[op][bucket(e)]++;
     if (w > st->max_work[op]) {

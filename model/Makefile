@@ -195,7 +195,10 @@ tla-mutate:
 # passed 16 GB in half an hour: a known limit (the owner, 2026-11-21). On
 # pve1's joist-cbmc (26 GB) all three were killed at 25.9 GiB (31 after
 # 610 s, 32 and 33 after 37 minutes), none with a verdict.
-CBMC_OPS  ?= 0 1 2 4 5 7 8 9 10 11 12 13 14 15 16 17 18 20 21 22 23 24 25 26 27 28 29 30 34
+# Operation 35 is cap_read with decision 0033's endpoint identity (two
+# reads, any slots); every operation also checks that an index's generation
+# moves only when its object is freed, and always then (Phase 6 step 5).
+CBMC_OPS  ?= 0 1 2 4 5 7 8 9 10 11 12 13 14 15 16 17 18 20 21 22 23 24 25 26 27 28 29 30 34 35
 CBMC_JOBS ?= 1
 cbmc:
 	@mkdir -p $(BUILD)/cbmc

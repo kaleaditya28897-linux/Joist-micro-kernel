@@ -277,6 +277,19 @@ static inline uint64_t j_frame_pages(uint64_t slot)
     return r.rax == J_OK ? r.r10 : 0;
 }
 
+/* An endpoint capability's identity (0033): equal for two capabilities
+ * exactly when they name one endpoint (alive or dead, while it lasts); 0
+ * if slot isn't an endpoint capability. Its index plus one in bits 0-31,
+ * the index's generation in 32-63 (J_IDENT_OBJ, J_IDENT_GEN). */
+static inline uint64_t j_endpoint_ident(uint64_t slot)
+{
+    struct j_regs r = {.rax = J_SYS_CAP_READ, .rdi = slot};
+    j_syscall(&r);
+    return r.rax == J_OK && (r.rdx & 0xffu) == J_ENDPOINT ? r.r10 : 0;
+}
+#define J_IDENT_OBJ(id) ((uint32_t)((id) & 0xffffffffu) - 1u)
+#define J_IDENT_GEN(id) ((uint32_t)((id) >> 32))
+
 /* Tasks, threads, memory. */
 static inline uint64_t j_task_create(uint64_t donation, uint64_t dst)
 {

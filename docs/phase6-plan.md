@@ -194,9 +194,9 @@ Phase 6 of §11: *Paging protocol and libpager*.
    exception handler.~~ Done 2026-11-21 (*Progress*).
 4. ~~**Decision 0033, the paging protocol** (choices 2-6 written out), for
    the owner's acceptance.~~ Accepted 2026-11-21 (*Progress*).
-5. **File pages in `mmlib`, host side:** the page cache, private and
+5. ~~**File pages in `mmlib`, host side:** the page cache, private and
    shared mappings, write-back, eviction, a dead server; the refinement
-   test with files; mutations.
+   test with files; mutations.~~ Done 2026-11-22 (*Progress*).
 6. **`mm` on Joist with helpers;** the synthetic pager and the stress
    test.
 7. **libpager on Joist,** and glibc's `mmap` of a file.
@@ -294,7 +294,13 @@ implementation's, so *(changeable)*.
   (`docs/testbed.md`), at the owner's suggestion: all three killed by the
   out-of-memory killer at 25.9 GiB, 31 in propositional reduction after
   610 s, 32 and 33 still converting SSA after 37 minutes; none reached a
-  verdict (`/srv/joist/handoff/p6-cbmc-watch/findings.md`). Found on the way: a first op-31 result in
+  verdict (`/srv/joist/handoff/p6-cbmc-watch/findings.md`).
+  Cut into paths (CBMC's `--paths lifo`, at the owner's asking): memory
+  fell to about 1 GB, but op 31 checked 5 791 paths in 12 hours without
+  finishing, op 32 4 573 in 9; none failed. Stopped (2026-11-23): the
+  owner chose to split them by function instead, the routing code proved
+  with task destruction and the scheduler's loan bookkeeping replaced by
+  over-approximating stubs. Found on the way: a first op-31 result in
   216 s meant nothing, since my 4-word copy loop failed its unwinding
   assertion and CBMC cuts every path past one (the loop is unrolled now).
 
@@ -366,3 +372,101 @@ of pages passes `SIGBUS`/`BUS_ADRERR`). The owner's choice: `cap_read`
 returns an endpoint capability's identity (object index and generation),
 so `mm` can tell two capabilities to one file or one server apart: a small
 kernel change, model first, in step 5.
+
+### Step 5: file pages in `mmlib`, host side; `cap_read`'s endpoint identity (2026-11-22, by a P53 hand-off, `/srv/joist/handoff/p6-step5`)
+
+Decision 0033 built in `mmlib` and the kernel core, as accepted (by a P53
+hand-off, `/srv/joist/handoff/p6-step5`); the choices inside it are the
+implementation's, so *(changeable)*.
+
+- **`cap_read`'s identity (Part A):** for an endpoint capability, `R10`
+  holds its object's index plus one (bits 0-31) and the index's generation
+  (bits 32-63); 0 for any other but a frame (its size, as before). The
+  generation is new: `obj_gen[JOIST_MAX_OBJECTS]` beside `obj_next` in the
+  kernel record, bumped at each free (never back to 0), 4 bytes an object
+  (1 KiB at 256), one store a free. An invariant (an index never used has
+  generation 0, a free one below the high-water mark not), 7 unit tests,
+  the property executor's `cap_read` against a shadow that retires an
+  index's identity when its endpoint goes, 4 model mutations, CBMC
+  operation 35 and, for every operation, "a generation moves exactly where
+  an object was freed". The ABI: `docs/abi.md`, `j_endpoint_ident` in
+  `user/lib/joist.h`, a host test, a kernel mutation.
+- **The file table** (`MM_FILES` 64): mm's capability to the pager, its
+  endpoint identity, badge, size, the capability to mm it gave at
+  `PG_HELLO`, ready and dead marks. One record a (identity, badge): a
+  second capability to a file mm has is deleted. `mm_map_file`
+  (`MM_REQ_MAP_FILE`): MM_OK, or MM_PENDING while a helper says PG_HELLO.
+- **The page cache is mm's page records** (file, file page, dirty, a state
+  while a helper holds it, an age): bounded by the pool; a page shared by
+  every mapping of it. MAP_PRIVATE: mapped read-only, a write copies (the
+  copy anonymous, its tree's). MAP_SHARED: read-only while clean, the
+  first write a PG_UNLOCK, then dirty and writable; a write-back makes every
+  mapper read-only first. Past the end: `SIGBUS`/`BUS_ADRERR`; the pager's
+  error or death: `BUS_OBJERR` (`mm_fault_at`: RESUME, PASS with the code,
+  or WAIT).
+- **The work queue and helpers:** `MM_WORK` = 128 entries threads wait on
+  (a fault, MAP_FILE's PG_HELLO, `MM_REQ_SYNC`) + one PG_SYNC/PG_FLUSH a
+  file; mm's own write-backs (a page mark) and PG_EVICTED notices (a ring of
+  64, best effort) after them. `mm_helper_take`/`mm_helper_done`: the
+  oldest entry whose server (endpoint identity) has no helper busy; what
+  needs no call is done at once; faults on one page share one read. A
+  task gone while its fault waits is answered into nothing; a page that
+  comes stays cached. `mm_pg_sync`, `mm_pg_flush` (and pager_return),
+  `mm_pg_size`, `mm_sync`, `mm_server_gone`; answers through a new ops
+  table, `struct mm_pops`.
+- **Eviction** below `mm.low`: the oldest clean file pages first, unmapped
+  from every mapper by one scan of the tasks' maps, then dirty ones
+  written back first; never anonymous memory, never a page in a helper's
+  hands, never the last `mm.fresh` (8) pages read in (found by the
+  refinement test: a page could be evicted before its waiting thread used
+  it, for ever). **Measured** on the host (mm alone): about 2 ns a mapping
+  scanned plus ~3 us; 64 tasks x 1000 pages, 0.14 ms a pass (a pass evicts
+  as many pages as it is short of). A reverse map is not needed on these
+  figures; Joist's (with the kernel's unmaps) are step 6's.
+- **A dead server:** its cached pages kept, mapped and served; a dirty one
+  dropped (counted) at its last unmap or when its file's last region goes;
+  faults on what isn't cached, and a clean page's first write, BUS_OBJERR;
+  a new MAP_FILE of it refused.
+- **Accounting (0028):** a cached page charged to the tree that faulted it
+  in, once; mm's own (`MM_TREE_MM`, `mm.own`) when that tree's last task
+  goes, mapped by another or not.
+- **`mm_check`** gains the file table, the cache, the queue and the
+  helpers, at most one busy a server. Each new record is listed against
+  0029 in the hand-off's findings: the file table, the regions' file
+  fields and the cache are restartable from the state frames (the dirty
+  bit by the write order: cleared after the mappers are made read-only);
+  the queue, saved replies, helpers and notices are not.
+- **Tests:** 17 unit tests (`test_mm.c`) with a simulated backing server
+  (two endpoints, four files, slow, error, past-the-end and death on
+  demand; the helpers' steps driven by the test); the eviction scan's
+  measurement (`test_mm_scan.c`); the refinement test's abstract machine
+  gains files: three files on two servers that die and start again (a new
+  endpoint, a new identity), V per file incarnation, MAP_SHARED writes
+  reaching disk only through a helper's PG_WRITE carrying V, nothing written
+  dropped silently, msync/PG_SYNC/PG_FLUSH checked on their answer, tasks
+  waiting on their saved replies, helpers held (slow) and servers hung at
+  random, errors injected, waiting tasks killed; every wait answered at the
+  end. 1200 steps a seed (750 before). 348 tests in each of the six builds
+  of `make -C model check`.
+- **Mutations:** 30 new (4 `ident-*`, 26 `mmf-*`: 0033's six and 20 more),
+  one re-pointed; `make -C model mutate`: 421 of 421.
+- **Runs:** `make -C model check` and `mutate` whole (P53); `make -C kernel
+  check` on joist-dev2 (103 selftests, `mmroot` emulated and under KVM on 1,
+  2 and 4 CPUs, 33 artifacts reproducible), `make -C kernel mutate` 64 of
+  64; CBMC: every operation of CBMC_OPS and 35 verified on joist-dev2 (31-33
+  stay the known limit).
+- **Found on the way** (each fixed, with a mutation): region capabilities'
+  runs could take a cached page with no mapper; a MAP_FILE whose task died
+  while its PG_HELLO was in hand was answered twice and could map into the
+  next task with that index; a fresh record for a server known dead; a
+  sync retrying a failed write; eviction livelock (above).
+- **The owner's answer (2026-11-23):** a write-back in flight while the
+  server shrinks a file and grows it again would reach the server as stale
+  data inside the file, which `mm` can't prevent alone. So `PG_WRITE` will
+  carry the file size `mm` knew when it sent the write, and libpager (step
+  7) drops a write for a page at or past that size if the file was
+  truncated since. Until then the refinement test grows a file only when
+  none of its writes is in a helper's hands.
+- **Not in this step:** `mm.c` is unchanged (it builds with the new
+  `mmlib`, anonymous memory only; `mm.elf` 29 -> 50 KB of text, 287 -> 373
+  KB of bss); helpers, `reply_save` and the real IPC are step 6.

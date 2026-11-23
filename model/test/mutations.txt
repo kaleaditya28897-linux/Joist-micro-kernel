@@ -292,7 +292,7 @@ mm-protect-uncovered @@ ../servers/mm/mmlib.c @@ if (covered != n) { @@ if (cove
 mm-protect-kernel-skipped @@ ../servers/mm/mmlib.c @@ if (m->k.protect(m->k.ctx, tk->slot, lo, j - i, pp) != 0) { @@ if (0) {
 mm-write-past-region @@ ../servers/mm/mmlib.c @@ if ((write && (r->perms & MM_W) == 0) || @@ if ((0 && write) ||
 mm-clone-no-downgrade @@ ../servers/mm/mmlib.c @@ if (m->k.protect(m->k.ctx, pt->slot, lo, j - i, r->perms & ~MM_W) != 0) { @@ if (0) {
-mm-clone-child-writable @@ ../servers/mm/mmlib.c @@ unsigned perms = r->shared ? r->perms : r->perms & ~MM_W; @@ unsigned perms = r->perms;
+mm-clone-child-writable @@ ../servers/mm/mmlib.c @@ unsigned perms = page_perms(m, e->page, r->perms, r->shared); @@ unsigned perms = r->perms;
 mm-clone-no-reference @@ ../servers/mm/mmlib.c @@         m->pg[e->page].refs++; @@         (void)0;
 mm-cow-not-copied @@ ../servers/mm/mmlib.c @@ if (!r->shared && m->pg[p].refs > 1u) { @@ if (!r->shared && m->pg[p].refs > 1u && 0) {
 mm-cow-copy-empty @@ ../servers/mm/mmlib.c @@ memcpy(bytes(m, (uint32_t)q), bytes(m, p), PAGE_BYTES); @@ (void)0;
@@ -430,3 +430,35 @@ winmem check touching  @@ ../glibc/sysdeps/joist/joist-winmem.c @@ r->page <= en
 mm-refuse-maperr-as-accerr @@ ../servers/mm/mmlib.c @@         return MM_REFUSE_MAPERR; /* outside every region */ @@         return MM_REFUSE_ACCERR;
 mm-refuse-guard-not-refused @@ ../servers/mm/mmlib.c @@         return MM_REFUSE_ACCERR; /* a guard: no access */ @@         return 0;
 mm-refuse-perms-not-refused @@ ../servers/mm/mmlib.c @@         return MM_REFUSE_ACCERR; /* not allowed by the region */ @@         return 0;
+# An endpoint capability's identity (0033; Phase 6 step 5): cap_read's index and generation.
+ident-one-for-two-endpoints @@ ../kernel/core/cspace.c @@     return JOIST_IDENT(c->obj - 1u, k->obj_gen[c->obj - 1u]); @@     return JOIST_IDENT(0u, k->obj_gen[c->obj - 1u]);
+ident-reused-old-generation @@ ../kernel/core/cspace.c @@         k->obj_gen[obj_index] = k->obj_gen[obj_index] == UINT32_MAX ? 1u : k->obj_gen[obj_index] + 1u; @@         k->obj_gen[obj_index] = k->obj_gen[obj_index] == 0u ? 1u : k->obj_gen[obj_index];
+ident-generation-not-read @@ ../kernel/core/cspace.c @@     return JOIST_IDENT(c->obj - 1u, k->obj_gen[c->obj - 1u]); @@     return JOIST_IDENT(c->obj - 1u, k->obj_gen[0] * 0u);
+ident-for-any-type @@ ../kernel/core/cspace.c @@ c->obj > JOIST_MAX_OBJECTS || c->type != JOIST_OBJ_ENDPOINT) { @@ c->obj > JOIST_MAX_OBJECTS) {
+# File pages in mm (0033; Phase 6 step 5): 0033's Verification list first, then more.
+mmf-dirty-page-dropped-silently @@ ../servers/mm/mmlib.c @@     return clean ? !g->dirty : g->dirty && !g->wbwant; @@     return clean ? 1 : g->dirty && !g->wbwant;
+mmf-private-write-reaches-the-file @@ ../servers/mm/mmlib.c @@     if (!r->shared) { @@     if (0) {
+mmf-past-end-read-served @@ ../servers/mm/mmlib.c @@         if (st == MM_PR_OK && g->fpage < file_pages(fl)) { @@         if (st != MM_PR_ERROR && st != MM_PR_DEAD) {
+mmf-past-end-kept-at-truncation @@ ../servers/mm/mmlib.c @@             cache_drop(m, p); /* (in a helper's hands: at its end) */ @@             (void)p;
+mmf-cached-page-charged-twice @@ ../servers/mm/mmlib.c @@         m->pg[c].refs++; @@         m->pg[c].refs++; m->tree[tk->tree].pages++;
+mmf-two-helpers-on-one-server @@ ../servers/mm/mmlib.c @@         if (m->helper[h].busy && m->file[m->helper[h].job.file].ident == m->file[f].ident) { @@         if (m->helper[h].busy && f > MM_FILES) {
+mmf-dead-servers-cached-page-unmapped @@ ../servers/mm/mmlib.c @@         if (g->file == 0 || !m->file[g->file - 1u].dead || in_transit(g)) { @@         if (g->file != 0 && m->file[g->file - 1u].dead && !in_transit(g)) { mark[p] = 1; unmap_marked(m); mark[p] = 0; } if (g->file == 0 || !m->file[g->file - 1u].dead || in_transit(g)) {
+mmf-shared-write-without-unlock @@ ../servers/mm/mmlib.c @@     if (g->dirty && g->state == MM_PS_CACHED) { @@     if (g->state == MM_PS_CACHED) {
+mmf-writeback-keeps-mappers-writable @@ ../servers/mm/mmlib.c @@     remap_marked(m); @@     (void)remap_marked;
+mmf-evict-from-one-task @@ ../servers/mm/mmlib.c @@             m->scan_maps++; @@             m->scan_maps++; if (t > 0) { tk->map[j++] = tk->map[i]; continue; }
+mmf-dead-dirty-kept-at-unmap @@ ../servers/mm/mmlib.c @@     if (m->file[g->file - 1u].dead && g->dirty && g->state == MM_PS_CACHED) { @@     if (g->file == 0) {
+mmf-flushed-page-served @@ ../servers/mm/mmlib.c @@         if (g->state != MM_PS_CACHED && g->state != MM_PS_WRITING) { @@         if (g->state == MM_PS_LOADING) {
+mmf-gone-not-answered @@ ../servers/mm/mmlib.c @@             answer(m, w->token, MM_ANS_GONE, 0); @@             (void)0;
+mmf-gone-map-answered-again @@ ../servers/mm/mmlib.c @@             work_free(m, wi); /* answered into nothing when its task went: no region made */ @@             (void)work_step(m, wi, MM_HELPERS, NULL);
+mmf-msync-without-writing @@ ../servers/mm/mmlib.c @@     return queue_add(m, &w) < 0 ? MM_E_NOMEM : MM_PENDING; @@     return (void)w, MM_OK;
+mmf-size-not-kept @@ ../servers/mm/mmlib.c @@     m->file[f].size = bytes; @@     (void)bytes;
+mmf-tree-pages-not-moved-to-mm @@ ../servers/mm/mmlib.c @@     if (m->tree[r].tasks == 0) { @@     if (0) {
+mmf-no-evicted-notice @@ ../servers/mm/mmlib.c @@                     note_add(m, f, fp); @@                     if (f > MM_FILES) note_add(m, f, fp);
+mmf-run-take-takes-cached @@ ../servers/mm/mmlib.c @@         if (m->pg[p].refs != 0 || m->pg[p].kreg != 0 || m->pg[p].file != 0) { @@         if (m->pg[p].refs != 0 || m->pg[p].kreg != 0) {
+mmf-one-record-two-files @@ ../servers/mm/mmlib.c @@         if (m->file[i].live && m->file[i].ident == ident && m->file[i].badge == badge) { @@         if (m->file[i].live && m->file[i].ident == ident) {
+mmf-two-records-one-file @@ ../servers/mm/mmlib.c @@         if (m->file[i].live && m->file[i].ident == ident && m->file[i].badge == badge) { @@         if (0) {
+mmf-fresh-page-evicted @@ ../servers/mm/mmlib.c @@     uint64_t horizon = m->clock > m->fresh ? m->clock - m->fresh : 0; @@     uint64_t horizon = m->clock;
+mmf-sync-retries-a-failed-write @@ ../servers/mm/mmlib.c @@             w->at = m->pg[p].fpage - w->page + 1u; @@             (void)0;
+mmf-write-error-cleans @@ ../servers/mm/mmlib.c @@             g->dirty = 1; /* stays dirty, counted */ @@             (void)0;
+mmf-dead-server-hello-allowed @@ ../servers/mm/mmlib.c @@             return MM_E_PAGER; /* its server is known dead */ @@             break;
+mmf-cached-page-freed-at-unmap @@ ../servers/mm/mmlib.c @@     if (--m->pg[p].refs == 0 && m->pg[p].file != 0) { @@     if (0) {

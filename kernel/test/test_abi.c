@@ -318,6 +318,37 @@ JT_TEST(abi_cap_read_reports_frames)
     JT_CHECK(clean());
 }
 
+JT_TEST(abi_cap_read_reports_endpoint_identity)
+{
+    /* 0033: R10 holds an endpoint's identity, the same through every
+     * capability to it, another for another endpoint, new when its index
+     * is used again; 0 for other types. */
+    setup();
+    joist_thread t;
+    JT_REQUIRE(joist_thread_create(&k, root, &t) == JOIST_OK);
+    JT_REQUIRE(joist_obj_create(&k, root, JOIST_OBJ_ENDPOINT, 2) == JOIST_OK);
+    JT_REQUIRE(joist_cap_mint(&k, root, 2, 3, JOIST_R_SEND, 9) == JOIST_OK);
+    JT_REQUIRE(joist_obj_create(&k, root, JOIST_OBJ_ENDPOINT, 4) == JOIST_OK);
+    JT_REQUIRE(joist_obj_create(&k, root, JOIST_OBJ_NOTIFICATION, 5) == JOIST_OK);
+    uint64_t id[4];
+    for (int i = 0; i < 4; i++) {
+        JT_REQUIRE(sys(t, ABI_CAP_READ, 2u + (unsigned)i, 0, 0, 0) == ABI_DONE &&
+                   k.th[t].regs.r[ABI_RAX] == JOIST_OK);
+        id[i] = k.th[t].regs.r[ABI_R10];
+    }
+    JT_CHECK(id[0] != 0 && id[1] == id[0] && id[2] != 0 && id[2] != id[0] && id[3] == 0);
+    JT_CHECK(id[0] == JOIST_IDENT(k.cs[root].slot[2].obj - 1u, 0u));
+    JT_REQUIRE(joist_cap_delete(&k, root, 4) == JOIST_OK);
+    JT_REQUIRE(joist_obj_create(&k, root, JOIST_OBJ_ENDPOINT, 6) == JOIST_OK);
+    JT_REQUIRE(sys(t, ABI_CAP_READ, 6, 0, 0, 0) == ABI_DONE);
+    uint64_t again = k.th[t].regs.r[ABI_R10];
+    JT_CHECK(JOIST_IDENT_OBJ(again) == JOIST_IDENT_OBJ(id[2]) && again != id[2] &&
+             JOIST_IDENT_GEN(again) == 1u);
+    JT_REQUIRE(sys(t, ABI_CAP_READ, 7, 0, 0, 0) == ABI_DONE); /* empty */
+    JT_CHECK(k.th[t].regs.r[ABI_RAX] == JOIST_E_EMPTY && k.th[t].regs.r[ABI_R10] == 0);
+    JT_CHECK(clean());
+}
+
 /* ---- decision 0022: the batched copy and revoke by kill ---- */
 
 JT_TEST(abi_cap_copy_batch_and_obj_kill)

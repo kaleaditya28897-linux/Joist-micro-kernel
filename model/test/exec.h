@@ -72,6 +72,7 @@ enum {
     JX_SC_FALLBACK, /* decision 0025 */
     JX_REGION,      /* decision 0030: create, add, map, unmap, protect */
     JX_SET_PAGER,   /* decision 0027 */
+    JX_CAP_READ,    /* decision 0033: an endpoint's identity */
     JX_OPS
 };
 
@@ -91,6 +92,9 @@ struct jx_stats {
     unsigned long passes;       /* pager replies of PASS that reached a handler (0027) */
     unsigned long passes_fatal; /* ... that found none: task or thread ended */
     unsigned long pass_refused; /* PASS from an exception handler: thread ended */
+    unsigned long idents;       /* endpoint identities read (0033) */
+    unsigned long ident_pairs;  /* ... two capabilities to one endpoint, read in one step */
+    unsigned long ident_reused; /* ... an index read before under an older identity */
     unsigned long mapped;       /* steps that left a mapping standing */
     unsigned long frames_dying; /* steps that left a frame dying while mapped (0020) */
     unsigned long tables;       /* steps that left a space with page tables (0021) */

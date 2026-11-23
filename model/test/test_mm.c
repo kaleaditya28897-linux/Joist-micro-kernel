@@ -1357,3 +1357,730 @@ JT_TEST(mm_tables_come_back_when_the_task_goes)
     uint32_t run = 0;
     JT_CHECK(k_donate(NULL, TE, &run) == 0 && (run == GROW0 || run == GROW0 + 1u) && nback == 1);
 }
+
+/* ---- file pages (0033; Phase 6 step 5) ----
+ *
+ * A simulated backing server: two servers (endpoints in root's SRV0 and
+ * SRV0 + 1), four files, each file's capability minted from its server's
+ * endpoint with the file's number plus one as badge, so mm tells files and
+ * servers apart by cap_read's identity (Part A) and the badge. A file's
+ * pages hold a pattern of (file, page) until written back. Calls fail on
+ * demand (sim.error), past a file's end, and once a server is dead. The
+ * helpers' steps are driven by the tests (helper(), drain()). */
+#define SRV0 64u
+#define FCAP 70u
+#define SIM_FILES 4u
+#define SIM_PAGES 16u
+static struct {
+    uint8_t data[SIM_FILES][SIM_PAGES][JOIST_PAGE_SIZE];
+    uint64_t size[SIM_FILES];
+    unsigned server[SIM_FILES];
+    int dead[2];
+    int error;          /* the next call fails */
+    unsigned calls[MM_PG_EVICTED + 1u];
+    uint32_t next_slot;
+} sim;
+struct ans {
+    uint32_t token;
+    unsigned kind;
+    uint64_t value;
+};
+static struct ans ans[256];
+static unsigned nans;
+static uint32_t next_token;
+
+static void k_answer(void *ctx, uint32_t token, unsigned kind, uint64_t value)
+{
+    (void)ctx;
+    if (nans < 256u) {
+        ans[nans++] = (struct ans){token, kind, value};
+    }
+}
+
+/* The answer given token, or 0 (kind) if none yet. */
+static unsigned answer_of(uint32_t token, uint64_t *value)
+{
+    for (unsigned i = nans; i-- > 0;) {
+        if (ans[i].token == token) {
+            *value = ans[i].value;
+            return ans[i].kind;
+        }
+    }
+    return 0;
+}
+
+static uint8_t pattern(unsigned f, uint64_t p, unsigned i)
+{
+    return (uint8_t)(f * 31u + p * 7u + i + 1u);
+}
+
+/* The world with files: servers A (files 0, 1) and B (files 2, 3), each
+ * file 6 pages but file 3 (2 pages and a half). */
+static void file_world(void)
+{
+    setup();
+    memset(&sim, 0, sizeof sim);
+    nans = 0;
+    next_token = 1;
+    for (unsigned f = 0; f < SIM_FILES; f++) {
+        sim.server[f] = f / 2u;
+        sim.size[f] = f == 3 ? 2u * JOIST_PAGE_SIZE + 100u : 6u * JOIST_PAGE_SIZE;
+        for (uint64_t p = 0; p < SIM_PAGES; p++) {
+            for (unsigned i = 0; i < JOIST_PAGE_SIZE; i++) {
+                sim.data[f][p][i] = pattern(f, p, i);
+            }
+        }
+    }
+    sim.next_slot = FCAP;
+    static const struct mm_pops pops = {.ctx = NULL, .answer = k_answer};
+    mm_set_pops(&m, &pops);
+    if (joist_cspace_grow(&k, root, 1) != JOIST_OK || joist_obj_create(&k, root, JOIST_OBJ_ENDPOINT, SRV0) != JOIST_OK ||
+        joist_obj_create(&k, root, JOIST_OBJ_ENDPOINT, SRV0 + 1u) != JOIST_OK) {
+        jt_fail(__FILE__, __LINE__, "the servers could not be made", 0);
+    }
+}
+
+/* A new capability to file f (minted from its server's endpoint): its
+ * slot, identity and badge. */
+static uint32_t file_cap(unsigned f, uint64_t *ident)
+{
+    uint32_t s = sim.next_slot++;
+    struct joist_cap cp = {0};
+    if (s >= 2u * JOIST_CNODE_LEAF ||
+        joist_cap_mint(&k, root, SRV0 + sim.server[f], s, JOIST_R_SEND, f + 1u) != JOIST_OK ||
+        joist_cap_read(&k, root, s, &cp) != JOIST_OK) {
+        jt_fail(__FILE__, __LINE__, "a file capability could not be made", 0);
+    }
+    *ident = joist_cap_ident(&k, &cp);
+    return s;
+}
+
+/* The simulated server's side of a call. */
+static void sim_call(const struct mm_job *j, struct mm_jobres *r)
+{
+    struct joist_cap cp = {0};
+    *r = (struct mm_jobres){0};
+    if (joist_cap_read(&k, root, j->slot, &cp) != JOIST_OK || cp.badge == 0 || cp.badge > SIM_FILES) {
+        r->status = MM_PR_DEAD; /* not a capability to a file: as a dead one */
+        return;
+    }
+    unsigned f = (unsigned)cp.badge - 1u;
+    sim.calls[j->op]++;
+    if (sim.dead[sim.server[f]]) {
+        r->status = MM_PR_DEAD;
+        return;
+    }
+    if (sim.error) {
+        sim.error--;
+        r->status = MM_PR_ERROR;
+        return;
+    }
+    uint64_t pages = (sim.size[f] + JOIST_PAGE_SIZE - 1u) / JOIST_PAGE_SIZE;
+    switch (j->op) {
+    case MM_PG_HELLO:
+        r->size = sim.size[f];
+        break;
+    case MM_PG_READ:
+        if (j->page >= pages) {
+            r->status = MM_PR_PAST_END;
+        } else {
+            memcpy(j->buf, sim.data[f][j->page], JOIST_PAGE_SIZE);
+        }
+        break;
+    case MM_PG_WRITE:
+        if (j->page < SIM_PAGES) {
+            memcpy(sim.data[f][j->page], j->buf, JOIST_PAGE_SIZE);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* Helper h's next call made and its outcome given: 1 if there was one. */
+static int helper(unsigned h)
+{
+    struct mm_job j;
+    if (!mm_helper_take(&m, h, &j)) {
+        return 0;
+    }
+    struct mm_jobres r;
+    sim_call(&j, &r);
+    mm_helper_done(&m, h, &r);
+    return 1;
+}
+
+static void drain(void)
+{
+    for (int any = 1; any;) {
+        any = 0;
+        for (unsigned h = 0; h < MM_HELPERS; h++) {
+            any |= helper(h);
+        }
+    }
+}
+
+/* MAP_FILE through to its answer (the helpers drained). */
+static int mapf(uint32_t task, uint64_t va, uint64_t n, uint64_t fpage, unsigned perms, unsigned f)
+{
+    uint64_t ident;
+    uint32_t s = file_cap(f, &ident);
+    uint32_t tok = next_token++;
+    int er = mm_map_file(&m, task, va, n, fpage, perms, 1, s, ident, f + 1u, tok);
+    if (er != MM_PENDING) {
+        return er;
+    }
+    drain();
+    uint64_t v = 0;
+    return answer_of(tok, &v) == MM_ANS_RESULT ? (int)v : -1;
+}
+
+/* A fault through to its answer: MM_FAULT_RESUME or MM_FAULT_PASS (*code);
+ * MM_FAULT_WAIT if still unanswered after the helpers drained. */
+static int fault_f(uint32_t task, uint64_t va, unsigned access, uint64_t *code)
+{
+    uint32_t tok = next_token++;
+    *code = 0;
+    int r = mm_fault_at(&m, task, va, access, tok, code);
+    if (r != MM_FAULT_WAIT) {
+        return r;
+    }
+    drain();
+    unsigned kind = answer_of(tok, code);
+    return kind == MM_ANS_RESUME ? MM_FAULT_RESUME : kind == MM_ANS_PASS ? MM_FAULT_PASS : MM_FAULT_WAIT;
+}
+
+/* mm's record of the simulation's file f (its badge is f + 1), or MM_FILES. */
+static uint32_t mm_file_of(unsigned f)
+{
+    for (uint32_t i = 0; i < MM_FILES; i++) {
+        if (m.file[i].live && m.file[i].badge == f + 1u) {
+            return i;
+        }
+    }
+    return MM_FILES;
+}
+
+/* The cached page of the simulation's file f's page p, or -1. */
+static int64_t cached(unsigned f, uint64_t p)
+{
+    uint32_t i = mm_file_of(f);
+    for (uint32_t q = 0; i < MM_FILES && q < m.npages; q++) {
+        if (m.pg[q].file == i + 1u && m.pg[q].fpage == p) {
+            return q;
+        }
+    }
+    return -1;
+}
+
+JT_TEST(mm_file_read_fault_waits_for_a_helper)
+{
+    file_world();
+    JT_REQUIRE(mapf(t, 0x400, 4, 1, 0, 0) == MM_OK); /* file 0's pages 1-4, read-only, private */
+    JT_CHECK(sim.calls[MM_PG_HELLO] == 1 && m.file[0].ready && m.file[0].size == 6u * JOIST_PAGE_SIZE);
+    uint64_t code = 0;
+    uint32_t tok = next_token++;
+    JT_CHECK(mm_fault_at(&m, t, 0x401, MM_ACCESS_READ, tok, &code) == MM_FAULT_WAIT);
+    JT_CHECK(pte(0x401) == 0 && clean());
+    /* The helper's steps, one at a time: take, the call, done. */
+    struct mm_job j;
+    JT_REQUIRE(mm_helper_take(&m, 0, &j) == 1);
+    JT_CHECK(j.op == MM_PG_READ && j.page == 2 && j.file == 0 && clean());
+    JT_CHECK(mm_helper_take(&m, 1, &j) == 0); /* nothing else */
+    struct mm_jobres r;
+    JT_REQUIRE(mm_helper_take(&m, 0, &j) == 0); /* busy */
+    j = m.helper[0].job;
+    sim_call(&j, &r);
+    mm_helper_done(&m, 0, &r);
+    uint64_t v = 0;
+    JT_CHECK(answer_of(tok, &v) == MM_ANS_RESUME);
+    JT_CHECK(seen(0x401) != NULL && seen(0x401)[5] == pattern(0, 2, 5) && (pte(0x401) & JOIST_PTE_W) == 0);
+    /* Cached: the next fault there, and another mapping's, are served at once. */
+    int64_t p = cached(0, 2);
+    JT_CHECK(p >= 0 && m.pg[p].refs == 1 && m.pg[p].tree == m.task[t].tree + 1u);
+    JT_CHECK(mm_unmap(&m, t, 0x401, 1) == MM_OK && m.pg[p].refs == 0 && cached(0, 2) == p);
+    JT_CHECK(mm_map_anon(&m, t, 0x401, 1, 0) == MM_OK && mm_unmap(&m, t, 0x401, 1) == MM_OK);
+    JT_REQUIRE(mapf(t, 0x500, 2, 2, 0, 0) == MM_OK);
+    JT_CHECK(mm_fault_at(&m, t, 0x500, MM_ACCESS_READ, 99, &code) == MM_FAULT_RESUME && seen(0x500) == m.k.page(NULL, POOL, m.pg[p].off));
+    JT_CHECK(sim.calls[MM_PG_READ] == 1 && sim.calls[MM_PG_HELLO] == 1 && clean());
+}
+
+JT_TEST(mm_file_one_record_a_file_one_page_a_file_page)
+{
+    file_world();
+    more_tasks();
+    /* Two capabilities to file 0 (two mints): one record, the duplicate
+     * deleted; file 1 (another badge, the same server): another record. */
+    JT_REQUIRE(mapf(t, 0x400, 4, 0, 0, 0) == MM_OK);
+    JT_REQUIRE(mapf(d, 0x800, 4, 0, MM_SHARED, 0) == MM_OK);
+    JT_REQUIRE(mapf(d, 0x900, 4, 0, 0, 1) == MM_OK);
+    unsigned live = 0;
+    for (uint32_t f = 0; f < MM_FILES; f++) {
+        live += m.file[f].live;
+    }
+    JT_CHECK(live == 2 && sim.calls[MM_PG_HELLO] == 2);
+    struct joist_cap cp;
+    JT_CHECK(joist_cap_read(&k, root, FCAP + 1u, &cp) == JOIST_E_EMPTY); /* the duplicate */
+    uint64_t code;
+    JT_REQUIRE(fault_f(t, 0x401, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(d, 0x801, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(d, 0x901, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    /* One pool page for file 0's page 1, mapped in both; file 1's apart. */
+    JT_CHECK(seen(0x401) == seen_in(D, 0x801) && seen_in(D, 0x901) != seen(0x401));
+    JT_CHECK(m.pg[cached(0, 1)].refs == 2 && sim.calls[MM_PG_READ] == 2 && clean());
+}
+
+JT_TEST(mm_file_private_write_copies_and_never_reaches_the_file)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 4, 0, MM_W, 0) == MM_OK);
+    JT_REQUIRE(mapf(d, 0x800, 4, 0, 0, 0) == MM_OK);
+    uint64_t code;
+    JT_REQUIRE(fault_f(d, 0x800, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(t, 0x400, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    int64_t p = cached(0, 0);
+    JT_CHECK((pte(0x400) & JOIST_PTE_W) == 0); /* read-only, the region writable */
+    uint32_t before = m.nfree;
+    JT_REQUIRE(fault_f(t, 0x400, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME);
+    JT_CHECK(m.nfree == before - 1u && (pte(0x400) & JOIST_PTE_W) != 0 && seen(0x400) != seen_in(D, 0x800));
+    JT_CHECK(seen(0x400)[9] == pattern(0, 0, 9)); /* a copy */
+    seen(0x400)[9] = 0xee;
+    JT_CHECK(seen_in(D, 0x800)[9] == pattern(0, 0, 9) && m.pg[p].refs == 1 && !m.pg[p].dirty);
+    /* The copy is anonymous, T's tree's; nothing is ever written back. */
+    int64_t mi = -1;
+    for (uint32_t i = 0; i < m.task[t].nmap; i++) {
+        mi = m.task[t].map[i].va == 0x400 ? (int64_t)i : mi;
+    }
+    JT_CHECK(mi >= 0 && m.pg[m.task[t].map[mi].page].file == 0 && m.pg[m.task[t].map[mi].page].tree == m.task[t].tree + 1u);
+    /* A write fault on a page not there yet: copied at once. */
+    JT_REQUIRE(fault_f(t, 0x402, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    JT_CHECK(seen(0x402)[0] == pattern(0, 2, 0) && cached(0, 2) >= 0 && m.pg[cached(0, 2)].refs == 0);
+    JT_CHECK(mm_sync(&m, t, 0x400, 4, 5) == MM_OK);
+    drain();
+    JT_CHECK(sim.calls[MM_PG_WRITE] == 0 && sim.calls[MM_PG_UNLOCK] == 0 && sim.data[0][0][9] == pattern(0, 0, 9));
+    JT_CHECK(clean());
+}
+
+JT_TEST(mm_file_shared_write_unlocks_dirties_and_syncs)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 4, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    JT_REQUIRE(mapf(d, 0x800, 4, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    uint64_t code;
+    JT_REQUIRE(fault_f(t, 0x401, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_CHECK((pte(0x401) & JOIST_PTE_W) == 0);
+    /* The first write: a PG_UNLOCK by a helper, then dirty and writable. */
+    uint32_t tok = next_token++;
+    JT_REQUIRE(mm_fault_at(&m, t, 0x401, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, tok, &code) == MM_FAULT_WAIT);
+    struct mm_job j;
+    JT_REQUIRE(mm_helper_take(&m, 2, &j) == 1 && j.op == MM_PG_UNLOCK && j.page == 1);
+    struct mm_jobres r;
+    sim_call(&j, &r);
+    mm_helper_done(&m, 2, &r);
+    int64_t p = cached(0, 1);
+    JT_CHECK(answer_of(tok, &code) == MM_ANS_RESUME && m.pg[p].dirty && (pte(0x401) & JOIST_PTE_W) != 0);
+    seen(0x401)[3] = 0x77;
+    /* D sees it at once (one page), and writes it without an unlock (dirty). */
+    JT_REQUIRE(fault_f(d, 0x801, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    JT_CHECK(seen_in(D, 0x801)[3] == 0x77 && sim.calls[MM_PG_UNLOCK] == 1);
+    seen_in(D, 0x801)[4] = 0x78;
+    JT_CHECK(sim.data[0][1][3] == pattern(0, 1, 3)); /* not yet the file's */
+    /* msync: written back, clean, read-only in both again. */
+    tok = next_token++;
+    JT_REQUIRE(mm_sync(&m, t, 0x400, 4, tok) == MM_PENDING);
+    drain();
+    JT_CHECK(answer_of(tok, &code) == MM_ANS_RESULT && code == MM_OK);
+    JT_CHECK(sim.data[0][1][3] == 0x77 && sim.data[0][1][4] == 0x78 && sim.calls[MM_PG_WRITE] == 1);
+    JT_CHECK(!m.pg[p].dirty && (pte(0x401) & JOIST_PTE_W) == 0 && (pte_in(D, 0x801) & JOIST_PTE_W) == 0);
+    /* Clean: the next write unlocks again; a sync with nothing dirty is done at once. */
+    JT_REQUIRE(fault_f(d, 0x801, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME);
+    JT_CHECK(sim.calls[MM_PG_UNLOCK] == 2 && m.pg[p].dirty);
+    JT_CHECK(mm_sync(&m, t, 0x402, 2, 1) == MM_OK);
+    JT_CHECK(mm_sync(&m, t, 0x3ff, 2, 1) == MM_E_STATE && clean());
+}
+
+JT_TEST(mm_file_past_the_end_passes_bus_adrerr)
+{
+    file_world();
+    JT_REQUIRE(mapf(t, 0x400, 4, 1, 0, 3) == MM_OK); /* file 3: pages 0-2 (the last partial) */
+    uint64_t code;
+    JT_CHECK(fault_f(t, 0x401, MM_ACCESS_READ, &code) == MM_FAULT_RESUME); /* page 2: partial */
+    JT_CHECK(fault_f(t, 0x402, MM_ACCESS_READ, &code) == MM_FAULT_PASS && code == MM_BUS_ADRERR);
+    JT_CHECK(sim.calls[MM_PG_READ] == 1 && pte(0x402) == 0);
+    /* The server says so itself (its file shrank, mm not told): the same. */
+    sim.size[3] = JOIST_PAGE_SIZE;
+    JT_CHECK(fault_f(t, 0x400, MM_ACCESS_READ, &code) == MM_FAULT_PASS && code == MM_BUS_ADRERR);
+    JT_CHECK(cached(3, 1) < 0 && m.nfree == POOL_PAGES - 1u && clean());
+}
+
+JT_TEST(mm_file_pager_error_passes_bus_objerr)
+{
+    file_world();
+    JT_REQUIRE(mapf(t, 0x400, 4, 0, MM_W | MM_SHARED, 2) == MM_OK);
+    uint64_t code;
+    sim.error = 1;
+    JT_CHECK(fault_f(t, 0x400, MM_ACCESS_READ, &code) == MM_FAULT_PASS && code == MM_BUS_OBJERR);
+    JT_CHECK(cached(2, 0) < 0 && m.nfree == POOL_PAGES);
+    JT_REQUIRE(fault_f(t, 0x400, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    sim.error = 1; /* the unlock refused */
+    JT_CHECK(fault_f(t, 0x400, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_PASS && code == MM_BUS_OBJERR);
+    JT_CHECK(!m.pg[cached(2, 0)].dirty);
+    /* A write-back refused: the page stays dirty, counted, and the sync says so. */
+    JT_REQUIRE(fault_f(t, 0x400, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME);
+    sim.error = 1;
+    uint32_t tok = next_token++;
+    JT_REQUIRE(mm_sync(&m, t, 0x400, 1, tok) == MM_PENDING);
+    drain();
+    JT_CHECK(answer_of(tok, &code) == MM_ANS_RESULT && code == MM_E_PAGER);
+    JT_CHECK(m.pg[cached(2, 0)].dirty && m.pg[cached(2, 0)].wberr && m.wb_errors == 1 && clean());
+    /* Eviction leaves it; a sync that succeeds clears it. */
+    tok = next_token++;
+    JT_REQUIRE(mm_sync(&m, t, 0x400, 1, tok) == MM_PENDING);
+    drain();
+    JT_CHECK(answer_of(tok, &code) == MM_ANS_RESULT && code == MM_OK && !m.pg[cached(2, 0)].wberr);
+    /* A MAP_FILE whose PG_HELLO fails: refused, its capability let go. */
+    sim.error = 1;
+    JT_CHECK(mapf(t, 0x600, 1, 0, 0, 1) == MM_E_PAGER);
+    unsigned live = 0;
+    for (uint32_t f = 0; f < MM_FILES; f++) {
+        live += m.file[f].live;
+    }
+    JT_CHECK(live == 1 && clean());
+}
+
+JT_TEST(mm_file_dead_server_keeps_its_cached_pages)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    JT_REQUIRE(mapf(d, 0x800, 6, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    uint64_t code;
+    JT_REQUIRE(fault_f(t, 0x400, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(t, 0x401, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(d, 0x801, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(t, 0x402, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    seen(0x401)[0] = 0x55;
+    JT_REQUIRE(mm_unmap(&m, t, 0x402, 1) == MM_OK); /* dirty, unmapped, cached */
+    sim.dead[0] = 1;
+    uint64_t ident = m.file[0].ident;
+    mm_server_gone(&m, ident);
+    JT_CHECK(m.file[0].dead && m.lost_dirty == 1 && cached(0, 2) < 0); /* never to be written */
+    /* What is cached stays mapped and served, the dirty page too. */
+    JT_CHECK(seen(0x400) != NULL && seen(0x401)[0] == 0x55 && seen_in(D, 0x801)[0] == 0x55);
+    JT_CHECK(fault_f(d, 0x800, MM_ACCESS_READ, &code) == MM_FAULT_RESUME && seen_in(D, 0x800) == seen(0x400));
+    /* Not cached: BUS_OBJERR; a clean page's first write too (no unlock). */
+    JT_CHECK(fault_f(t, 0x403, MM_ACCESS_READ, &code) == MM_FAULT_PASS && code == MM_BUS_OBJERR);
+    JT_CHECK(fault_f(t, 0x400, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_PASS && code == MM_BUS_OBJERR);
+    /* The dirty page dropped when its last mapper goes, counted. */
+    JT_REQUIRE(mm_unmap(&m, t, 0x401, 1) == MM_OK && cached(0, 1) >= 0);
+    JT_REQUIRE(mm_unmap(&m, d, 0x801, 1) == MM_OK);
+    JT_CHECK(cached(0, 1) < 0 && m.lost_dirty == 2);
+    /* A new MAP_FILE of a dead server's file is refused; a sync says so. */
+    JT_CHECK(mapf(t, 0x600, 1, 0, 0, 0) == MM_E_PAGER && mapf(t, 0x600, 1, 0, 0, 1) != MM_OK);
+    JT_CHECK(mm_sync(&m, t, 0x400, 1, 7) == MM_E_PAGER && clean());
+    /* All mappings gone: the file's record let go with its last page. */
+    JT_REQUIRE(mm_unmap(&m, t, 0x400, 6) == MM_OK && mm_unmap(&m, d, 0x800, 6) == MM_OK);
+    JT_CHECK(!m.file[0].live && m.nfree == POOL_PAGES && clean());
+}
+
+JT_TEST(mm_file_dead_server_mid_call_ends_the_fault)
+{
+    file_world();
+    JT_REQUIRE(mapf(t, 0x400, 4, 0, 0, 0) == MM_OK);
+    uint64_t code;
+    JT_REQUIRE(mm_fault_at(&m, t, 0x400, MM_ACCESS_READ, 50, &code) == MM_FAULT_WAIT);
+    JT_REQUIRE(mm_fault_at(&m, t, 0x401, MM_ACCESS_READ, 51, &code) == MM_FAULT_WAIT);
+    struct mm_job j;
+    JT_REQUIRE(mm_helper_take(&m, 0, &j) == 1 && j.op == MM_PG_READ);
+    sim.dead[0] = 1; /* its call ends E_PEER */
+    struct mm_jobres r;
+    sim_call(&j, &r);
+    JT_CHECK(r.status == MM_PR_DEAD);
+    mm_helper_done(&m, 0, &r);
+    JT_CHECK(answer_of(50, &code) == MM_ANS_PASS && code == MM_BUS_OBJERR);
+    JT_CHECK(answer_of(51, &code) == MM_ANS_PASS && code == MM_BUS_OBJERR); /* the other at once */
+    JT_CHECK(m.file[0].dead && m.nfree == POOL_PAGES && clean());
+}
+
+JT_TEST(mm_file_one_helper_a_server_a_hung_one_holds_only_its_own)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, 0, 0) == MM_OK); /* server A */
+    JT_REQUIRE(mapf(t, 0x500, 6, 0, 0, 1) == MM_OK); /* server A, another file */
+    JT_REQUIRE(mapf(d, 0x800, 6, 0, 0, 2) == MM_OK); /* server B */
+    uint64_t code;
+    for (unsigned i = 0; i < 3; i++) {
+        JT_REQUIRE(mm_fault_at(&m, t, 0x400 + i, MM_ACCESS_READ, 100 + i, &code) == MM_FAULT_WAIT);
+        JT_REQUIRE(mm_fault_at(&m, t, 0x500 + i, MM_ACCESS_READ, 110 + i, &code) == MM_FAULT_WAIT);
+        JT_REQUIRE(mm_fault_at(&m, d, 0x800 + i, MM_ACCESS_READ, 120 + i, &code) == MM_FAULT_WAIT);
+    }
+    /* Helper 0 takes A's first and hangs; the others may take only B's. */
+    struct mm_job hung;
+    JT_REQUIRE(mm_helper_take(&m, 0, &hung) == 1 && hung.file == 0);
+    for (unsigned n = 0; n < 3; n++) {
+        for (unsigned h = 1; h < MM_HELPERS; h++) {
+            struct mm_job j;
+            if (mm_helper_take(&m, h, &j)) {
+                JT_CHECK(m.file[j.file].ident != m.file[0].ident);
+                JT_CHECK(clean());
+                struct mm_jobres r;
+                sim_call(&j, &r);
+                mm_helper_done(&m, h, &r);
+            }
+        }
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        JT_CHECK(answer_of(120 + i, &code) == MM_ANS_RESUME);
+        JT_CHECK(answer_of(100 + i, &code) == 0 && answer_of(110 + i, &code) == 0);
+    }
+    /* A's work waits for its one helper: never two on it. */
+    for (unsigned h = 1; h < MM_HELPERS; h++) {
+        struct mm_job j;
+        JT_CHECK(mm_helper_take(&m, h, &j) == 0);
+    }
+    /* Two helpers on one server: mm_check says so. */
+    m.helper[1] = m.helper[0];
+    m.helper[1].work = 0;
+    m.helper[1].pg = 0;
+    m.helper[1].job.op = MM_PG_EVICTED;
+    JT_CHECK(mm_check(&m, NULL, 0) != 0);
+    m.helper[1] = (struct mm_helper){0};
+    struct mm_jobres r;
+    sim_call(&hung, &r);
+    mm_helper_done(&m, 0, &r);
+    drain();
+    for (unsigned i = 0; i < 3; i++) {
+        JT_CHECK(answer_of(100 + i, &code) == MM_ANS_RESUME && answer_of(110 + i, &code) == MM_ANS_RESUME);
+    }
+    JT_CHECK(clean());
+}
+
+JT_TEST(mm_file_faults_on_one_page_share_one_read)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 2, 0, 0, 0) == MM_OK);
+    JT_REQUIRE(mapf(d, 0x800, 2, 0, 0, 0) == MM_OK);
+    uint64_t code;
+    JT_REQUIRE(mm_fault_at(&m, t, 0x400, MM_ACCESS_READ, 60, &code) == MM_FAULT_WAIT);
+    JT_REQUIRE(mm_fault_at(&m, d, 0x800, MM_ACCESS_READ, 61, &code) == MM_FAULT_WAIT);
+    JT_REQUIRE(mm_fault_at(&m, t, 0x400, MM_ACCESS_READ, 62, &code) == MM_FAULT_WAIT); /* another thread */
+    drain();
+    JT_CHECK(sim.calls[MM_PG_READ] == 1 && answer_of(60, &code) == MM_ANS_RESUME &&
+             answer_of(61, &code) == MM_ANS_RESUME && answer_of(62, &code) == MM_ANS_RESUME);
+    JT_CHECK(seen(0x400) == seen_in(D, 0x800) && m.pg[cached(0, 0)].refs == 2 && clean());
+}
+
+JT_TEST(mm_file_task_gone_while_its_fault_waits)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 2, 0, 0, 0) == MM_OK);
+    JT_REQUIRE(mapf(d, 0x800, 2, 0, 0, 2) == MM_OK);
+    uint64_t code;
+    JT_REQUIRE(mm_fault_at(&m, t, 0x400, MM_ACCESS_READ, 70, &code) == MM_FAULT_WAIT);
+    JT_REQUIRE(mm_fault_at(&m, d, 0x800, MM_ACCESS_READ, 71, &code) == MM_FAULT_WAIT);
+    struct mm_job j;
+    JT_REQUIRE(mm_helper_take(&m, 0, &j) == 1 && j.file == 0); /* T's, in hand */
+    JT_REQUIRE(joist_task_destroy(&k, root, TK) == JOIST_OK && joist_task_destroy(&k, root, TD) == JOIST_OK &&
+               joist_task_destroy(&k, root, TC) == JOIST_OK && k_finish(NULL) == 1);
+    mm_task_gone(&m, t);
+    mm_task_gone(&m, d);
+    mm_task_gone(&m, c);
+    JT_CHECK(answer_of(70, &code) == MM_ANS_GONE && answer_of(71, &code) == MM_ANS_GONE && clean());
+    struct mm_jobres r;
+    sim_call(&j, &r);
+    mm_helper_done(&m, 0, &r);
+    /* The page came: cached, mm's own now (its tree went), no mapper. */
+    int64_t p = cached(0, 0);
+    JT_CHECK(p >= 0 && m.pg[p].refs == 0 && m.pg[p].tree == MM_TREE_MM && m.own == 1);
+    drain();
+    JT_CHECK(sim.calls[MM_PG_READ] == 1 && clean());
+}
+
+JT_TEST(mm_file_cached_page_charged_once_then_mms_own)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 4, 0, 0, 0) == MM_OK);
+    JT_REQUIRE(mapf(d, 0x800, 4, 0, 0, 0) == MM_OK);
+    uint64_t code;
+    uint32_t rt = m.task[t].tree;
+    uint32_t rd = m.task[d].tree;
+    JT_REQUIRE(fault_f(t, 0x400, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(d, 0x800, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(d, 0x801, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    /* Each charged to the tree that first faulted it in, once. */
+    JT_CHECK(m.tree[rt].pages == 1 && m.tree[rd].pages == 1);
+    /* T's tree's last tasks go (T and its child C): its page, still mapped by
+     * D, is mm's own; the tree goes with it. */
+    JT_REQUIRE(joist_task_destroy(&k, root, TK) == JOIST_OK && joist_task_destroy(&k, root, TC) == JOIST_OK &&
+               k_finish(NULL) == 1);
+    mm_task_gone(&m, t);
+    JT_CHECK(m.tree[rt].live && clean());
+    mm_task_gone(&m, c);
+    JT_CHECK(!m.tree[rt].live && m.own == 1 && m.pg[cached(0, 0)].tree == MM_TREE_MM);
+    JT_CHECK(seen_in(D, 0x800) != NULL && clean());
+    /* A ceiling of D's own pages doesn't count the cached page D maps. */
+    JT_REQUIRE(mm_set_limit(&m, d, 0, 1, MM_MAX_TASKS) == MM_OK);
+    JT_CHECK(fault_f(d, 0x802, MM_ACCESS_READ, &code) == MM_FAULT_PASS && code == MM_BUS_ADRERR);
+    JT_CHECK(clean());
+}
+
+JT_TEST(mm_file_eviction_oldest_clean_first_from_every_mapper)
+{
+    file_world();
+    more_tasks();
+    m.low = POOL_PAGES - 8u; /* at most 8 pages in use */
+    m.fresh = 1;             /* the newest page read in left alone (8 would be all of them here) */
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, 0, 0) == MM_OK);
+    JT_REQUIRE(mapf(d, 0x800, 6, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    JT_REQUIRE(mapf(d, 0x900, 6, 0, MM_W | MM_SHARED, 2) == MM_OK);
+    JT_REQUIRE(mm_map_anon(&m, t, 0x600, 4, MM_W) == MM_OK);
+    uint64_t code;
+    for (uint64_t i = 0; i < 4; i++) {
+        JT_REQUIRE(fault_f(t, 0x600 + i, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME); /* anonymous: 4 */
+    }
+    JT_REQUIRE(fault_f(t, 0x400, MM_ACCESS_READ, &code) == MM_FAULT_RESUME); /* the oldest */
+    JT_REQUIRE(fault_f(d, 0x800, MM_ACCESS_READ, &code) == MM_FAULT_RESUME); /* the same page */
+    JT_REQUIRE(fault_f(d, 0x901, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME); /* dirty */
+    seen_in(D, 0x901)[1] = 0x99;
+    JT_REQUIRE(fault_f(t, 0x401, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_CHECK(m.nfree == POOL_PAGES - 7u && m.evicted == 0);
+    /* Two more: file 0's page 0, the oldest clean, goes from T and D both. */
+    JT_REQUIRE(fault_f(t, 0x402, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(t, 0x403, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_CHECK(m.evicted == 1 && cached(0, 0) < 0 && pte(0x400) == 0 && pte_in(D, 0x800) == 0);
+    JT_CHECK(cached(2, 1) >= 0 && cached(0, 3) >= 0); /* the dirty one; the newest */
+    JT_CHECK(sim.calls[MM_PG_EVICTED] == m.evicted && clean());
+    /* Faulted again: read again. */
+    JT_REQUIRE(fault_f(d, 0x800, MM_ACCESS_READ, &code) == MM_FAULT_RESUME && seen_in(D, 0x800)[0] == pattern(0, 0, 0));
+    /* Pages 1-3 and the one just read are clean; the dirty one is next only
+     * once written: evict all clean ones, then it is written and goes. */
+    m.low = POOL_PAGES - 4u;
+    mm_evict(&m);
+    drain();
+    JT_CHECK(cached(2, 1) < 0 && sim.data[2][1][1] == 0x99 && pte_in(D, 0x901) == 0);
+    /* Anonymous pages are never evicted. */
+    for (uint64_t i = 0; i < 4; i++) {
+        JT_CHECK(seen(0x600 + i) != NULL);
+    }
+    JT_CHECK(cached(0, 0) >= 0 && m.nfree == POOL_PAGES - 5u && clean()); /* the newest kept (fresh) */
+}
+
+JT_TEST(mm_file_pg_sync_flush_and_return)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    JT_REQUIRE(mapf(d, 0x800, 6, 0, MM_W, 0) == MM_OK); /* private */
+    uint64_t code;
+    for (uint64_t i = 0; i < 3; i++) {
+        JT_REQUIRE(fault_f(t, 0x400 + i, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+        seen(0x400 + i)[0] = (uint8_t)(0xa0 + i);
+    }
+    JT_REQUIRE(fault_f(d, 0x801, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(d, 0x802, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME); /* D's own copy */
+    JT_CHECK(seen_in(D, 0x801)[0] == 0xa1 && seen_in(D, 0x802)[0] == 0xa2);
+    /* PG_SYNC of page 0: written, the rest still dirty. */
+    JT_REQUIRE(mm_pg_sync(&m, 0, 0, 1, 80) == MM_PENDING);
+    JT_CHECK(mm_pg_sync(&m, 0, 1, 1, 81) == MM_E_STATE); /* one a file */
+    drain();
+    JT_CHECK(answer_of(80, &code) == MM_ANS_RESULT && code == MM_OK && sim.data[0][0][0] == 0xa0);
+    JT_CHECK(sim.data[0][1][0] == pattern(0, 1, 0) && m.pg[cached(0, 1)].dirty);
+    /* PG_FLUSH of page 1: unmapped from T and D, written, dropped. */
+    JT_REQUIRE(mm_pg_flush(&m, 0, 1, 1, 0, 82) == MM_PENDING);
+    JT_CHECK(pte(0x401) == 0 && pte_in(D, 0x801) == 0 && clean());
+    uint64_t c2;
+    JT_REQUIRE(mm_fault_at(&m, d, 0x801, MM_ACCESS_READ, 83, &c2) == MM_FAULT_WAIT); /* waits for the flush */
+    drain();
+    JT_CHECK(answer_of(82, &code) == MM_ANS_RESULT && code == MM_OK && sim.data[0][1][0] == 0xa1);
+    JT_CHECK(answer_of(83, &code) == MM_ANS_RESUME && seen_in(D, 0x801)[0] == 0xa1); /* read again */
+    /* pager_return of page 2: the dirty page dropped, not written; D's copy kept. */
+    JT_REQUIRE(mm_pg_flush(&m, 0, 2, 1, 1, 84) == MM_OK); /* nothing to wait for */
+    JT_CHECK(sim.data[0][2][0] == pattern(0, 2, 0) && cached(0, 2) < 0);
+    JT_CHECK(seen_in(D, 0x802)[0] == 0xa2 && pte(0x402) == 0 && m.lost_dirty == 0);
+    JT_CHECK(fault_f(t, 0x402, MM_ACCESS_READ, &code) == MM_FAULT_RESUME && seen(0x402)[0] == pattern(0, 2, 0));
+    JT_CHECK(clean());
+}
+
+JT_TEST(mm_file_pg_size_truncates)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    JT_REQUIRE(mapf(d, 0x800, 6, 0, MM_W, 0) == MM_OK);
+    uint64_t code;
+    for (uint64_t i = 0; i < 6; i++) {
+        JT_REQUIRE(fault_f(t, 0x400 + i, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    }
+    JT_REQUIRE(fault_f(d, 0x804, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME); /* a private copy */
+    JT_REQUIRE(mm_pg_size(&m, 0, 3u * JOIST_PAGE_SIZE + 1u) == MM_OK); /* pages 0-3 */
+    JT_CHECK(cached(0, 3) >= 0 && cached(0, 4) < 0 && cached(0, 5) < 0);
+    JT_CHECK(pte(0x403) != 0 && pte(0x404) == 0 && pte_in(D, 0x804) == 0); /* copies past it too */
+    JT_CHECK(fault_f(t, 0x404, MM_ACCESS_READ, &code) == MM_FAULT_PASS && code == MM_BUS_ADRERR);
+    JT_CHECK(fault_f(d, 0x805, MM_ACCESS_WRITE, &code) == MM_FAULT_PASS && code == MM_BUS_ADRERR);
+    JT_CHECK(mm_pg_size(&m, 7, 0) == MM_E_STATE && clean());
+}
+
+JT_TEST(mm_file_clone_shares_the_cache_and_copies_on_write)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 4, 0, MM_W, 0) == MM_OK);
+    JT_REQUIRE(mapf(t, 0x500, 4, 0, MM_W | MM_SHARED, 1) == MM_OK);
+    uint64_t code;
+    JT_REQUIRE(fault_f(t, 0x400, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(t, 0x401, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME); /* T's copy */
+    JT_REQUIRE(fault_f(t, 0x501, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);  /* clean, shared */
+    seen(0x401)[0] = 0x31;
+    JT_REQUIRE(mm_clone(&m, t, c) == MM_OK);
+    JT_CHECK(seen_in(C, 0x400) == seen(0x400) && seen_in(C, 0x401)[0] == 0x31 && seen_in(C, 0x501) == seen(0x501));
+    JT_CHECK((pte_in(C, 0x501) & JOIST_PTE_W) == 0); /* clean: read-only, so a write unlocks */
+    JT_REQUIRE(fault_f(c, 0x501, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME);
+    seen_in(C, 0x501)[0] = 0x42;
+    JT_CHECK(seen(0x501)[0] == 0x42); /* one page */
+    JT_REQUIRE(fault_f(c, 0x401, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME);
+    seen_in(C, 0x401)[0] = 0x32;
+    JT_CHECK(seen(0x401)[0] == 0x31 && clean());
+    /* SHARE from a file region is refused; PROTECT across its edge too. */
+    JT_CHECK(mm_share(&m, t, 0x400, 1, d, 0x900) == MM_E_STATE);
+    JT_REQUIRE(mm_map_anon(&m, t, 0x404, 2, MM_W) == MM_OK);
+    JT_CHECK(mm_protect(&m, t, 0x403, 2, 0) == MM_E_STATE);
+    JT_CHECK(mm_protect(&m, t, 0x401, 2, 0) == MM_OK && (pte(0x401) & JOIST_PTE_W) == 0);
+    JT_CHECK(mm_protect(&m, t, 0x401, 1, MM_W) == MM_OK && clean());
+    /* Unmapping the middle of a file region keeps each piece's place in the file. */
+    JT_REQUIRE(mm_unmap(&m, t, 0x501, 1) == MM_OK);
+    JT_REQUIRE(fault_f(t, 0x502, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_CHECK(seen(0x502)[1] == pattern(1, 2, 1) && clean());
+}
+
+JT_TEST(mm_file_map_refusals)
+{
+    file_world();
+    uint64_t ident;
+    uint32_t s = file_cap(0, &ident);
+    JT_CHECK(mm_map_file(&m, t, 0x400, 0, 0, 0, 1, s, ident, 1, 1) == MM_E_RANGE);
+    struct joist_cap cp;
+    JT_CHECK(joist_cap_read(&k, root, s, &cp) == JOIST_E_EMPTY); /* let go */
+    s = file_cap(0, &ident);
+    JT_CHECK(mm_map_file(&m, t, 0x400, 2, 0, MM_W | MM_X, 1, s, ident, 1, 1) == MM_E_RANGE);
+    s = file_cap(0, &ident);
+    JT_CHECK(mm_map_file(&m, t, 0x400, 2, 0, MM_W | MM_SHARED, 0, s, ident, 1, 1) == MM_E_RANGE); /* no write */
+    JT_REQUIRE(mm_map_anon(&m, t, 0x400, 2, MM_W) == MM_OK);
+    JT_CHECK(mapf(t, 0x401, 2, 0, 0, 0) == MM_E_STATE);
+    JT_CHECK(mapf(t, 0x500, 2, UINT64_MAX, 0, 0) == MM_E_RANGE);
+    unsigned live = 0;
+    for (uint32_t f = 0; f < MM_FILES; f++) {
+        live += m.file[f].live;
+    }
+    JT_CHECK(live == 0 && clean());
+    /* A MAP_SHARED region with a read-only capability may not be made writable. */
+    s = file_cap(0, &ident);
+    JT_REQUIRE(mm_map_file(&m, t, 0x500, 2, 0, MM_SHARED, 0, s, ident, 1, 9) == MM_PENDING);
+    drain();
+    JT_CHECK(mm_protect(&m, t, 0x500, 2, MM_W) == MM_E_RANGE && clean());
+}
