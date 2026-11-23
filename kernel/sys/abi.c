@@ -152,7 +152,12 @@ int abi_syscall(struct abi_env *env, uint32_t t)
         e = joist_cap_read(k, cs, slot_arg(a0), &c);
         out = (uint64_t)c.type | (uint64_t)c.rights << 8;
         R->r[ABI_R8] = c.badge;
-        R->r[ABI_R10] = e == JOIST_OK && c.type == JOIST_OBJ_FRAME ? k->obj[c.obj - 1u].npages : 0;
+        /* R10: a frame's size in pages; an endpoint's identity (0033:
+         * its index plus one, and its index's generation in bits 32-63). */
+        R->r[ABI_R10] = e != JOIST_OK                  ? 0
+                        : c.type == JOIST_OBJ_FRAME    ? k->obj[c.obj - 1u].npages
+                        : c.type == JOIST_OBJ_ENDPOINT ? joist_cap_ident(k, &c)
+                                                       : 0;
         break;
     }
     case ABI_CAP_GIVE:

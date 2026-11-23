@@ -669,6 +669,13 @@ struct joist_kernel {
     uint32_t obj_high;
     uint32_t obj_free;
     uint32_t obj_next[JOIST_MAX_OBJECTS];
+    /* Each object index's generation (0033): how many times an object there
+     * has been freed, never 0 once it has (a wrap skips 0); 0 for an index
+     * never used. Bumped at the free (joist__obj_clear), read by cap_read
+     * for an endpoint's identity (joist_cap_ident). Kept apart from the
+     * objects, as obj_next is, so a free one stays all zero: 4 bytes an
+     * object (1 KiB at the kernel's 256), one store a free. */
+    uint32_t obj_gen[JOIST_MAX_OBJECTS];
     /* Frames dying (0020) or killed (0022) while still mapped, and the
      * sweep that unmaps them: the next (space, last-level table) to look at, as
      * space * JOIST_PT_SWEEP_SPACE + table. fround: whether the sweep's
@@ -1386,6 +1393,19 @@ joist_err joist_fault(struct joist_kernel *k, joist_thread t, uint64_t kind, uin
 /* Read a capability (for tests and the eventual ABI's inspection call). */
 joist_err joist_cap_read(const struct joist_kernel *k, joist_cspace cs, joist_slot slot,
                          struct joist_cap *out);
+
+/* An endpoint capability's identity (0033): its object's index plus one in
+ * bits 0-31, the index's generation (obj_gen) in bits 32-63. Two
+ * capabilities to one endpoint give the same identity, alive or dead, for
+ * as long as the object lasts (any capability to it keeps it); two
+ * different endpoints never do; an object freed and its index used again
+ * gives a new one (its generation moved on: equal again only after 2^32 - 1
+ * frees of that one index). 0 for a capability of any other type, or an
+ * empty one. c is what joist_cap_read gave. cap_read returns it in R10. */
+#define JOIST_IDENT(obj, gen) ((uint64_t)(gen) << 32 | ((uint64_t)(obj) + 1u))
+#define JOIST_IDENT_OBJ(id) ((uint32_t)((id) & 0xffffffffu) - 1u)
+#define JOIST_IDENT_GEN(id) ((uint32_t)((id) >> 32))
+uint64_t joist_cap_ident(const struct joist_kernel *k, const struct joist_cap *c);
 
 /* Check the structural invariants over the whole model state. Returns the
  * number of violations; writes a description of the first into msg.

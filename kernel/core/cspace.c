@@ -131,6 +131,9 @@ void joist__obj_clear(struct joist_kernel *k, uint32_t obj_index)
         o->dying = 0;
         o->extents = 0;
         k->objects_live--;
+        /* A new generation for the index (0033): an identity read before
+         * names this object, never the next one here. */
+        k->obj_gen[obj_index] = k->obj_gen[obj_index] == UINT32_MAX ? 1u : k->obj_gen[obj_index] + 1u;
         k->obj_next[obj_index] = k->obj_free; /* the free list's head (choice 10) */
         k->obj_free = obj_index + 1u;
     }
@@ -562,6 +565,14 @@ joist_err joist_cap_read(const struct joist_kernel *k, joist_cspace cs, joist_sl
     return out->obj != 0 ? JOIST_OK : JOIST_E_EMPTY;
 }
 
+uint64_t joist_cap_ident(const struct joist_kernel *k, const struct joist_cap *c)
+{
+    if (c->obj == 0 || c->obj > JOIST_MAX_OBJECTS || c->type != JOIST_OBJ_ENDPOINT) {
+        return 0;
+    }
+    return JOIST_IDENT(c->obj - 1u, k->obj_gen[c->obj - 1u]);
+}
+
 unsigned joist_check_invariants(const struct joist_kernel *k, char *msg, unsigned msglen)
 {
     unsigned bad = 0;
@@ -693,6 +704,13 @@ unsigned joist_check_invariants(const struct joist_kernel *k, char *msg, unsigne
             if (i >= k->obj_high && k->obj[i].type != JOIST_OBJ_NONE) {
                 VIOLATION("free objects: object %u in use above the high-water mark %u", i,
                           k->obj_high);
+            }
+            /* 0033: an index never used has had no generation yet; a free
+             * one below the mark was freed, so it has. */
+            if (i >= k->obj_high ? k->obj_gen[i] != 0
+                                 : k->obj[i].type == JOIST_OBJ_NONE && k->obj_gen[i] == 0) {
+                VIOLATION("0033: object %u (high-water mark %u, type %u) has generation %u", i,
+                          k->obj_high, k->obj[i].type, k->obj_gen[i]);
             }
             nfree += (uint32_t)(i < k->obj_high && k->obj[i].type == JOIST_OBJ_NONE);
         }

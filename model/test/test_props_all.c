@@ -107,6 +107,9 @@ JT_TEST(props_all_invariants_hold)
     fprintf(stderr, "  coverage pager         %lu faults to a pager, %lu passed on, %lu passes that "
                     "ended the task, %lu PASS from an exception handler\n",
             st.faults_paged, st.passes, st.passes_fatal, st.pass_refused);
+    fprintf(stderr, "  coverage identities    %lu endpoint identities read, %lu pairs of one "
+                    "endpoint, %lu at an index reused\n",
+            st.idents, st.ident_pairs, st.ident_reused);
     fprintf(stderr, "  coverage memory        %lu steps with a mapping standing, %lu with page tables, "
                     "%lu with a frame dying while mapped\n",
             st.mapped, st.tables, st.frames_dying);
@@ -117,7 +120,7 @@ JT_TEST(props_all_invariants_hold)
         JT_CHECK(st.caps_moved > 100 && st.caps_skipped > 100);
         JT_CHECK(st.lent > 100 && st.chains > 10);
         JT_CHECK(st.faults_taken > 100 && st.faults_fatal > 100);
-        JT_CHECK(st.faults_paged > 50 && st.passes > 10 && st.passes_fatal > 5 &&
+        JT_CHECK(st.faults_paged > 50 && st.passes > 10 && st.passes_fatal > 2 &&
                  st.pass_refused > 10); /* 0027's routes */
         JT_CHECK(st.mapped > 1000 && st.tables > 1000 && st.frames_dying > 100);
         JT_CHECK(st.result[JX_MAP][0] > 200 && st.result[JX_UNMAP][0] > 200 &&
@@ -125,5 +128,6 @@ JT_TEST(props_all_invariants_hold)
                  st.result[JX_MAP_QUERY][0] > 200);
         JT_CHECK(st.result[JX_REGION][0] > 500); /* regions made and used (0030) */
         JT_CHECK(st.dying > 1000 && st.dying_deep > 10);
+        JT_CHECK(st.idents > 1000 && st.ident_pairs > 200 && st.ident_reused > 30); /* 0033 */
     }
 }

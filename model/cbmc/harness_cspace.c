@@ -305,6 +305,14 @@ int main(void)
         }
 #endif
 
+        /* 0033: each index's generation and type before the operation. */
+        uint32_t gen0[JOIST_MAX_OBJECTS];
+        uint8_t type0[JOIST_MAX_OBJECTS];
+        for (uint32_t i = 0; i < JOIST_MAX_OBJECTS; i++) {
+            gen0[i] = k.obj_gen[i];
+            type0[i] = k.obj[i].type;
+        }
+
         switch (op) {
         case 0:
             e = joist_obj_create(&k, cs, (joist_obj_type)any(JOIST_OBJ_REPLY), b);
@@ -472,6 +480,27 @@ int main(void)
             e = joist_thread_abort(&k, cs, a);
             break;
 #endif
+        case 35: {
+            /* cap_read's identity (0033): slot a of cs and slot b of to.
+             * An identity exactly for an endpoint capability; it names the
+             * object's index and the index's generation; two capabilities
+             * give the same one exactly when they name one object. */
+            struct joist_cap c1 = {0};
+            struct joist_cap c2 = {0};
+            e = joist_cap_read(&k, cs, a, &c1);
+            joist_err e2 = joist_cap_read(&k, to, b, &c2);
+            uint64_t i1 = joist_cap_ident(&k, &c1);
+            uint64_t i2 = joist_cap_ident(&k, &c2);
+            __CPROVER_assert((i1 != 0) == (e == JOIST_OK && c1.type == JOIST_OBJ_ENDPOINT),
+                             "0033: an identity exactly for an endpoint");
+            __CPROVER_assert(i1 == 0 || (JOIST_IDENT_OBJ(i1) == c1.obj - 1u &&
+                                         JOIST_IDENT_GEN(i1) == k.obj_gen[c1.obj - 1u]),
+                             "0033: the identity is the index and its generation");
+            __CPROVER_assert(i1 == 0 || e2 != JOIST_OK || c2.type != JOIST_OBJ_ENDPOINT ||
+                                 (c1.obj == c2.obj) == (i1 == i2),
+                             "0033: one identity an endpoint, one endpoint an identity");
+            break;
+        }
         default:
             e = joist_task_destroy(&k, cs, a);
             break;
@@ -500,6 +529,17 @@ int main(void)
                              "0027: any verdict but RESUME from the exception handler ends the thread");
         }
 #endif
+
+        /* 0033: a generation moves only where an object was, and moves
+         * wherever one went (an identity read before never names what
+         * comes next at its index). */
+        for (uint32_t i = 0; i < JOIST_MAX_OBJECTS; i++) {
+            __CPROVER_assert(k.obj_gen[i] == gen0[i] || type0[i] != JOIST_OBJ_NONE,
+                             "0033: a generation moves only when its object is freed");
+            __CPROVER_assert(!(type0[i] != JOIST_OBJ_NONE && k.obj[i].type == JOIST_OBJ_NONE) ||
+                                 k.obj_gen[i] != gen0[i],
+                             "0033: an object freed moves its index's generation on");
+        }
 
 #ifndef JOIST_CBMC_NO_INVARIANTS
         __CPROVER_assert(joist_check_invariants(&k, NULL, 0) == 0, "invariants hold");

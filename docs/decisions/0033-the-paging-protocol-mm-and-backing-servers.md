@@ -80,6 +80,11 @@ served by libpager. Five requests from `mm`, three from the server.
   for `PG_WRITE` at the page to send.
 - **No timeout** (the plan's choice 3); a dead server ends the call
   (`E_PEER` or `E_GONE`).
+- **A write-back and a truncation** (the owner, 2026-11-23, from step 5):
+  `PG_WRITE` carries the file size `mm` knew when it sent the write;
+  libpager drops a write for a page at or past that size if the file was
+  truncated since, so a write in flight across a shrink and a regrowth
+  can't land stale data inside the file.
 
 ### A pager's requests to `mm` (libpager's `pager_sync`, `pager_flush`, `pager_return`)
 
