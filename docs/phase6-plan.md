@@ -536,3 +536,70 @@ implementation's, so *(changeable)*.
 - **Not in this step:** `mm.c` is unchanged (it builds with the new
   `mmlib`, anonymous memory only; `mm.elf` 29 -> 50 KB of text, 287 -> 373
   KB of bss); helpers, `reply_save` and the real IPC are step 6.
+
+### Step 6: the design of `mm`'s helpers on Joist (2026-11-24, accepted)
+
+Step 5 left `mmlib` ready to be driven: a fault or request that needs a
+pager returns `MM_FAULT_WAIT` or `MM_PENDING` with a token;
+`mm_helper_take` gives a helper its next pager call and `mm_helper_done`
+takes its outcome; `mm_pops.answer` answers what waited. `mm.c` is one
+passive thread (`ReplyRecv` on `MM_S_EP`, a fallback context, 0025) and
+`mmlib` is not thread-safe. The design:
+
+1. **Threads.** The main thread stays as it is. At `MM_REQ_INIT`, `mm`
+   makes 4 helpers in its own task (`thread_spawn` on `MM_S_SELF`), each
+   with a stack in `mm`'s image, an IPC buffer page of its own and a
+   scheduling context of `mm`'s (`sc_create`; 0033: "a scheduling context
+   of mm's, budgeted"). The root's donation to `mm` grows by what these and
+   item 3's objects cost (`HOST_MM_DONATION`).
+2. **No locks: the helpers ask the main loop.** A helper never touches
+   `mm`'s records. It calls `mm`'s own endpoint with a helper badge: its
+   last call's outcome (`mm_jobres`) in, its next job (`mm_job`) out. The
+   main thread runs `mm_helper_done` and `mm_helper_take` and replies; with
+   no job ready, it saves the helper's reply (a reply object a helper) and
+   answers it when work appears (after every request and outcome). So every
+   record is touched by one thread; the helpers' own time pays for these
+   calls (a Call lends the helper's context to the passive main thread).
+   The page data doesn't go through the main loop: a READ's or WRITE's
+   pool page is mapped in `mm`'s space (`MM_POOL_VA`), the helper points its
+   IPC buffer at it (call 72) for the pager call, and `mmlib` keeps the page
+   the helper's between take and done. The cost: two extra IPCs a pager
+   call, beside the pager's own round trip.
+3. **Saved replies.** A fault or request that waits is saved
+   (`reply_save`) into a reply object from a pool made at `MM_REQ_INIT`, one
+   a work entry (`MM_WORK`: 192, plus 4 for the helpers); the token is the
+   object's index. Answered by `reply_saved`; `E_PEER` (the task went) is
+   `mmlib`'s "answered into nothing". Bounded: a full pool can't happen,
+   since one entry a faulting thread is `mmlib`'s own bound.
+4. **Files and servers.** `MM_REQ_MAP_FILE` brings the pager capability in
+   the message; `mm` moves it to a slot of a new leaf (`MM_S_FILE`, 64
+   slots) and reads its identity (`cap_read`, step 5). A server's
+   capability to `mm` (given at `PG_HELLO`) carries a file badge, in a
+   range apart from tasks' and the root's, and its `MM_REQ_PG_SYNC`,
+   `FLUSH` and `SIZE` come to the main loop. A server's death: a
+   dead-name notice on each file's capability (call 65), collected in the
+   main loop as no-senders are; or a helper's call ending `E_PEER`/`E_GONE`;
+   either is `mm_server_gone`.
+5. **The synthetic pager** (`user/pagerd`, new): a task serving 0033's
+   requests on its endpoint, each page a function of (file, page), writes
+   kept in a table of its own, with fault injection set by the root
+   (a delay a page, an error at a page, a size, death after N requests, a
+   hang).
+6. **The stress test** (`user/pageroot`, a new root beside `mmroot`):
+   `mm`, two synthetic pagers, and clients (new `mmclient` roles) mapping
+   files private and shared, several threads faulting the same and
+   different pages, writing, `msync`ing and checking what the pager and a
+   second mapping see, with a pool small enough to force eviction; a pager
+   killed mid-run (the clients' faults on pages not cached pass
+   `SIGBUS`/`BUS_OBJERR` to the root as their exception handler; cached
+   pages still served) and a pager that hangs (the other pager's files
+   served throughout). On 1, 2 and 4 CPUs, emulated and under KVM, and on
+   the checking kernel.
+7. **Measured** on the P53: a fault on a cached file page, on one read from
+   the pager, and a demand-zero fault.
+8. **Not in this step:** glibc's `mmap` of a file and libpager (step 7).
+
+Accepted by the owner (2026-11-24), with item 2's coordination through
+`mm`'s own endpoint (no locks), and the helpers' contexts at the priority
+of `mm`'s fallback with a budget of 2 ms in 10 ms each, no priority
+inheritance from the faulting client in this step (measured instead).
