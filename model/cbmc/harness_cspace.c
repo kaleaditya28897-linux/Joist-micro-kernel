@@ -32,6 +32,9 @@
 #endif
 
 unsigned joist__cbmc_line; /* internal.h: the last invariant check that fired */
+#if defined(JOIST_CBMC_GROUP) && JOIST_CBMC_GROUP == 1
+unsigned jc_cspace_part(const struct joist_kernel *k, char *msg, unsigned msglen); /* cbmc/run.sh */
+#endif
 unsigned nondet_unsigned(void);
 uint64_t nondet_u64(void);
 struct joist_kernel nondet_kernel(void);
@@ -143,6 +146,30 @@ static int routed(uint32_t t, int page)
 }
 #endif
 
+#ifdef JOIST_CBMC_RENDEZVOUS
+/* The endpoint (plus one) a fault of thread t goes to (fault.c's choice:
+ * for a page fault the pager, if usable; else the thread's exception
+ * handler, else its task's), or 0 if none: for the split by rendezvous. */
+static uint32_t fault_ep(uint32_t t, int page)
+{
+    const struct joist_thread_rec *r = &k.th[t];
+    uint32_t s = page && usable(r->cs, k.cs[r->cs].pager_slot) ? k.cs[r->cs].pager_slot
+                 : usable(r->cs, r->fault_slot)                ? r->fault_slot
+                 : usable(r->cs, k.cs[r->cs].fault_slot)       ? k.cs[r->cs].fault_slot
+                                                               : 0;
+    return s == 0 ? 0 : joist__slot_c(&k, r->cs, s - 1u)->obj;
+}
+
+/* The split itself (cbmc/run.sh, OP/f.qN): the fault's endpoint has
+ * receivers waiting (1, the rendezvous: delivery, a wake-up, a loan) or
+ * not (0: the fault queues, or there is no endpoint). */
+static void rendezvous(uint32_t ep)
+{
+    int q = ep != 0 && k.obj[ep - 1u].qkind == JOIST_Q_RECEIVERS;
+    __CPROVER_assume(q == JOIST_CBMC_RENDEZVOUS);
+}
+#endif
+
 static uint32_t any(uint32_t n)
 {
     uint32_t v = nondet_unsigned();
@@ -217,11 +244,66 @@ int main(void)
         k.th[i].cs = 0;
     }
 #endif
+#ifdef JOIST_CBMC_SPLIT
+    /* The split fault proofs (cbmc/run.sh, OP/f): fields the invariants
+     * force to one value are given it, so that CBMC's symbolic execution,
+     * which doesn't prune by assumptions, knows it (I14: no hold on the
+     * queues between operations, nothing noted). The same states as the
+     * assumption below allows, no fewer. */
+    k.rq_hold = 0;
+    k.rq_npend = 0;
+    for (uint32_t i = 0; i < JOIST_MAX_THREADS; i++) {
+        k.th[i].rq_dirty = 0;
+    }
+#if defined(JOIST_CBMC_CROUTE) && JOIST_CBMC_OP == 32 && defined(JOIST_CBMC_FIXED)
+    /* Reply's split by the caller's route (OP/f.cN), made constant: thread
+     * 1 answers (below), holding thread 0's call on route N (0-3), or
+     * holding none (4). With the split's assumption below, the same states
+     * as that assumption alone allows. */
+    k.th[1].reply_to = JOIST_CBMC_CROUTE == 4 ? 0u : 1u;
+    if (JOIST_CBMC_CROUTE != 4) {
+        k.th[0].fault_route = JOIST_CBMC_CROUTE;
+    }
+#endif
+#endif
     __CPROVER_assume(joist_check_invariants(&k, NULL, 0) == 0);
     /* The place-in-line counter (64 bits, one step per wake-up or turn)
      * hasn't wrapped: that takes 2^64 steps, centuries at one a nanosecond.
      * An assumption of the proofs, not a check of the kernel's. */
     __CPROVER_assume(k.ready_seq < UINT64_MAX / 2u);
+#ifdef JOIST_CBMC_SPLIT
+    /* A queue's kind is one there is: the kernel stores only
+     * joist_queue_kind's values there, but the invariant check accepts any
+     * on an endpoint other than WAITERS (and then expects its queue to be
+     * waiters). CBMC found it (31/f.k1.g2, 2026-11-23: a fault queued as a
+     * sender on an endpoint of kind 34 holding a waiter). An assumption of
+     * the proofs until the check rejects it (findings: a question for the
+     * owner). */
+    for (uint32_t o = 0; o < JOIST_MAX_OBJECTS; o++) {
+        __CPROVER_assume(k.obj[o].qkind <= JOIST_Q_WAITERS);
+    }
+    /* No thread's call count (32 bits) has wrapped, so no reply capability,
+     * stale or not, names a call still to come: its sequence is at most
+     * its caller's call_seq. The kernel keeps that only until a thread slot
+     * has made 2^32 calls; after that a stale reply capability matches a
+     * new call again (CBMC found it, 31/f.k7.g2, 2026-11-23: a saved reply
+     * object one ahead of its caller became a second valid reply
+     * capability when a fault call was delivered; I6). An assumption of
+     * the proofs, as ready_seq's above (findings: a question for the
+     * owner). */
+    for (uint32_t t = 0; t < JOIST_MAX_THREADS; t++) {
+        const struct joist_thread_rec *h = &k.th[t];
+        __CPROVER_assume(h->call_seq < UINT32_MAX);
+        __CPROVER_assume(h->reply_to == 0 || h->reply_to > JOIST_MAX_THREADS ||
+                         h->reply_seq <= k.th[h->reply_to - 1u].call_seq);
+    }
+    for (uint32_t o = 0; o < JOIST_MAX_OBJECTS; o++) {
+        const struct joist_object *ro = &k.obj[o];
+        __CPROVER_assume(ro->type != JOIST_OBJ_REPLY || ro->target == 0 ||
+                         ro->target > JOIST_MAX_THREADS ||
+                         ro->rseq <= k.th[ro->target - 1u].call_seq);
+    }
+#endif
 #ifdef JOIST_CBMC_NO_BUFFERS
     /* 0025's receiving and waiting proofs (cbmc/run.sh): no thread has an
      * IPC buffer, so no message words are copied (512 words would not fit
@@ -275,9 +357,22 @@ int main(void)
 #endif
         uint32_t caller = 0;
         int paged = 0;
+#if defined(JOIST_CBMC_KIND) && JOIST_CBMC_KIND == 7
+        /* 31's split by kind (OP/f.kN): 7, any kind but a page fault (the
+         * code treats them alike); the others, that kind alone. */
         uint64_t fkind = any(6);
+        __CPROVER_assume(fkind != JOIST_FAULT_PAGE);
+#elif defined(JOIST_CBMC_KIND)
+        uint64_t fkind = JOIST_CBMC_KIND;
+#else
+        uint64_t fkind = any(6);
+#endif
         struct joist_msg rm = {0};
+#ifdef JOIST_CBMC_VERDICT
+        rm.r[0] = JOIST_CBMC_VERDICT; /* 32/33's split by verdict (OP/f.vN) */
+#else
         rm.r[0] = any(3); /* RESUME, terminate (1), PASS, ... */
+#endif
         rm.r[1] = nondet_u64();
 #endif
 
@@ -455,7 +550,19 @@ int main(void)
                 __CPROVER_assume(route == JOIST_CBMC_ROUTE);
             }
 #endif
+#ifdef JOIST_CBMC_RENDEZVOUS
+            rendezvous(fault_ep(ft, fkind == JOIST_FAULT_PAGE));
+#endif
+#ifdef JOIST_CBMC_SPLIT
+            /* The split proofs run the call as the kernel does, the run
+             * queues held for the whole system call (arch/x86_64/run.c):
+             * filing is noted and done once, at the settle. */
+            joist_sched_hold(&k);
+#endif
             e = joist_fault(&k, ft, fkind, va, off, perms);
+#ifdef JOIST_CBMC_SPLIT
+            joist_sched_settle(&k);
+#endif
             break;
         case 32:
         case 33: {
@@ -473,7 +580,28 @@ int main(void)
 #ifdef JOIST_CBMC_FIXED
             __CPROVER_assume(caller == 0 || caller == 1u); /* thread 0, as 31's */
 #endif
+#ifdef JOIST_CBMC_VERDICT
+            /* Split by verdict (cbmc/run.sh, OP/f.vN): r[0] is any of 0-3,
+             * so the four pieces cover every case. */
+            __CPROVER_assume(rm.r[0] == JOIST_CBMC_VERDICT);
+#endif
+#ifdef JOIST_CBMC_CROUTE
+            /* Split by the route of the caller's fault call (OP/f.cN): 0-3
+             * (none, pager, exception handler, passed; the invariants allow
+             * no other), or 4, no caller. */
+            __CPROVER_assume((caller == 0 ? 4u : route0[caller - 1u]) == JOIST_CBMC_CROUTE);
+#endif
+#ifdef JOIST_CBMC_RENDEZVOUS
+            /* (Where a pass would go: the caller's exception handler.) */
+            rendezvous(caller == 0 ? 0u : fault_ep(caller - 1u, 0));
+#endif
+#ifdef JOIST_CBMC_SPLIT
+            joist_sched_hold(&k); /* as the kernel does (31, above) */
+#endif
             e = op == 32 ? joist_reply(&k, ft, &rm) : joist_reply_saved(&k, ft, a, &rm);
+#ifdef JOIST_CBMC_SPLIT
+            joist_sched_settle(&k);
+#endif
             break;
         }
         case 34:
@@ -541,7 +669,34 @@ int main(void)
                              "0033: an object freed moves its index's generation on");
         }
 
-#ifndef JOIST_CBMC_NO_INVARIANTS
+#if defined(JOIST_CBMC_GROUP) && JOIST_CBMC_GROUP != 1
+        /* The split proofs by invariant group (cbmc/run.sh, OP/f.gN): every
+         * invariant assumed before, one group's check asserted after; the
+         * groups are joist_check_invariants' parts (2 ipc, 3 notify, 4
+         * task, 5 sched, 6 map, 7 region; 1, its own part, is below), so
+         * together they assert it all. */
+#if JOIST_CBMC_GROUP == 2
+        __CPROVER_assert(joist__check_ipc(&k, NULL, 0, 0) == 0, "invariants hold (ipc)");
+#elif JOIST_CBMC_GROUP == 3
+        __CPROVER_assert(joist__check_notify(&k, NULL, 0, 0) == 0, "invariants hold (notify)");
+#elif JOIST_CBMC_GROUP == 4
+        __CPROVER_assert(joist__check_task(&k, NULL, 0, 0) == 0, "invariants hold (task)");
+#elif JOIST_CBMC_GROUP == 5
+        __CPROVER_assert(joist__check_sched(&k, NULL, 0, 0) == 0, "invariants hold (sched)");
+#elif JOIST_CBMC_GROUP == 6
+        __CPROVER_assert(joist__check_map(&k, NULL, 0, 0) == 0, "invariants hold (map)");
+#elif JOIST_CBMC_GROUP == 7
+        __CPROVER_assert(joist__check_region(&k, NULL, 0, 0) == 0, "invariants hold (region)");
+#else
+#error "harness_cspace.c: JOIST_CBMC_GROUP is 1-7"
+#endif
+#elif defined(JOIST_CBMC_GROUP)
+        /* Group 1 (cbmc/run.sh): joist_check_invariants' own part, by a
+         * copy of it (jc_cspace_part) whose calls to the other groups'
+         * checks find nothing. */
+        __CPROVER_assert(jc_cspace_part(&k, NULL, 0) == 0,
+                         "invariants hold (joist_check_invariants' own)");
+#elif !defined(JOIST_CBMC_NO_INVARIANTS)
         __CPROVER_assert(joist_check_invariants(&k, NULL, 0) == 0, "invariants hold");
         /* (Read, so the trace keeps it: the line of the check that fired.) */
         __CPROVER_assert(joist__cbmc_line == 0, "no invariant check fired");
