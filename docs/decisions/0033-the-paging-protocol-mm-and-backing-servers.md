@@ -107,7 +107,17 @@ served by libpager. Five requests from `mm`, three from the server.
 - 4 helper threads, each with a scheduling context of `mm`'s, budgeted.
   A fault on a file page not in the cache: `mm` saves the fault's reply
   (`reply_save`), queues the work, and goes back to its loop. A helper
-  takes the oldest queued work whose server has no helper busy.
+  takes the oldest queued work whose file has no helper busy, if its
+  server has fewer than 3 helpers busy.
+- **Amended (the owner, 2026-11-24):** the rule was "at most one helper
+  busy on any one server". The libpager inventory (step 7) found that
+  ext2fs pages a file in through its own mapping of the disk image, which
+  another of its pager objects backs (`ext2_getblk`, `disk_cache_block_ref`),
+  and libdiskfs reads and writes files through their own mapping
+  (`pager_memcpy`): a page-in faults back into the same server, which one
+  helper a server would deadlock. Now **one busy a file, at most 3 of the 4
+  a server**: a nested fault through another object of the same server
+  goes on, and a hostile server can never hold every helper.
 - **The queue:** at most one entry a faulting thread (128) plus the
   servers' sync and flush requests (one a file): bounded.
 - A task that dies while its fault is queued or in hand: the saved reply

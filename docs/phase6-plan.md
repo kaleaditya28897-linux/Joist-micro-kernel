@@ -109,7 +109,9 @@ Phase 6 of §11: *Paging protocol and libpager*.
      scheduling context (`mm`'s, budgeted), and **at most one helper
      busy on any one backing server**. A hung server then holds one
      helper, and its own files' faults wait in its queue; other servers'
-     faults go on. No timeout on a backing server's reply (a slow disk is
+     faults go on. *Amended (the owner, 2026-11-24): one busy a file, at
+     most 3 a server, since a server's page-in can fault into another of
+     its own pager objects (ext2fs's disk image; 0033).* No timeout on a backing server's reply (a slow disk is
      not an error); a dead one ends the call (`E_PEER`).
    - Rejected for now: time lent by the faulting client through a second
      endpoint (the client's context would be held by a server it didn't
@@ -603,3 +605,9 @@ Accepted by the owner (2026-11-24), with item 2's coordination through
 `mm`'s own endpoint (no locks), and the helpers' contexts at the priority
 of `mm`'s fallback with a budget of 2 ms in 10 ms each, no priority
 inheritance from the faulting client in this step (measured instead).
+The helper rule changes in this step too (the owner, 2026-11-24; 0033's
+amendment): one busy a file, at most 3 of the 4 a server, so a page-in that
+faults into another of the same server's pager objects goes on (ext2fs
+reads its disk image through a mapping); `mmlib`'s rule and its host tests
+and mutations change with it, and the stress test adds a pager whose
+page-in faults on a second object of its own.
