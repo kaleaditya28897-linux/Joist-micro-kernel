@@ -18,6 +18,7 @@
 #   make tla        TLC on tla/IpcDelete.tla: IPC racing preemptible destruction
 #   make tla-mutate prove the TLA+ properties catch each bug in tla/mutate_tla.py
 #   make cbmc       CBMC preservation proofs for the capability, task and mapping operations
+#   make cbmc-split CBMC proofs of 31-33 (fault routing), split by function and into pieces
 #   make format     clang-format the model's sources in place
 #   make clean
 
@@ -69,7 +70,7 @@ SAN_tsan  := -fsanitize=thread
 SAN_small := -DJW_FIRST=4u -DJW_RUNS=5u -DJOIST_MAX_OBJECTS=32u -DJOIST_MAX_THREADS=8u -DJOIST_MAX_BADGE_ACCTS=4u \
              -DJOIST_MAX_DEADNAMES=4u -UJOIST_MAX_LEAVES -DJOIST_MAX_LEAVES=2u -fsanitize=address,undefined -fsanitize-trap=undefined
 
-.PHONY: all test check sanity mutate fuzz fuzz-sanity tla tla-mutate cbmc format clean $(SANITIZERS)
+.PHONY: all test check sanity mutate fuzz fuzz-sanity tla tla-mutate cbmc cbmc-split format clean $(SANITIZERS)
 
 all: test
 
@@ -194,7 +195,9 @@ tla-mutate:
 # On the laptop (23 GB, capped at 20) 31 ran out of memory in 209 s and 32
 # passed 16 GB in half an hour: a known limit (the owner, 2026-11-21). On
 # pve1's joist-cbmc (26 GB) all three were killed at 25.9 GiB (31 after
-# 610 s, 32 and 33 after 37 minutes), none with a verdict.
+# 610 s, 32 and 33 after 37 minutes), none with a verdict. They are proved
+# instead split by function and into pieces, `make cbmc-split` (below,
+# 2026-11-23); the whole ones stay in the harness as they were.
 # Operation 35 is cap_read with decision 0033's endpoint identity (two
 # reads, any slots); every operation also checks that an index's generation
 # moves only when its object is freed, and always then (Phase 6 step 5).
@@ -217,6 +220,39 @@ cbmc:
 	done; \
 	    test $$n -eq $(words $(CBMC_OPS)) && echo "cbmc: all $$n operations verified" || \
 	    { echo "cbmc: $$n of $(words $(CBMC_OPS)) verified"; exit 1; }
+
+# The split proofs of 31-33 (Phase 6, 2026-11-23; cbmc/run.sh, OP/f;
+# docs/phase6-plan.md step 2): each operation's routing code with the run
+# queues' filing and flush replaced by their contracts (cbmc/contracts.h,
+# cbmc/stubs.c; both contracts proved against the real functions here, C/
+# rqfile and C/flush), task destruction by stand-ins asserting it is never
+# reached (the root's space alone), the call under the run queues' hold as
+# the kernel makes it, and the formula cut into pieces small enough to
+# fit: by verdict (.vN), the caller's route (.cN), the fault's kind (.kN)
+# and the invariant group asserted after (.g1-.g7; together, every
+# invariant). Every piece also asserts 0027's routes and 0033's generations.
+# Each needs up to about 9 GB (31's and the pass's, joist-cbmc's 26 GB;
+# the rest fit joist-dev2's 11 GB): CBMC_JOBS by the memory there is.
+CBMC_GROUPS := 1 2 3 4 5 6 7
+CBMC_SPLIT_OPS ?= C/rqfile C/flush 32/f.c4 \
+    $(foreach v,0 1 3,$(foreach g,$(CBMC_GROUPS),32/f.v$(v).g$(g) 33/f.v$(v).g$(g))) \
+    $(foreach c,0 1 2 3,$(foreach g,$(CBMC_GROUPS),32/f.v2.c$(c).g$(g))) \
+    $(foreach g,$(CBMC_GROUPS),33/f.v2.g$(g)) \
+    $(foreach kk,1 7,$(foreach g,$(CBMC_GROUPS),31/f.k$(kk).g$(g)))
+cbmc-split:
+	@mkdir -p $(BUILD)/cbmc
+	@rm -f $(BUILD)/cbmc/split-summary.txt
+	@printf "%s\n" $(CBMC_SPLIT_OPS) | xargs -P$(CBMC_JOBS) -I{} sh cbmc/run.sh $(BUILD)/cbmc {} \
+	    | sort | tee $(BUILD)/cbmc/split-summary.txt
+	@# Each piece by its own line, named as cbmc/run.sh names it (32/f.v0.g5
+	@# is op32-split-v0-g5, C/flush contract-flush).
+	@n=0; for arg in $(CBMC_SPLIT_OPS); do \
+	    p=$$(printf '%s' "$$arg" | sed 's#^C/#contract-#; t; s#/f#-split#; s#\.#-#g; s#^#op#'); \
+	    grep -q "^$$p: .*VERIFICATION SUCCESSFUL" $(BUILD)/cbmc/split-summary.txt && n=$$((n + 1)) || \
+	        echo "cbmc: $$p not verified ($(BUILD)/cbmc/$$p.log)"; \
+	done; \
+	    test $$n -eq $(words $(CBMC_SPLIT_OPS)) && echo "cbmc: all $$n split pieces verified" || \
+	    { echo "cbmc: $$n of $(words $(CBMC_SPLIT_OPS)) split pieces verified"; exit 1; }
 
 format:
 	clang-format --style=file:../.clang-format -i $(SRC) $(TESTS) $(RUNNER) $(EXEC) \

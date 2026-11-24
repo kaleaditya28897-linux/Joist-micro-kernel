@@ -303,6 +303,72 @@ implementation's, so *(changeable)*.
   over-approximating stubs. Found on the way: a first op-31 result in
   216 s meant nothing, since my 4-word copy loop failed its unwinding
   assertion and CBMC cuts every path past one (the loop is unrolled now).
+- **CBMC, split by function (2026-11-23, a P53 hand-off,
+  `/srv/joist/handoff/p6-cbmc-split`):** 31-33 **verify in pieces**,
+  `make -C model cbmc-split` (`CBMC_SPLIT_OPS`, 94 pieces; run.sh's
+  `OP/f`), on joist-dev2 and joist-cbmc at once, up to 9.5 GB a piece.
+  What made them fit:
+  - *Contracts* for the run queues' filing and flush (`cbmc/contracts.h`,
+    DFCC; `-include`d only by these runs), each proved against the real
+    function with `--enforce-contract` (`C/rqfile`, `C/flush`, two
+    threads; three by hand). In the pieces the calls go to
+    `cbmc/stubs.c`'s stand-ins (`goto-instrument --replace-calls`), which
+    do what CBMC's replacement does (assert the requires, havoc the
+    assigns, assume the ensures): DFCC's own replacement doubled the
+    formula.
+  - *The kernel's hold:* each call runs under `joist_sched_hold`/`settle`,
+    as the kernel makes every system call (`arch/x86_64/run.c`), so
+    filing is noted and done once, by the flush. `rq_file` is then never
+    reached, nor is task destruction (the root's space alone: a fault
+    with nowhere to go ends only its thread); their stand-ins *assert* so
+    and end the path. The one contract the pieces assume is the flush's,
+    and it is proved. Thread destruction and the loans are the real code.
+  - *Constants, not assumptions:* CBMC's symbolic execution doesn't prune
+    by `__CPROVER_assume`, so a split by assumption shrinks nothing (why
+    the splits by route of 2026-11-20/21 never helped). The pieces fix
+    the verdict (`.vN`), the fault's kind (`.k1` page, `.k7` any other)
+    and 32's caller route (`.cN`, `.c4` no caller) as values, and assign
+    the fields the invariants force (no hold, nothing noted). Symex had
+    built all of task destruction into the pass before the stand-ins.
+  - *Invariant groups:* each piece assumes every invariant and asserts one
+    group after the call (`.g1`-`.g7`: `joist_check_invariants`' own part,
+    ipc, notify, task, sched, map, region), with `--slice-formula`;
+    together, every invariant. 0027's and 0033's assertions are in every
+    piece.
+  Results: 87 of 94 pieces verified on the final files (every one of
+  32's, 33's but its pass's groups 5-7, 31's groups 1-4 and 7, both
+  contracts; 60 s to 11 min each); the other seven (31's groups 5 and 6
+  for both kinds, 33's pass's 5-7) need more than joist-dev2's 9 GB and
+  were left queued on joist-cbmc when pve1 went unreachable (31/f.k1.g5
+  and .g6 had verified there on the files before the two assumptions
+  below). 0027's four mutations, each run once on a piece
+  whose path it changes, are caught: a page fault to the exception
+  handler with a pager set, and another fault to the pager (31/f.k1,
+  31/f.k7: "page faults to a usable pager, all else to the exception
+  handler"); the code dropped (32/f.v2.c1: "a pass reaches the exception
+  handler with the pager's code"); a second pass (32/f.v2.c2: "any verdict
+  but RESUME from the exception handler ends the thread"); 33's runs of
+  the last two wait for joist-cbmc.
+  **Found** (neither in the routing; both assumptions of the split harness
+  until the owner decides): the invariant check accepts an endpoint whose
+  queue kind is out of range, which the kernel never stores; and the
+  32-bit call sequences wrap, so after 2^32 Calls through one thread
+  slot a stale reply capability (a saved reply object, an unanswered
+  `reply_to`) is valid again for a new call (I6). Assumed beside the full
+  harness's (the root's space alone, two threads, no IPC buffers,
+  `routed`): the flush's contract (proved), the hold (the kernel's), queue
+  kinds in range, no call count wrapped. Not covered: the model's own
+  unheld calls' intermediate filing, and a fault in a task other than the
+  root's (task destruction), as before.
+  **The owner's answers (2026-11-24):** add the queue-kind check to the
+  invariant check, so that assumption goes; widen `call_seq`, `reply_seq`
+  and `rseq` to 64 bits, as `ready_seq` is, model first; attempt the
+  unheld form's proofs too; and finish the seven large pieces and 33's two
+  mutation runs on joist-cbmc. Those changes touch what every piece
+  covers, so all the pieces are run again on the final code (a next
+  hand-off). pve1 had restarted abruptly on 2026-11-23 with nothing
+  logged (not memory: the container's out-of-memory kills stay inside
+  it), then ran with a wrong clock and no network until 2026-11-24.
 
 ### Step 3: fault routing in the kernel and `mm` (2026-11-20 to 2026-11-21)
 

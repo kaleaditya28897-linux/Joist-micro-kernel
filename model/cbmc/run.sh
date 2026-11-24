@@ -37,7 +37,68 @@ loop_id() {
     [ -n "$line" ] && printf '%s\n' "$loops" | awk -v l="$(basename "$1") line $line " \
         '/^Loop / { id = $2; sub(":", "", id) } index($0, l) { print id; exit }'
 }
+# The split fault proofs (Phase 6; cbmc/contracts.h): OP/f is operation OP
+# (31-33) with the functions in $contracts replaced by their contracts:
+# by cbmc/stubs.c's stand-ins (goto-instrument --replace-calls F:jc_stub_F,
+# which assert the requires, havoc the assigns, assume the ensures), or
+# with CBMC_STUBS=dfcc by CBMC's own (--dfcc main
+# --replace-call-with-contract; a larger formula); pieces of it,
+# whose union is the whole: .rN, 31's fault by route (as OP/rN); .vN, 32
+# and 33 by the verdict in r[0] (0 resume, 1 terminate, 2 pass, 3 any
+# other); .cN, 32 and 33 by the route of the caller's fault call before
+# the reply (0 none, 1 pager, 2 exception handler, 3 passed; 4: no
+# caller); .kN, 31 by the fault's kind (0-6; 7, any but a page fault); .qN, by
+# whether the endpoint the fault (or 32/33's pass) goes to has receivers
+# waiting (1) or not (0); .gN, by the invariant group asserted after the
+# call (harness_cspace.c: 1 joist_check_invariants' own part, a copy of it
+# whose calls to the other groups' checks find nothing; 2 ipc, 3 notify, 4
+# task, 5 sched, 6 map, 7 region; every invariant assumed before). The verdict, the kind and (for 32) the caller's
+# route are given as constants, so CBMC builds only their paths; the
+# others are assumptions, which split the solver's work but not the
+# formula's. C/NAME
+# proves contract NAME against the real function (harness_contracts.c,
+# --enforce-contract), so it is no longer an assumption. CBMC_DEFS adds
+# preprocessor options to the split pieces (experiments only).
+# (joist__space_destroy and joist__drain_pending are not contracts: their
+# stand-ins assert that the split proofs, with the root's space alone, never
+# reach them; cbmc/stubs.c.)
+contracts=${CBMC_CONTRACTS-joist__rq_file joist__sched_flush joist__space_destroy joist__drain_pending}
 for arg in "$@"; do
+    case $arg in C/*)
+        cname=${arg#C/}
+        case $cname in rqfile) cn=1; cf=joist__rq_file ;; flush) cn=2; cf=joist__sched_flush ;;
+            *) echo "contract-$cname: no such contract (cbmc/run.sh)"; continue ;; esac
+        start=$(date +%s)
+        sizes=$(printf '%s' "$SIZES" | sed 's/@SPACES@/1/; s/-DJOIST_MAX_THREADS=1u/-DJOIST_MAX_THREADS=2u/')
+        g="$out/contract-$cname"
+        if goto-cc -I"$here/../kernel/include" -I"$here/../kernel/core" $sizes -DJOIST_MSG_CAPS=1u -DJOIST_CBMC -DJOIST_CBMC_SPEC_CHECKS \
+               -include "$here/cbmc/contracts.h" -DJOIST_CBMC_CONTRACT=$cn "$here/cbmc/harness_contracts.c" \
+               "$here"/../kernel/core/*.c -o "$g.gb" > "$g.log" 2>&1 &&
+           goto-instrument --dfcc main --enforce-contract $cf "$g.gb" "$g.e.gb" >> "$g.log" 2>&1; then
+            cbmc "$g.e.gb" --unwind 4 --unwinding-assertions --bounds-check --pointer-check \
+                --signed-overflow-check --undefined-shift-check --trace ${CBMC_EXTRA:-} > "$g.log" 2>&1
+        fi
+        echo "contract-$cname: $(( $(date +%s) - start ))s $(grep -E '^VERIFICATION|failed \(|FAILURE|[Oo]ut of memory' "$g.log" | tr '\n' ' ')"
+        continue ;;
+    esac
+    fsplit=""
+    piece=""
+    case $arg in */f*)
+        rest=${arg#*/f}
+        arg=${arg%%/f*}
+        fsplit="-DJOIST_CBMC_SPLIT"
+        while [ -n "$rest" ]; do
+            tok=${rest#.}; tok=${tok%%.*}; rest=${rest#.$tok}
+            case $tok in r[123]) fsplit="$fsplit -DJOIST_CBMC_ROUTE=${tok#r}" ;;
+                v[0-3]) fsplit="$fsplit -DJOIST_CBMC_VERDICT=${tok#v}" ;;
+                c[0-4]) fsplit="$fsplit -DJOIST_CBMC_CROUTE=${tok#c}" ;;
+                k[0-7]) fsplit="$fsplit -DJOIST_CBMC_KIND=${tok#k}" ;;
+                q[01]) fsplit="$fsplit -DJOIST_CBMC_RENDEZVOUS=${tok#q}" ;;
+                g[1-7]) fsplit="$fsplit -DJOIST_CBMC_GROUP=${tok#g}" ;;
+                *) echo "op$arg-split: no such piece .$tok (cbmc/run.sh)"; continue 2 ;; esac
+            piece="$piece-$tok"
+        done ;;
+    esac
     op=${arg%%:*}
     split=""
     name="op$op"
@@ -101,6 +162,54 @@ for arg in "$@"; do
         case $op in 3[1-3]) extra="$extra -DJOIST_CBMC_FIXED" ;; esac ;;
     esac
     start=$(date +%s)
+    if [ -n "$fsplit" ]; then
+        name="op$op-split$piece"
+        g="$out/$name"
+        part=""
+        : > "$g.log"
+        case "$fsplit" in *GROUP=1*)
+            # Group 1: joist_check_invariants' own part, as a second copy of
+            # cspace.c's joist_check_invariants (jc_cspace_part) whose calls
+            # to the other groups' checks find nothing; every other function
+            # of that copy loses its body, so the real ones are linked.
+            part="$g.part.o"
+            goto-cc -c -I"$here/../kernel/include" -I"$here/../kernel/core" $sizes -DJOIST_CBMC -DJOIST_CBMC_INDUCTIVE \
+                $extra $split $fsplit -include "$here/cbmc/contracts.h" -Djoist_check_invariants=jc_cspace_part \
+                $(for f in ipc notify task sched map region; do printf -- '-Djoist__check_%s=jc_check_nothing ' $f; done) \
+                "$here/../kernel/core/cspace.c" -o "$part" >> "$g.log" 2>&1
+            for f in $(sed -n 's/^[a-z][a-z0-9_ ]* \**\(joist[a-z_]*\)(.*/\1/p' "$here/../kernel/core/cspace.c") jc_check_nothing; do
+                goto-instrument --remove-function-body $f "$part" "$part" >> "$g.log" 2>&1
+            done ;;
+        esac
+        if goto-cc -I"$here/../kernel/include" -I"$here/../kernel/core" $sizes -DJOIST_CBMC -DJOIST_CBMC_INDUCTIVE \
+               -DJOIST_CBMC_STEPS=1 -DJOIST_CBMC_OP="$op" $extra $split $fsplit ${CBMC_DEFS:-} -include "$here/cbmc/contracts.h" \
+               "$here/cbmc/harness_cspace.c" "$here/cbmc/stubs.c" "$here"/../kernel/core/*.c $part -o "$g.gb" >> "$g.log" 2>&1 &&
+           if [ -z "$contracts" ]; then
+               cp "$g.gb" "$g.r.gb"
+           elif [ "${CBMC_STUBS:-}" = dfcc ]; then
+               goto-instrument --dfcc main $(printf -- '--replace-call-with-contract %s ' $contracts) "$g.gb" "$g.r.gb"
+           else
+               goto-instrument $(for f in $contracts; do printf -- '--replace-calls %s:jc_stub_%s ' $f ${f#joist__}; done) \
+                   "$g.gb" "$g.r.gb"
+           fi >> "$g.log" 2>&1; then
+            # CBMC_HAVOC (measurement only, never a proof): functions given
+            # CBMC's generated body that havocs all of *k.
+            for f in ${CBMC_HAVOC:-}; do
+                goto-instrument --remove-function-body $f "$g.r.gb" "$g.r.gb" >> "$g.log" 2>&1
+                goto-instrument --generate-function-body "^$f\$" --generate-function-body-options "havoc,params:k" \
+                    "$g.r.gb" "$g.r.gb" >> "$g.log" 2>&1
+            done
+            # --slice-formula (CBMC_SLICE=0: without): only what some
+            # property depends on goes into the formula; sound, and with a
+            # piece asserting one invariant group, much smaller.
+            slice="--slice-formula"
+            [ "${CBMC_SLICE:-1}" = 0 ] && slice=""
+            cbmc "$g.r.gb" --unwind $unwind --unwinding-assertions --bounds-check --pointer-check \
+                --signed-overflow-check --undefined-shift-check $slice --trace ${CBMC_EXTRA:-} > "$g.log" 2>&1
+        fi
+        echo "$name: $(( $(date +%s) - start ))s $(grep -E '^VERIFICATION|failed \(|FAILURE|[Oo]ut of memory' "$g.log" | tr '\n' ' ')"
+        continue
+    fi
     if [ -n "$tables" ]; then
         loops=$(cbmc -I"$here/../kernel/include" -I"$here/../kernel/core" $sizes -DJOIST_CBMC -DJOIST_CBMC_INDUCTIVE \
             -DJOIST_CBMC_STEPS=1 -DJOIST_CBMC_OP="$op" $tables "$here/cbmc/harness_cspace.c" \
