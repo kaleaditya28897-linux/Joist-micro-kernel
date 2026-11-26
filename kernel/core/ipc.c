@@ -275,7 +275,7 @@ static joist_err window_of(const struct joist_kernel *k, joist_thread t, joist_s
         return e;
     }
     uint32_t to;
-    uint32_t seq;
+    uint64_t seq;
     if (slot == JOIST_SLOT_NONE) {
         to = k->th[t].reply_to;
         seq = k->th[t].reply_seq;
@@ -468,7 +468,7 @@ joist_err joist_thread_create(struct joist_kernel *k, joist_cspace cs, joist_thr
         if (r->state == JOIST_T_FREE) {
             /* call_seq survives reuse of the slot, so a stale reply capability
              * held for a previous thread here can never match a new call. */
-            uint32_t seq = r->call_seq;
+            uint64_t seq = r->call_seq;
             memset(r, 0, sizeof *r);
             r->call_seq = seq;
             r->state = JOIST_T_RUNNING;
@@ -509,7 +509,7 @@ joist_err joist_thread_destroy(struct joist_kernel *k, joist_thread t)
     if (r->obj != 0) {
         k->obj[r->obj - 1u].dead = 1; /* thread capabilities now fail with E_GONE */
     }
-    uint32_t seq = r->call_seq + 1u; /* invalidates reply capabilities naming t */
+    uint64_t seq = r->call_seq + 1u; /* invalidates reply capabilities naming t */
     memset(r, 0, sizeof *r);
     r->call_seq = seq;
     return JOIST_OK;
@@ -665,7 +665,7 @@ joist_err joist_recv(struct joist_kernel *k, joist_thread t, joist_slot slot, ui
 
 /* Deliver a reply to caller c, if it still waits for the call numbered seq. */
 static joist_err deliver_reply(struct joist_kernel *k, uint32_t from, uint64_t from_buf, uint32_t c,
-                               uint32_t seq,
+                               uint64_t seq,
                                const struct joist_msg *m)
 {
     if (k->th[c].state != JOIST_T_BLOCKED_REPLY || k->th[c].call_seq != seq) {
@@ -714,7 +714,7 @@ joist_err joist_reply(struct joist_kernel *k, joist_thread t, const struct joist
         return e; /* the reply capability is kept: nothing changed */
     }
     uint32_t c = me->reply_to - 1u;
-    uint32_t seq = me->reply_seq;
+    uint64_t seq = me->reply_seq;
     uint32_t ran_on = me->run_sc;
     me->reply_to = 0; /* consumed, whatever happens next (I6) */
     me->reply_seq = 0;
@@ -794,7 +794,7 @@ joist_err joist_reply_saved(struct joist_kernel *k, joist_thread t, joist_slot s
         return e; /* still bound: nothing changed */
     }
     uint32_t c = o->target - 1u;
-    uint32_t seq = o->rseq;
+    uint64_t seq = o->rseq;
     o->target = 0; /* consumed (I6) */
     o->rseq = 0;
     return deliver_reply(k, k->th[t].cs, k->th[t].ipc_buf, c, seq, m);
@@ -884,7 +884,11 @@ unsigned joist__check_ipc(const struct joist_kernel *k, char *msg, unsigned msgl
             }
             continue;
         }
-        if ((e->type == JOIST_OBJ_NOTIFICATION && e->qkind != JOIST_Q_NONE &&
+        /* A kind there is (joist_queue_kind): the kernel stores no other,
+         * and the walk below reads every other one as waiters (CBMC,
+         * 2026-11-23: a sender queued behind a waiter on a kind-34 queue). */
+        if (e->qkind > JOIST_Q_WAITERS ||
+            (e->type == JOIST_OBJ_NOTIFICATION && e->qkind != JOIST_Q_NONE &&
              e->qkind != JOIST_Q_WAITERS) ||
             (e->type == JOIST_OBJ_ENDPOINT && e->qkind == JOIST_Q_WAITERS)) {
             VIOLATION("IPC: object %u type %u has queue kind %u", o, e->type, e->qkind);

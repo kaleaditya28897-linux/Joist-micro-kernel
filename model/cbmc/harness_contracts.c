@@ -7,6 +7,9 @@
  * here is no longer an assumption of the split fault proofs (OP/f). */
 #include "internal.h"
 #include "joist/core.h"
+#ifdef JOIST_CBMC_CONTRACT
+#include "contracts.h"
+#endif
 
 unsigned joist__cbmc_line; /* internal.h: the last invariant check that fired */
 unsigned nondet_unsigned(void);
@@ -24,6 +27,17 @@ int main(void)
     joist__rq_file(&k, nondet_unsigned());
 #elif JOIST_CBMC_CONTRACT == 2
     joist__sched_flush(&k);
+#elif JOIST_CBMC_CONTRACT == 3
+    /* rq_file mid-operation (contracts.h): DFCC assumes the requires and
+     * checks the assigns; the ensures, which compares with the state
+     * before, is asserted here. */
+    uint32_t t = nondet_unsigned();
+    struct jc_rq_snap s;
+    if (t < JOIST_MAX_THREADS) {
+        jc_rq_snap_take(&k, t, &s);
+    }
+    joist__rq_file(&k, t);
+    __CPROVER_assert(jc_rqm_post(&k, t, &s), "contract joist__rq_file (mid-operation): ensures");
 #else
 #error "harness_contracts.c: JOIST_CBMC_CONTRACT names no contract"
 #endif

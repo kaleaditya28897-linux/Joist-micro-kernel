@@ -666,6 +666,15 @@ void jx_begin(struct joist_kernel *k, struct jx_source *src)
      * waiting for random choices to build one: an endpoint and a send-only
      * copy, a notification and two copies with different badges (so signals
      * can pile up), a reply object, three threads. */
+    /* Every free thread slot's call count starts just below 2^32, so that
+     * calls cross what was the 32-bit sequences' wrap (64 bits since the
+     * owner's 2026-11-24 answer; a sequence cut to 32 bits anywhere is
+     * then a stale reply's match or a lost one). */
+    for (uint32_t i = 0; i < JOIST_MAX_THREADS; i++) {
+        if (k->th[i].state == JOIST_T_FREE) {
+            k->th[i].call_seq = UINT32_MAX - i % 3u;
+        }
+    }
     joist_thread t;
     (void)joist_obj_create(k, root, JOIST_OBJ_ENDPOINT, 0);
     (void)joist_cap_derive(k, root, 0, 1, JOIST_R_SEND);

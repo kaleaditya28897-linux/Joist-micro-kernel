@@ -240,6 +240,94 @@ static inline int jc_no_dirty(const struct joist_kernel *k)
     return 1;
 }
 
+/* ---- joist__rq_file mid-operation (the unheld pieces, OP/f.u...) ----
+ * Called without the hold, the filing runs while other threads may be out
+ * of place (sc_giveback changes two threads, then files one), so its
+ * contract can't ask that every other thread be where it belongs. This one
+ * asks only that the lists be well formed and the contexts valid, and says
+ * what filing t does to them: t ends where it belongs, in order with its
+ * neighbours; every other thread stays on its list, at its priority, in the
+ * same order among the others (the list read with t passed over); and the
+ * links of threads on no list are untouched. Whether the lists are right
+ * at the end is then the pieces' own check (group 5), not the contract's. */
+
+/* What the frame below compares: before the call. */
+struct jc_rq_snap {
+    uint8_t on[JOIST_MAX_THREADS];
+    uint8_t prio[JOIST_MAX_THREADS];
+    uint32_t prev[JOIST_MAX_THREADS];
+    uint32_t next[JOIST_MAX_THREADS];           /* on a list: the next, t passed over */
+    uint32_t head[JOIST_MAX_CPUS][JOIST_PRIOS]; /* the same for the heads */
+};
+
+/* Thread link v (plus one), with t passed over. */
+static inline uint32_t jc_skip(const struct joist_kernel *k, uint32_t v, uint32_t t)
+{
+    return v == t + 1u ? k->th[t].rq_next : v;
+}
+
+static inline void jc_rq_snap_take(const struct joist_kernel *k, uint32_t t, struct jc_rq_snap *s)
+{
+    for (uint32_t u = 0; u < JOIST_MAX_THREADS; u++) {
+        s->on[u] = k->th[u].rq_on;
+        s->prio[u] = k->th[u].rq_prio;
+        s->prev[u] = k->th[u].rq_prev;
+        s->next[u] = k->th[u].rq_on != 0 ? jc_skip(k, k->th[u].rq_next, t) : k->th[u].rq_next;
+    }
+    for (uint32_t c = 0; c < JOIST_MAX_CPUS; c++) {
+        for (uint32_t p = 0; p < JOIST_PRIOS; p++) {
+            s->head[c][p] = jc_skip(k, k->rq[c].list[p].head, t);
+        }
+    }
+}
+
+static inline int jc_rqm_pre(const struct joist_kernel *k, uint32_t t)
+{
+    return t < JOIST_MAX_THREADS && jc_rq_struct(k) && jc_rq_contexts(k);
+}
+
+static inline int jc_rqm_post(const struct joist_kernel *k, uint32_t t, const struct jc_rq_snap *s)
+{
+    if (!jc_rq_struct(k)) {
+        return 0;
+    }
+    const struct joist_thread_rec *r = &k->th[t];
+    int w = jc_want(k, t);
+    if (w != (r->rq_on != 0) ||
+        (w && (r->rq_on != jc_home(k, t) + 1u || r->rq_prio != k->obj[r->run_sc - 1u].prio))) {
+        return 0;
+    }
+    if (r->rq_on != 0 && ((r->rq_prev != 0 && k->th[r->rq_prev - 1u].ready_seq > r->ready_seq) ||
+                          (r->rq_next != 0 && k->th[r->rq_next - 1u].ready_seq < r->ready_seq))) {
+        return 0;
+    }
+    if (r->rq_on == 0 && (s->on[t] != 0 ? r->rq_prev != 0 || r->rq_next != 0
+                                        : r->rq_prev != s->prev[t] || r->rq_next != s->next[t])) {
+        return 0;
+    }
+    for (uint32_t u = 0; u < JOIST_MAX_THREADS; u++) {
+        if (u == t) {
+            continue;
+        }
+        const struct joist_thread_rec *v = &k->th[u];
+        if (v->rq_on != s->on[u] || v->rq_prio != s->prio[u]) {
+            return 0;
+        }
+        if (v->rq_on != 0 ? jc_skip(k, v->rq_next, t) != s->next[u]
+                          : v->rq_prev != s->prev[u] || v->rq_next != s->next[u]) {
+            return 0;
+        }
+    }
+    for (uint32_t c = 0; c < JOIST_MAX_CPUS; c++) {
+        for (uint32_t p = 0; p < JOIST_PRIOS; p++) {
+            if (jc_skip(k, k->rq[c].list[p].head, t) != s->head[c][p]) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 #ifndef JOIST_CBMC_SPEC_CHECKS
 #pragma CPROVER check pop
 #endif
@@ -298,8 +386,16 @@ static inline int jc_flush_post(const struct joist_kernel *k)
  *     exactly when it should be.
  * Backed by: --enforce-contract on the real joist__rq_file (run.sh piece
  * C/rqfile), a proof. */
+#if defined(JOIST_CBMC_CONTRACT) && JOIST_CBMC_CONTRACT == 3
+/* The mid-operation contract (above), C/rqfilem: the requires and the
+ * assigns here, the ensures (which compares with the state before) asserted
+ * by harness_contracts.c around the call. Backed by: that proof. */
+void joist__rq_file(struct joist_kernel *k, uint32_t t) __CPROVER_requires(jc_rqm_pre(k, t))
+    __CPROVER_assigns(k->rq, JC_RQ_THREADS, k->rq_walks);
+#else
 void joist__rq_file(struct joist_kernel *k, uint32_t t) __CPROVER_requires(jc_rq_file_pre(k, t))
     __CPROVER_assigns(k->rq, JC_RQ_THREADS, k->rq_walks) __CPROVER_ensures(jc_rq_file_post(k, t));
+#endif
 
 /* joist__sched_flush(k), from joist_sched_settle (hold already 0): file
  * every noted thread.

@@ -239,6 +239,24 @@ CBMC_SPLIT_OPS ?= C/rqfile C/flush 32/f.c4 \
     $(foreach c,0 1 2 3,$(foreach g,$(CBMC_GROUPS),32/f.v2.c$(c).g$(g))) \
     $(foreach g,$(CBMC_GROUPS),33/f.v2.g$(g)) \
     $(foreach kk,1 7,$(foreach g,$(CBMC_GROUPS),31/f.k$(kk).g$(g)))
+# The unheld pieces (the owner, 2026-11-24; run.sh's OP/f.u...): 31-33
+# called without the hold, as the host tests call them, so every rq_sync
+# outside call_on's and joist_reply's own holds files at once. There the
+# filing is rq_file's mid-operation contract (contracts.h, proved by
+# C/rqfilem, and C/rqfilem3 at three threads): in group 5 (sched), the one
+# check that reads the queues, and in the unsplit 32/f.u.c4; the other
+# groups' pieces (.h) let the filing set the queue fields to anything
+# (still well linked), which no other group reads. Up to 16 GB a piece
+# (31's group 5, alone on joist-cbmc), most under 12. 33/f.u.v2.g5 has
+# not fitted in 22 GB in any form tried, so this list can't all verify
+# yet (2026-11-24; docs/phase6-plan.md, step 2).
+CBMC_UNHELD_SPLITS := 31/f.u.k1 31/f.u.k7 \
+    $(foreach v,0 1 3,32/f.u.v$(v)) $(foreach c,0 1 2 3,32/f.u.v2.c$(c)) \
+    $(foreach v,0 1 2 3,33/f.u.v$(v))
+CBMC_UNHELD_OPS ?= C/rqfilem C/rqfilem3 32/f.u.c4 \
+    $(foreach p,$(CBMC_UNHELD_SPLITS),$(p).g5 \
+        $(foreach g,1 2 3 4 6 7,$(subst /f.u.,/f.u.h.,$(p)).g$(g)))
+cbmc-split: CBMC_SPLIT_OPS += $(CBMC_UNHELD_OPS)
 cbmc-split:
 	@mkdir -p $(BUILD)/cbmc
 	@rm -f $(BUILD)/cbmc/split-summary.txt

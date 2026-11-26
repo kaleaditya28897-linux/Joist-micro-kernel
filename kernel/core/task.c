@@ -521,7 +521,7 @@ joist_err joist_thread_spawn(struct joist_kernel *k, joist_cspace cs, joist_slot
     uint32_t space = k->obj[tobj].target - 1u;
     install(k, cs, dst, obj, JOIST_OBJ_THREAD, t + 1u);
     struct joist_thread_rec *r = &k->th[t];
-    uint32_t seq = r->call_seq; /* survives slot reuse (see ipc.c) */
+    uint64_t seq = r->call_seq; /* survives slot reuse (see ipc.c) */
     memset(r, 0, sizeof *r);
     r->call_seq = seq;
     r->state = JOIST_T_RUNNING;

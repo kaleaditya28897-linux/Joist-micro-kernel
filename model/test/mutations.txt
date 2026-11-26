@@ -462,3 +462,13 @@ mmf-sync-retries-a-failed-write @@ ../servers/mm/mmlib.c @@             w->at = 
 mmf-write-error-cleans @@ ../servers/mm/mmlib.c @@             g->dirty = 1; /* stays dirty, counted */ @@             (void)0;
 mmf-dead-server-hello-allowed @@ ../servers/mm/mmlib.c @@             return MM_E_PAGER; /* its server is known dead */ @@             break;
 mmf-cached-page-freed-at-unmap @@ ../servers/mm/mmlib.c @@     if (--m->pg[p].refs == 0 && m->pg[p].file != 0) { @@     if (0) {
+# The owner's answers of 2026-11-24 (Phase 6): a queue kind out of range is
+# a violation; call sequences are 64 bits, and cutting one to 32 anywhere
+# lets a stale reply answer a later call or loses a real one.
+qkind-unchecked @@ ../kernel/core/ipc.c @@         if (e->qkind > JOIST_Q_WAITERS || @@         if (0 ||
+seq32-minted @@ ../kernel/core/ipc.c @@ k->th[server].reply_seq = k->th[c].call_seq; @@ k->th[server].reply_seq = (uint32_t)k->th[c].call_seq;
+seq32-saved @@ ../kernel/core/ipc.c @@ o->rseq = me->reply_seq; @@ o->rseq = (uint32_t)me->reply_seq;
+seq32-compared @@ ../kernel/core/ipc.c @@ if (k->th[c].state != JOIST_T_BLOCKED_REPLY || k->th[c].call_seq != seq) { @@ if (k->th[c].state != JOIST_T_BLOCKED_REPLY || (uint32_t)k->th[c].call_seq != (uint32_t)seq) {
+seq32-reused @@ ../kernel/core/ipc.c @@ uint64_t seq = r->call_seq; @@ uint64_t seq = (uint32_t)r->call_seq;
+seq32-destroyed @@ ../kernel/core/ipc.c @@ uint64_t seq = r->call_seq + 1u; @@ uint64_t seq = (uint32_t)(r->call_seq + 1u);
+seq32-task-thread @@ ../kernel/core/task.c @@ uint64_t seq = r->call_seq; /* survives slot reuse (see ipc.c) */ @@ uint64_t seq = (uint32_t)r->call_seq;
