@@ -4,6 +4,8 @@
 #include "harness.h"
 #include "joist/core.h"
 
+#include <string.h>
+
 static struct joist_kernel k;
 static joist_cspace srv_cs, cli_cs;
 static joist_thread srv, cli;
@@ -369,5 +371,68 @@ JT_TEST(ipc_deferred_reply_errors)
     JT_REQUIRE(joist_recv(&k, srv, EP_RECV, JOIST_FOREVER) == JOIST_OK);
     JT_CHECK(joist_reply_save(&k, srv, RPL1) == JOIST_E_OCCUPIED);
     JT_CHECK(k.th[srv].reply_to != 0); /* unchanged: still the server's */
+    JT_CHECK(clean());
+}
+
+JT_TEST(ipc_invariant_catches_a_queue_kind_out_of_range)
+{
+    /* The kernel stores only joist_queue_kind's values in an object's
+     * queue kind. The check once read any other on an endpoint as waiters,
+     * so a waiter queued there under kind 34 passed (CBMC, 2026-11-23);
+     * it rejects every kind past WAITERS now (the owner, 2026-11-24). */
+    setup();
+    char msg[200];
+    uint32_t ep = k.cs[srv_cs].slot[EP].obj - 1u;
+    uint32_t note = k.cs[srv_cs].slot[NOTE].obj - 1u;
+    JT_REQUIRE(joist_wait(&k, srv, NOTE, JOIST_FOREVER) == JOIST_BLOCKED);
+    JT_REQUIRE(k.obj[note].qkind == JOIST_Q_WAITERS && clean());
+    /* The waiter moved to the endpoint's queue, kind 34. */
+    k.obj[ep].qkind = 34;
+    k.obj[ep].qhead = k.obj[ep].qtail = srv + 1u;
+    k.obj[note].qkind = JOIST_Q_NONE;
+    k.obj[note].qhead = k.obj[note].qtail = 0;
+    k.th[srv].ep = ep + 1u;
+    JT_CHECK(joist_check_invariants(&k, msg, sizeof msg) != 0 && strstr(msg, "queue kind") != NULL);
+    /* And an empty queue with a kind past WAITERS, on either type. */
+    k.obj[ep].qkind = JOIST_Q_WAITERS + 1u;
+    k.obj[ep].qhead = k.obj[ep].qtail = 0;
+    k.th[srv].ep = note + 1u;
+    k.obj[note].qkind = JOIST_Q_WAITERS;
+    k.obj[note].qhead = k.obj[note].qtail = srv + 1u;
+    JT_CHECK(joist_check_invariants(&k, msg, sizeof msg) != 0 && strstr(msg, "queue kind") != NULL);
+    k.obj[ep].qkind = JOIST_Q_NONE;
+    JT_CHECK(clean());
+}
+
+JT_TEST(ipc_stale_reply_cannot_answer_a_call_past_2_32)
+{
+    /* Call sequences are 64 bits (the owner, 2026-11-24). At 32 a stale
+     * reply capability named a call again once its caller's slot had made
+     * 2^32 calls more (CBMC, 2026-11-23: I6). Here the count is set to
+     * 2^32, as if those calls had been made. */
+    setup_deferred();
+    struct joist_msg m = mk(1), late = mk(66), a = mk(77);
+    JT_REQUIRE(joist_call(&k, cli, EP_SEND, &m, 5) == JOIST_BLOCKED);
+    JT_REQUIRE(joist_recv(&k, srv, EP_RECV, JOIST_FOREVER) == JOIST_OK);
+    uint64_t stale = k.th[cli].call_seq;
+    JT_REQUIRE(joist_reply_save(&k, srv, RPL1) == JOIST_OK); /* kept, never answered */
+    joist_tick(&k, 5);
+    JT_REQUIRE(k.th[cli].result == JOIST_E_TIMEOUT);
+    k.th[cli].call_seq = stale + UINT32_MAX; /* 2^32 - 1 calls later */
+    JT_REQUIRE(k.th[cli].call_seq == 1ull << 32 && clean());
+    JT_REQUIRE(joist_call(&k, cli, EP_SEND, &m, JOIST_FOREVER) == JOIST_BLOCKED);
+    JT_REQUIRE(joist_recv(&k, srv, EP_RECV, JOIST_FOREVER) == JOIST_OK);
+    /* The new call's sequence has the stale one's low 32 bits. */
+    JT_CHECK(k.th[cli].call_seq == stale + (1ull << 32));
+    JT_CHECK(k.th[srv].reply_seq == k.th[cli].call_seq);
+    JT_CHECK(clean()); /* I6: one valid reply capability, the server's */
+    JT_CHECK(joist_reply_saved(&k, srv, RPL1, &late) == JOIST_E_PEER);
+    JT_CHECK(k.th[cli].state == JOIST_T_BLOCKED_REPLY && k.th[cli].msg.r[0] != 66);
+    /* The real one, saved past 2^32 and answered through its object. */
+    JT_CHECK(joist_reply_save(&k, srv, RPL2) == JOIST_OK);
+    JT_CHECK(k.obj[k.cs[srv_cs].slot[RPL2].obj - 1u].rseq == stale + (1ull << 32));
+    JT_CHECK(joist_reply_saved(&k, srv, RPL2, &a) == JOIST_OK);
+    JT_CHECK(k.th[cli].state == JOIST_T_RUNNING && k.th[cli].result == JOIST_OK &&
+             k.th[cli].msg.r[0] == 77);
     JT_CHECK(clean());
 }

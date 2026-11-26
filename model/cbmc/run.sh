@@ -62,14 +62,31 @@ loop_id() {
 # (joist__space_destroy and joist__drain_pending are not contracts: their
 # stand-ins assert that the split proofs, with the root's space alone, never
 # reach them; cbmc/stubs.c.)
-contracts=${CBMC_CONTRACTS-joist__rq_file joist__sched_flush joist__space_destroy joist__drain_pending}
+# 33/f...sA.oN: reply_saved's slot is A, holding a reply capability to
+# object N bound to thread 0 (harness_cspace.c), as constants: with .c4,
+# every case.
+# OP/f...z: CaDiCaL instead of MiniSat (experiments).
+# OP/f...n: without CBMC's own checks (bounds, pointers, pointer
+# primitives, division, overflow, shifts; CBMC 6 runs them by default):
+# only the harness's assertions, the stand-ins' (the contracts' requires)
+# and the unwinding assertions. For an unheld group-5 piece too large
+# whole (33/f.u.n.v2.g5): its path's own checks are the .h pieces', whose
+# filing allows everything M's does.
+# OP/f...x: the real joist__rq_file, not its stand-in; .X: the real
+# joist__sched_flush too; .h: both stand-ins havoc the queue fields and
+# check nothing (cbmc/stubs.c; the unheld pieces, OP/f.u..., of every
+# group but sched's).
 for arg in "$@"; do
+    contracts=${CBMC_CONTRACTS-joist__rq_file joist__sched_flush joist__space_destroy joist__drain_pending}
     case $arg in C/*)
         cname=${arg#C/}
+        th=""
         case $cname in rqfile) cn=1; cf=joist__rq_file ;; flush) cn=2; cf=joist__sched_flush ;;
+            rqfilem) cn=3; cf=joist__rq_file ;;
+            rqfilem3) cn=3; cf=joist__rq_file; th=3 ;; # (three threads: rq_insert's walk back runs)
             *) echo "contract-$cname: no such contract (cbmc/run.sh)"; continue ;; esac
         start=$(date +%s)
-        sizes=$(printf '%s' "$SIZES" | sed 's/@SPACES@/1/; s/-DJOIST_MAX_THREADS=1u/-DJOIST_MAX_THREADS=2u/')
+        sizes=$(printf '%s' "$SIZES" | sed "s/@SPACES@/1/; s/-DJOIST_MAX_THREADS=1u/-DJOIST_MAX_THREADS=${th:-2}u/")
         g="$out/contract-$cname"
         if goto-cc -I"$here/../kernel/include" -I"$here/../kernel/core" $sizes -DJOIST_MSG_CAPS=1u -DJOIST_CBMC -DJOIST_CBMC_SPEC_CHECKS \
                -include "$here/cbmc/contracts.h" -DJOIST_CBMC_CONTRACT=$cn "$here/cbmc/harness_contracts.c" \
@@ -83,6 +100,8 @@ for arg in "$@"; do
     esac
     fsplit=""
     piece=""
+    checks="--bounds-check --pointer-check --signed-overflow-check --undefined-shift-check"
+    solver=""
     case $arg in */f*)
         rest=${arg#*/f}
         arg=${arg%%/f*}
@@ -95,6 +114,14 @@ for arg in "$@"; do
                 k[0-7]) fsplit="$fsplit -DJOIST_CBMC_KIND=${tok#k}" ;;
                 q[01]) fsplit="$fsplit -DJOIST_CBMC_RENDEZVOUS=${tok#q}" ;;
                 g[1-7]) fsplit="$fsplit -DJOIST_CBMC_GROUP=${tok#g}" ;;
+                u) fsplit="$fsplit -DJOIST_CBMC_UNHELD" ;;
+                x) contracts=$(printf '%s' "$contracts" | sed 's/joist__rq_file//') ;;
+                h) fsplit="$fsplit -DJOIST_CBMC_FILE_HAVOC" ;;
+                z) solver="--sat-solver cadical" ;;
+                s[01]) fsplit="$fsplit -DJOIST_CBMC_RSLOT=${tok#s}" ;;
+                o[0-2]) fsplit="$fsplit -DJOIST_CBMC_ROBJ=${tok#o}" ;;
+                n) checks="--no-bounds-check --no-pointer-check --no-div-by-zero-check --no-signed-overflow-check --no-undefined-shift-check --no-pointer-primitive-check" ;;
+                X) contracts=$(printf '%s' "$contracts" | sed 's/joist__rq_file//; s/joist__sched_flush//') ;;
                 *) echo "op$arg-split: no such piece .$tok (cbmc/run.sh)"; continue 2 ;; esac
             piece="$piece-$tok"
         done ;;
@@ -204,8 +231,7 @@ for arg in "$@"; do
             # piece asserting one invariant group, much smaller.
             slice="--slice-formula"
             [ "${CBMC_SLICE:-1}" = 0 ] && slice=""
-            cbmc "$g.r.gb" --unwind $unwind --unwinding-assertions --bounds-check --pointer-check \
-                --signed-overflow-check --undefined-shift-check $slice --trace ${CBMC_EXTRA:-} > "$g.log" 2>&1
+            cbmc "$g.r.gb" --unwind $unwind --unwinding-assertions $checks $solver $slice --trace ${CBMC_EXTRA:-} > "$g.log" 2>&1
         fi
         echo "$name: $(( $(date +%s) - start ))s $(grep -E '^VERIFICATION|failed \(|FAILURE|[Oo]ut of memory' "$g.log" | tr '\n' ' ')"
         continue

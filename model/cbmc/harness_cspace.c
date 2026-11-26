@@ -265,6 +265,34 @@ int main(void)
         k.th[0].fault_route = JOIST_CBMC_CROUTE;
     }
 #endif
+#if defined(JOIST_CBMC_CROUTE) && JOIST_CBMC_OP == 33 && defined(JOIST_CBMC_FIXED) && \
+    JOIST_CBMC_CROUTE != 4
+    /* The same for reply_saved (the unheld pass, 33/f.u...v2.cN, too large
+     * whole): the caller, thread 0 (FIXED, below), on route N. Only its
+     * route is made constant (which object holds the reply is not): with
+     * the assumption below, the same states. */
+    k.th[0].fault_route = JOIST_CBMC_CROUTE;
+#endif
+#if defined(JOIST_CBMC_RSLOT) && JOIST_CBMC_OP == 33 && defined(JOIST_CBMC_FIXED)
+    /* And reply_saved's caller itself made a constant (33/f...sA.oN; the
+     * route alone wasn't enough, the caller being read from the object):
+     * the operation's slot a is A, holding a reply capability to object
+     * N, which is bound to thread 0. Over A = 0, 1 and N = 0-2, with the
+     * no-caller piece (.c4), every case: a caller is thread 0 (FIXED) and
+     * is found only through such a capability. Slot 1 lies in the one
+     * leaf there can be. Assigned before the invariants are assumed, so
+     * the rest of the state is any that fits. */
+#if JOIST_CBMC_RSLOT == 0
+    struct joist_cap *rcap = &k.cs[0].slot[0];
+#else
+    k.cs[0].leaf[JOIST_CBMC_RSLOT / JOIST_CNODE_LEAF] = 1u;
+    struct joist_cap *rcap = &k.leaf[0].slot[JOIST_CBMC_RSLOT % JOIST_CNODE_LEAF];
+#endif
+    rcap->obj = JOIST_CBMC_ROBJ + 1u;
+    rcap->type = JOIST_OBJ_REPLY;
+    k.obj[JOIST_CBMC_ROBJ].type = JOIST_OBJ_REPLY;
+    k.obj[JOIST_CBMC_ROBJ].target = 1u;
+#endif
 #endif
     __CPROVER_assume(joist_check_invariants(&k, NULL, 0) == 0);
     /* The place-in-line counter (64 bits, one step per wake-up or turn)
@@ -272,28 +300,21 @@ int main(void)
      * An assumption of the proofs, not a check of the kernel's. */
     __CPROVER_assume(k.ready_seq < UINT64_MAX / 2u);
 #ifdef JOIST_CBMC_SPLIT
-    /* A queue's kind is one there is: the kernel stores only
-     * joist_queue_kind's values there, but the invariant check accepts any
-     * on an endpoint other than WAITERS (and then expects its queue to be
-     * waiters). CBMC found it (31/f.k1.g2, 2026-11-23: a fault queued as a
-     * sender on an endpoint of kind 34 holding a waiter). An assumption of
-     * the proofs until the check rejects it (findings: a question for the
-     * owner). */
-    for (uint32_t o = 0; o < JOIST_MAX_OBJECTS; o++) {
-        __CPROVER_assume(k.obj[o].qkind <= JOIST_Q_WAITERS);
-    }
-    /* No thread's call count (32 bits) has wrapped, so no reply capability,
+    /* (A queue's kind is one there is: the invariant check says so since
+     * the owner's answer of 2026-11-24; CBMC had found it accepted any
+     * on an endpoint, 31/f.k1.g2, 2026-11-23. No assumption now.)
+     * No thread's call count (64 bits, as ready_seq's above, since the
+     * owner's answer of 2026-11-24) has wrapped, so no reply capability,
      * stale or not, names a call still to come: its sequence is at most
-     * its caller's call_seq. The kernel keeps that only until a thread slot
-     * has made 2^32 calls; after that a stale reply capability matches a
-     * new call again (CBMC found it, 31/f.k7.g2, 2026-11-23: a saved reply
-     * object one ahead of its caller became a second valid reply
-     * capability when a fault call was delivered; I6). An assumption of
-     * the proofs, as ready_seq's above (findings: a question for the
-     * owner). */
+     * its caller's call_seq. At 32 bits it wrapped after 2^32 calls through
+     * one thread slot, and a stale reply capability matched a new call
+     * again (CBMC, 31/f.k7.g2, 2026-11-23: a saved reply object one ahead
+     * of its caller became a second valid reply capability when a fault
+     * call was delivered; I6). At 64 bits that takes 2^64 calls: an
+     * assumption of the proofs, as ready_seq's is. */
     for (uint32_t t = 0; t < JOIST_MAX_THREADS; t++) {
         const struct joist_thread_rec *h = &k.th[t];
-        __CPROVER_assume(h->call_seq < UINT32_MAX);
+        __CPROVER_assume(h->call_seq < UINT64_MAX / 2u);
         __CPROVER_assume(h->reply_to == 0 || h->reply_to > JOIST_MAX_THREADS ||
                          h->reply_seq <= k.th[h->reply_to - 1u].call_seq);
     }
@@ -326,7 +347,11 @@ int main(void)
 #endif
         uint32_t cs = any(JOIST_MAX_CSPACES);
         uint32_t to = any(JOIST_MAX_CSPACES);
+#if defined(JOIST_CBMC_RSLOT) && JOIST_CBMC_OP == 33 && defined(JOIST_CBMC_FIXED)
+        uint32_t a = JOIST_CBMC_RSLOT; /* (33/f...sA, above) */
+#else
         uint32_t a = any(JOIST_CSPACE_SLOTS);
+#endif
         uint32_t b = any(JOIST_CSPACE_SLOTS);
         joist_rights mask = (joist_rights)any(15);
         joist_badge badge = nondet_u64();
@@ -553,14 +578,16 @@ int main(void)
 #ifdef JOIST_CBMC_RENDEZVOUS
             rendezvous(fault_ep(ft, fkind == JOIST_FAULT_PAGE));
 #endif
-#ifdef JOIST_CBMC_SPLIT
+#if defined(JOIST_CBMC_SPLIT) && !defined(JOIST_CBMC_UNHELD)
             /* The split proofs run the call as the kernel does, the run
              * queues held for the whole system call (arch/x86_64/run.c):
-             * filing is noted and done once, at the settle. */
+             * filing is noted and done once, at the settle. The unheld
+             * pieces (OP/f.u...) call it as the model's host tests do,
+             * each rq_sync outside an inner hold filing at once. */
             joist_sched_hold(&k);
 #endif
             e = joist_fault(&k, ft, fkind, va, off, perms);
-#ifdef JOIST_CBMC_SPLIT
+#if defined(JOIST_CBMC_SPLIT) && !defined(JOIST_CBMC_UNHELD)
             joist_sched_settle(&k);
 #endif
             break;
@@ -595,11 +622,11 @@ int main(void)
             /* (Where a pass would go: the caller's exception handler.) */
             rendezvous(caller == 0 ? 0u : fault_ep(caller - 1u, 0));
 #endif
-#ifdef JOIST_CBMC_SPLIT
+#if defined(JOIST_CBMC_SPLIT) && !defined(JOIST_CBMC_UNHELD)
             joist_sched_hold(&k); /* as the kernel does (31, above) */
 #endif
             e = op == 32 ? joist_reply(&k, ft, &rm) : joist_reply_saved(&k, ft, a, &rm);
-#ifdef JOIST_CBMC_SPLIT
+#if defined(JOIST_CBMC_SPLIT) && !defined(JOIST_CBMC_UNHELD)
             joist_sched_settle(&k);
 #endif
             break;

@@ -197,8 +197,9 @@ struct joist_object {
      * or thread is gone; capabilities to it then fail with JOIST_E_GONE. */
     uint32_t target;
     /* Reply objects: while bound, target is the waiting caller plus one and
-     * rseq the caller's call_seq at delivery (as a thread's reply_seq). */
-    uint32_t rseq;
+     * rseq the caller's call_seq at delivery (as a thread's reply_seq; 64
+     * bits, so it never wraps: a stale one never names a later call). */
+    uint64_t rseq;
     /* One FIFO queue of blocked threads: an endpoint's senders or receivers,
      * or a notification's waiters (0001). Thread index plus one; 0 = empty. */
     uint8_t qkind; /* joist_queue_kind */
@@ -497,16 +498,19 @@ struct joist_thread_rec {
     uint32_t qprev; /* queue links: thread index plus one */
     uint32_t qnext;
     uint64_t deadline;    /* JOIST_FOREVER = none */
-    uint32_t call_seq;    /* bumped at each Call; a reply capability names (thread, seq) */
+    uint64_t call_seq;    /* bumped at each Call; a reply capability names (thread, seq) */
     struct joist_msg msg; /* outgoing while BLOCKED_SEND; received after delivery */
     joist_badge badge;    /* while BLOCKED_SEND: the sending capability's badge;
                              after a receive: the badge delivered (I7) */
     joist_err result;     /* outcome of the last blocking operation */
     /* The reply capability this thread holds, if any (I6): the caller's index
      * plus one and the caller's call_seq at delivery. One per thread, as 0001
-     * describes, not a capability-space slot. */
+     * describes, not a capability-space slot. The sequences are 64 bits, as
+     * ready_seq: at 32 they wrapped after 2^32 calls through one thread
+     * slot, and a stale reply capability then answered a new call (CBMC,
+     * 2026-11-23; the owner, 2026-11-24). */
     uint32_t reply_to;
-    uint32_t reply_seq;
+    uint64_t reply_seq;
     uint32_t obj; /* the thread object naming this thread, plus one; 0 for fixtures */
     /* Where capabilities arriving in messages to this thread go: position i
      * of a message lands in recv_slot[i], for i < nrecv (joist_recv_slots;

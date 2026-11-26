@@ -44,12 +44,12 @@ struct sh_th {
     uint32_t cs;
     uint32_t ep; /* object index + 1 while queued */
     uint64_t deadline;
-    uint32_t call_seq;
+    uint64_t call_seq;
     struct joist_msg msg;
     joist_badge badge;
     joist_err result;
     uint32_t reply_to;
-    uint32_t reply_seq;
+    uint64_t reply_seq;
 };
 
 static struct sh_th sh[JOIST_MAX_THREADS];
@@ -61,7 +61,7 @@ static uint8_t sh_dead[JOIST_MAX_OBJECTS]; /* endpoint death already processed *
 /* Reply objects, by model object index: the saved reply capability. */
 static struct {
     uint32_t target; /* caller + 1, 0 = unbound */
-    uint32_t seq;
+    uint64_t seq;
 } sh_rep[JOIST_MAX_OBJECTS];
 static struct joist_kernel k;
 
@@ -243,7 +243,7 @@ static joist_err sh_reply(uint32_t t, const struct joist_msg *m)
         return JOIST_E_NOREPLY;
     }
     uint32_t c = sh[t].reply_to - 1u;
-    uint32_t seq = sh[t].reply_seq;
+    uint64_t seq = sh[t].reply_seq;
     sh[t].reply_to = 0;
     sh[t].reply_seq = 0;
     if (sh[c].state != JOIST_T_BLOCKED_REPLY || sh[c].call_seq != seq) {
@@ -311,7 +311,7 @@ static joist_err sh_saved(uint32_t t, uint32_t slot, const struct joist_msg *m)
         return JOIST_E_NOREPLY;
     }
     uint32_t c = sh_rep[o].target - 1u;
-    uint32_t seq = sh_rep[o].seq;
+    uint64_t seq = sh_rep[o].seq;
     sh_rep[o].target = 0;
     sh_rep[o].seq = 0;
     if (sh[c].state != JOIST_T_BLOCKED_REPLY || sh[c].call_seq != seq) {
@@ -384,7 +384,7 @@ static joist_err sh_thread_destroy(uint32_t t)
             sh_wake(c, JOIST_E_PEER);
         }
     }
-    uint32_t seq = sh[t].call_seq + 1u;
+    uint64_t seq = sh[t].call_seq + 1u;
     memset(&sh[t], 0, sizeof sh[t]);
     sh[t].call_seq = seq;
     return JOIST_OK;
@@ -400,7 +400,7 @@ static joist_err sh_thread_create(uint32_t cs, uint32_t *out)
     }
     for (uint32_t i = 0; i < JOIST_MAX_THREADS; i++) {
         if (sh[i].state == JOIST_T_FREE) {
-            uint32_t seq = sh[i].call_seq;
+            uint64_t seq = sh[i].call_seq;
             memset(&sh[i], 0, sizeof sh[i]);
             sh[i].call_seq = seq;
             sh[i].state = JOIST_T_RUNNING;
@@ -450,8 +450,8 @@ static int compare(void)
         const struct joist_thread_rec *r = &k.th[t];
         const struct sh_th *s = &sh[t];
         if (r->state != s->state || r->call_seq != s->call_seq) {
-            (void)snprintf(why, sizeof why, "thread %u: state %u/%u call_seq %u/%u", t, r->state,
-                           s->state, r->call_seq, s->call_seq);
+            (void)snprintf(why, sizeof why, "thread %u: state %u/%u call_seq %" PRIu64 "/%" PRIu64,
+                           t, r->state, s->state, r->call_seq, s->call_seq);
             return 0;
         }
         if (r->state == JOIST_T_FREE) {
@@ -461,7 +461,8 @@ static int compare(void)
             r->result != s->result || r->reply_to != s->reply_to || r->reply_seq != s->reply_seq ||
             r->badge != s->badge || memcmp(&r->msg, &s->msg, sizeof r->msg) != 0) {
             (void)snprintf(why, sizeof why,
-                           "thread %u: cs %u/%u ep %u/%u result %s/%s reply %u.%u/%u.%u "
+                           "thread %u: cs %u/%u ep %u/%u result %s/%s reply %u.%" PRIu64
+                           "/%u.%" PRIu64 " "
                            "badge %" PRIu64 "/%" PRIu64 " msg %" PRIu64 "/%" PRIu64,
                            t, r->cs, s->cs, r->ep, s->ep, joist_err_name(r->result),
                            joist_err_name(s->result), r->reply_to, r->reply_seq, s->reply_to,
@@ -472,7 +473,8 @@ static int compare(void)
     for (uint32_t o = 0; o < JOIST_MAX_OBJECTS; o++) {
         if (k.obj[o].type == JOIST_OBJ_REPLY &&
             (k.obj[o].target != sh_rep[o].target || k.obj[o].rseq != sh_rep[o].seq)) {
-            (void)snprintf(why, sizeof why, "reply object %u: bound to %u.%u, shadow %u.%u", o,
+            (void)snprintf(why, sizeof why,
+                           "reply object %u: bound to %u.%" PRIu64 ", shadow %u.%" PRIu64, o,
                            k.obj[o].target, k.obj[o].rseq, sh_rep[o].target, sh_rep[o].seq);
             return 0;
         }
@@ -566,6 +568,15 @@ static int run_seed(uint64_t seed, unsigned long steps)
     memset(sh_dead, 0, sizeof sh_dead);
     memset(sh_rep, 0, sizeof sh_rep);
     sh_now = 0;
+    /* Odd seeds start every thread slot's call count just below 2^32, so
+     * that its calls cross what was the 32-bit sequences' wrap (the owner,
+     * 2026-11-24: they are 64 bits now); a sequence cut to 32 bits
+     * anywhere then disagrees with the shadow's. Even seeds start at 0. */
+    if ((seed & 1u) != 0) {
+        for (uint32_t i = 0; i < JOIST_MAX_THREADS; i++) {
+            k.th[i].call_seq = sh[i].call_seq = UINT32_MAX - pick(4);
+        }
+    }
 
     for (uint32_t c = 0; c < N_SPACES; c++) {
         joist_cspace cs;

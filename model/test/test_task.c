@@ -256,6 +256,26 @@ JT_TEST(thread_spawn_and_kill)
     JT_CHECK(clean());
 }
 
+JT_TEST(thread_spawn_keeps_a_slot_call_count_past_2_32)
+{
+    /* A slot's call count survives its reuse (so no stale reply capability
+     * names the new thread's calls), all 64 bits of it (the owner,
+     * 2026-11-24). Set past 2^32 here, as if that many calls were made. */
+    boot();
+    JT_REQUIRE(joist_task_create(&k, root, 5, 0) == JOIST_OK);
+    for (uint32_t i = 0; i < JOIST_MAX_THREADS; i++) {
+        if (k.th[i].state == JOIST_T_FREE) {
+            k.th[i].call_seq = (1ull << 32) + 7u + i;
+        }
+    }
+    joist_thread th;
+    JT_REQUIRE(joist_thread_spawn(&k, root, 0, 1, &th) == JOIST_OK);
+    JT_CHECK(k.th[th].call_seq == (1ull << 32) + 7u + th);
+    JT_CHECK(joist_thread_kill(&k, root, 1) == JOIST_OK);
+    JT_CHECK(k.th[th].call_seq == (1ull << 32) + 8u + th); /* moved on: its replies are stale */
+    JT_CHECK(clean());
+}
+
 JT_TEST(thread_spawn_errors)
 {
     boot();

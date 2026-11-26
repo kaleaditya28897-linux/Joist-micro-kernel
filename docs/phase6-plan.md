@@ -371,6 +371,65 @@ implementation's, so *(changeable)*.
   hand-off). pve1 had restarted abruptly on 2026-11-23 with nothing
   logged (not memory: the container's out-of-memory kills stay inside
   it), then ran with a wrong clock and no network until 2026-11-24.
+- **CBMC, the owner's three answers and every piece again (2026-11-24, a
+  P53 hand-off, `/srv/joist/handoff/p6-cbmc-2`):**
+  - *The queue kind:* `joist__check_ipc` reports any endpoint or
+    notification whose `qkind` is past `JOIST_Q_WAITERS` (a unit test with
+    CBMC's counterexample; mutation `qkind-unchecked`); the split harness's
+    assumption is gone. `make -C model check` passes.
+  - *64-bit call sequences:* `call_seq`, `reply_seq`, `rseq` and every
+    local or parameter carrying one (ipc.c, task.c) are `uint64_t`. A unit
+    test answers a stale reply object across what was the 32-bit wrap (the
+    caller's count set to 2^32), and one keeps a slot's count past 2^32
+    through `thread_spawn`; the IPC property test's odd seeds and the
+    executor's starting world start the counts just below 2^32; six
+    mutations cut a sequence to 32 bits, each caught. Cost: 8 bytes a
+    thread record (416 to 424), nothing a reply object (the field filled
+    padding): 1 KB at the kernel's 128 threads. Nothing ABI-visible: no
+    call takes or returns a sequence; docs/abi.md unchanged. The split
+    harness keeps its no-wrap assumption, at 64 bits.
+  - *The unheld form:* 31-33 called without the hold, as the host tests
+    call them (`OP/f.u...`, `CBMC_UNHELD_OPS`, run by `cbmc-split`). The
+    real filing was too large (more than half of every piece: 262 k
+    symbolic steps for 31, 425 k for 33's pass), and `rq_file`'s contract
+    can't serve mid-operation (it asks every other thread to be in place,
+    and `sc_giveback` changes two threads before filing one). So a second
+    contract, M: lists well formed and contexts valid suffice; t ends where
+    it belongs and in order with its neighbours; every other thread keeps
+    its list, priority and order among the others; proved against the real
+    function (`C/rqfilem`, two threads, and `C/rqfilem3`, three, where
+    `rq_insert`'s walk back runs; four run-queue mutations each caught).
+    The group-5 piece of each split (the one check that reads the queues)
+    files through M and asserts I14 at the end; the other groups' pieces
+    (`.h`) let the filing set the queue fields to anything (still well
+    linked), which no other check reads.
+  - *Every piece again, on the final code* (joist-dev2 at 9.5 GB, joist-cbmc
+    at 9.5-14 GB, its largest alone at 22 GB): **all 94 held pieces of
+    `CBMC_SPLIT_OPS` verify** (both contracts; up to 9.9 GB; the seven
+    that had waited for joist-cbmc among them), and 0027's four mutations
+    are caught in all six runs (33's two included). **Of the 94 unheld
+    pieces, 93 verify** (up to 16.1 GB, 31's group-5 pieces), contract M's
+    four mutations caught. **The gap: 33's pass, group 5, unheld**
+    (`33/f.u.v2.g5`: I14 at the end of a `reply_saved` that passes a fault
+    on, and the requires of every intermediate filing on that path). It
+    ran out of memory alone under 22 GB in every form tried: whole, with
+    CBMC's own checks off (`.n`; they are the `.h` pieces'), cut by the
+    caller's route and by the reply object and slot made constants (`.cN`,
+    `.sA.oN`: 196 k symbolic steps, against 156 k held), with CaDiCaL. What
+    it costs is the chain of filings through M, each a havoc and an assumed
+    ensures that no slicing removes. That path's other invariants and
+    memory safety are proved (`33/f.u.h.v2.g*`), and the host tests, which
+    run unheld, check I14 after every step. **Recorded as a known gap**
+    (the owner, 2026-11-26): not attempted further now. If it is taken up
+    again, the next thing to try is a cut in the middle of the pass,
+    between the caller's wake-up and the second fault call, with a
+    predicate assumed on one side and asserted on the other.
+  - The P53's runs: `make -C model check` passes (351 tests in each
+    configuration), model mutate 428 of 428 caught, `make -C kernel test`
+    61 tests, kernel mutate 64 of 64. `make -C kernel check` on joist-dev2
+    passes; a first run failed the selftest `smp4-sched`, a wall-clock
+    share measured on 4 TCG-emulated CPUs: under load main fails it as the
+    final tree does, idle both pass 6 of 6.
 
 ### Step 3: fault routing in the kernel and `mm` (2026-11-20 to 2026-11-21)
 
