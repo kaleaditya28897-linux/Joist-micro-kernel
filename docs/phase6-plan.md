@@ -787,9 +787,15 @@ inside it are the implementation's, so *(changeable)*.
      a death nothing asks about is seen late, and a helper's call sees it
      at once. Open: a non-blocking read of a notification's word (a kernel
      change) if late detection ever matters.
-  3. *A tree at its own ceiling of cached pages:* **fixed**: mm evicts
-     that tree's own clean cached pages before refusing it (the next
-     commit).
+  3. *A tree at its own ceiling of cached pages:* **fixed** (2026-11-27):
+     where a tree's own ceiling refuses a page (a fault, REGION_GROW), mm
+     first evicts the clean cached pages charged to that tree, oldest
+     first, its dirty ones marked for write-back (`evict_for`, `evict_n`
+     with the tree as filter); only where the pool refuses does it evict
+     anyone's. Host test `mm_file_a_tree_at_its_ceiling_evicts_its_own_cache`
+     (24 pages read into a ceiling of 12, an anonymous page after, another
+     tree's cached pages untouched); mutations `mmf-no-eviction-at-own-ceiling`,
+     `mmf-own-ceiling-evicts-anyones`, both caught.
   4. *Two hostile servers can hold all four helpers (3 + 1):* accepted;
      open, a pool sized against it later.
   5. *A fault from the pager ~100 us on 2 CPUs (nested KVM):* to be
