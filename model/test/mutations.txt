@@ -441,7 +441,15 @@ mmf-private-write-reaches-the-file @@ ../servers/mm/mmlib.c @@     if (!r->share
 mmf-past-end-read-served @@ ../servers/mm/mmlib.c @@         if (st == MM_PR_OK && g->fpage < file_pages(fl)) { @@         if (st != MM_PR_ERROR && st != MM_PR_DEAD) {
 mmf-past-end-kept-at-truncation @@ ../servers/mm/mmlib.c @@             cache_drop(m, p); /* (in a helper's hands: at its end) */ @@             (void)p;
 mmf-cached-page-charged-twice @@ ../servers/mm/mmlib.c @@         m->pg[c].refs++; @@         m->pg[c].refs++; m->tree[tk->tree].pages++;
-mmf-two-helpers-on-one-server @@ ../servers/mm/mmlib.c @@         if (m->helper[h].busy && m->file[m->helper[h].job.file].ident == m->file[f].ident) { @@         if (m->helper[h].busy && f > MM_FILES) {
+mmf-two-helpers-on-one-file @@ ../servers/mm/mmlib.c @@             return 1; /* one a file */ @@             (void)0; /* one a file */
+mmf-fourth-helper-on-one-server @@ ../servers/mm/mmlib.c @@     return on_server >= MM_SERVER_HELPERS; /* at most 3 of the 4 a server */ @@     return on_server >= MM_HELPERS;
+mmf-old-rule-one-helper-a-server @@ ../servers/mm/mmlib.c @@     return on_server >= MM_SERVER_HELPERS; /* at most 3 of the 4 a server */ @@     return on_server >= 1u;
+mmf-newest-eligible-first @@ ../servers/mm/mmlib.c @@             if (best < 0 || w->seq < m->work[best].seq) { @@             if (best < 0 || w->seq > m->work[best].seq) {
+mmf-no-eviction-for-a-new-tree @@ ../servers/mm/mmlib.c @@         evict_to(m, unused_all(m) + MM_TREE_RESERVE); @@         (void)0;
+mmf-no-eviction-for-a-fault @@ ../servers/mm/mmlib.c @@         evict_for(m, m->task[t].tree, 1); /* (a page it may have, not one the cache holds) */ @@         (void)0;
+mmf-eviction-write-back-not-offered @@ ../servers/mm/mmlib.c @@         m->own_work = 1; /* a helper's to take */ @@         (void)0;
+mmf-notice-not-offered @@ ../servers/mm/mmlib.c @@             m->own_work = 1; /* a notice to send */ @@             (void)0;
+mmf-queue-not-counted @@ ../servers/mm/mmlib.c @@     m->nwork++; @@     (void)0;
 mmf-dead-servers-cached-page-unmapped @@ ../servers/mm/mmlib.c @@         if (g->file == 0 || !m->file[g->file - 1u].dead || in_transit(g)) { @@         if (g->file != 0 && m->file[g->file - 1u].dead && !in_transit(g)) { mark[p] = 1; unmap_marked(m); mark[p] = 0; } if (g->file == 0 || !m->file[g->file - 1u].dead || in_transit(g)) {
 mmf-shared-write-without-unlock @@ ../servers/mm/mmlib.c @@     if (g->dirty && g->state == MM_PS_CACHED) { @@     if (g->state == MM_PS_CACHED) {
 mmf-writeback-keeps-mappers-writable @@ ../servers/mm/mmlib.c @@     remap_marked(m); @@     (void)remap_marked;

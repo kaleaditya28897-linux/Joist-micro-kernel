@@ -78,6 +78,10 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
         ubuild=build/faultinj-${n#faultinj-} ;;
     # Phase 4 step 6: the memory manager (servers/mm) and its clients.
     mmroot) kextra=""; root=mmroot; mods="mm mmclient" ;;
+    # Phase 6 step 6: mm's file pages under stress (user/pageroot): mm, the
+    # synthetic pager (user/pagerd) and mmclient's file roles.
+    # mmclient's file roles only in this build (-DMMC_FILES: mmclient.c).
+    pageroot) kextra=""; root=pageroot; mods="mm pagerd mmclient"; tmo=600; uextra="-DMMC_FILES"; ubuild=build/pageroot ;;
     # Phase 4's exit: fork trees through mm under stress (user/cowstress);
     # cow3, three rounds, for emulation and the checking kernel. Longer than
     # the usual time limit.
@@ -121,6 +125,11 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     # build VM (it did, 2026-10-15, at the full run of step 10).
     case $full in chk-*pingpong-buf)
         uextra="-DPING_WORDS=512u -DPING_ROUNDS=2000u"; ubuild=build/buf-chk ;;
+    esac
+    # ... and pageroot's waits ten times longer there (its eviction test ran
+    # past a minute on it, 2026-11-26).
+    case $full in chk-*pageroot)
+        uextra="-DMMC_FILES -DPAGE_WAIT_ROUNDS=120000u"; ubuild=build/pageroot-chk; tmo=2400 ;;
     esac
     n=$full
     case $cpu in *enable-kvm*)
@@ -331,6 +340,28 @@ run mmroot 1 "mm: started, passive ok" "mm: basic ok" "mm: read-only write ok" "
     "mm: trees ok" "mm: all ok" "root task exited with code 0"
 for t in smp2-mmroot smp4-mmroot kvm-smp1-mmroot kvm-smp2-mmroot kvm-smp4-mmroot chk-kvm-smp2-mmroot; do
     run $t 1 "mm: passed ok" "mm: hung handler ok" "mm: all ok" "root task exited with code 0"
+done
+# Phase 6 step 6 (0033; user/pageroot, user/pagerd): mm's file pages on
+# the real kernel, its helpers calling synthetic pagers. Private and shared
+# mappings, several threads on the same and different pages, writes,
+# msync, checked at the pager and through a second mapping, a private
+# mapping's write reaching neither; an injected error, a file's end, the
+# pager's PG_SIZE, PG_SYNC and PG_FLUSH; files larger than mm's pool read
+# and written at once, a slow pager among them (eviction); a pager whose
+# page-in faults on another of its own files through its own mapping
+# (ext2fs's shape) finishing; a hung pager while the other's files are
+# served, then killed (its client's faults SIGBUS/BUS_OBJERR); a pager
+# killed mid-run (cached pages still served); one dying by itself mid-run.
+# On 1, 2 and 4 CPUs, emulated and on the real CPU, and on the checking
+# kernel.
+run pageroot 1 "page: started, passive ok" "page: pagers started ok" "page: private read ok" \
+    "page: shared write and msync ok" "page: injected errors, a file's end, PG_SIZE, PG_SYNC and PG_FLUSH ok" \
+    "page: eviction under load ok" "page: recursive pager ok" "page: hung pager ok" \
+    "page: hung pager killed: its client's faults passed BUS_OBJERR ok" "page: killed pager ok" \
+    "page: pager died mid-run ok" "page: all ok" "root task exited with code 0"
+for t in smp2-pageroot smp4-pageroot kvm-smp1-pageroot kvm-smp2-pageroot kvm-smp4-pageroot chk-kvm-smp2-pageroot; do
+    run $t 1 "page: eviction under load ok" "page: recursive pager ok" "page: hung pager ok" "page: killed pager ok" \
+        "page: pager died mid-run ok" "page: all ok" "root task exited with code 0"
 done
 # Phase 4's exit (docs/phase4-plan.md, *Testing*): cowstress, fork trees
 # 4-6 deep through mm, two writers a task on the same pages, tasks killed

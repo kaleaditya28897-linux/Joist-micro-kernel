@@ -9,7 +9,8 @@
 # test; revokeroot, decision 0022's calls; mm, the memory manager, with
 # mmroot and mmclient, its test: Phase 4 step 6; cowstress and cowworker,
 # Phase 4's exit test; mmbench, mm's costs measured; glibcroot, which
-# starts the first glibc program: Phase 5 step 7),
+# starts the first glibc program: Phase 5 step 7; pagerd, the synthetic
+# pager, and pageroot, the stress test of mm's file pages: Phase 6 step 6),
 # which use lib/joist.h. Plain Make.
 #   make        every program, into build/*.elf
 # LLVM_BIN: the verified LLVM's bin directory, or unset for clang and
@@ -46,7 +47,8 @@ ASMPROGS := sysfuzz sysrethole
 # freestanding build may call memset and memcpy) and, for the root task, its
 # ELF validator.
 LIBPROGS := ping pong root worker schedroot faulter faultroot cascaderoot ipcbench benchroot smproot scaleroot growroot fuzzchild \
-            fiworker faultinj revokeroot mmroot mmclient mm cowstress cowworker mmbench glibcroot
+            fiworker faultinj revokeroot mmroot mmclient mm cowstress cowworker mmbench glibcroot \
+            pagerd pageroot
 
 all: $(patsubst %,$(BUILD)/%.elf,$(PROGS) $(ASMPROGS) $(LIBPROGS))
 
@@ -89,6 +91,9 @@ $(eval $(call libprog,mmclient,))
 $(eval $(call libprog,cowstress,$(BUILD)/elf.o))
 $(eval $(call libprog,cowworker,))
 $(eval $(call libprog,mmbench,$(BUILD)/elf.o))
+# Phase 6 step 6: the synthetic pager and the stress test of mm's file pages.
+$(eval $(call libprog,pagerd,))
+$(eval $(call libprog,pageroot,$(BUILD)/elf.o))
 # glibcroot's console (glibcroot.c): joistmig's server for console.defs,
 # built with glibc's headers by ../tools/phase5/glibc-test.sh beside the
 # test program; without it the root answers every message MIG_BAD_ID.

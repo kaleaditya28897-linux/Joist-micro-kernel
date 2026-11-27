@@ -56,10 +56,24 @@ enum {
                                          * its capability (MAP alone) put in that slot */
     MM_REQ_REGION_GROW,                 /* the slot, pages -> r[1] the new extent's index:
                                          * zeroed pages, mapped by the task itself */
-    MM_REQ_REGION_FREE                  /* the slot: the region killed, its pages back once
+    MM_REQ_REGION_FREE,                 /* the slot: the region killed, its pages back once
                                          * unmapped; the dead capability stays for the
                                          * task to delete */
+    /* Files (0033; Phase 6 step 6). */
+    MM_REQ_MAP_FILE,                    /* va page, pages | permissions << 32 (MM_W, MM_X,
+                                         * MM_SHARED), the file's first page; the file's
+                                         * pager capability in the message (an endpoint
+                                         * capability: its badge names the file, and
+                                         * MM_PAGER_W in it allows MAP_SHARED writes) */
+    MM_REQ_SYNC                         /* va page, pages (msync): the dirty pages of a
+                                         * MAP_SHARED region written back; the answer when
+                                         * they are */
 };
+/* A pager capability's badge bit that allows writing the file through a
+ * MAP_SHARED mapping (0033: "with or without write permission"). mm keys the
+ * file by the badge without it, so both capabilities share one file. */
+#define MM_PAGER_W (1ull << 63)
+#define MM_MAP_FILE_ARG(pages, perms) ((uint64_t)(pages) | (uint64_t)(perms) << 32)
 /* A child still pending when its parent goes is destroyed with it: a fork
  * not confirmed never happened (0023's amendment of 2026-10-29, "orphans"). */
 enum { MM_CLONE_KEEP = 0, MM_CLONE_CANCEL = 1 };
@@ -79,12 +93,63 @@ enum {
                                          * reservation doesn't fit beside the others' */
     MM_REQ_STATUS,                      /* -> r[1] tasks served, r[2] free pages,
                                          * r[3] faults mm_check finds in its records */
-    MM_REQ_SET_LIMIT                    /* a task's badge; its tree's reservation |
+    MM_REQ_SET_LIMIT,                   /* a task's badge; its tree's reservation |
                                          * page ceiling << 32; its task ceiling (0028;
                                          * proc's in Phase 8) */
+    MM_REQ_FILE_STATUS,                 /* (Phase 6 step 6) -> r[1] cached pages evicted,
+                                         * r[2] dirty pages lost (their server dead),
+                                         * r[3] servers seen dead by a dead-name notice |
+                                         * write-backs the pager refused << 32 */
+    MM_REQ_TIMING                       /* a build with MM_TIMING only: mm prints the medians
+                                         * of a helped fault's steps (mm.c) */
 };
 
 #define MM_ROOT_BADGE 0x7fff0000u /* above any task's (a task's is its index plus one) */
+
+/* A pager's requests to mm (0033), on the capability mm gave it at PG_HELLO,
+ * badged for one file (MM_FILE_BADGE: a range apart from tasks', the root's
+ * and the helpers'; the generation, mm's count of PG_HELLOs at that file
+ * index, keeps a capability from an earlier file there from acting on a
+ * later one). Each answered with MM_OK or an MM_E_* in r[0], when done. */
+enum {
+    MM_REQ_PG_SYNC = MM_REQ_BASE + 0x200u, /* file page, pages: dirty ones written back */
+    MM_REQ_PG_FLUSH,                       /* file page, pages, 1 for pager_return (dirty pages
+                                            * dropped unwritten): unmapped and dropped */
+    MM_REQ_PG_SIZE                         /* the file's size, in bytes: pages past it dropped */
+};
+#define MM_FILE_BADGE(f, gen) (1ull << 56 | (uint64_t)(gen) << 8 | (uint64_t)(f))
+#define MM_IS_FILE_BADGE(b)   ((b) >> 56 == 1u)
+#define MM_FILE_BADGE_FILE(b) ((uint32_t)((b) & 0xffu))
+#define MM_FILE_BADGE_GEN(b)  (((b) >> 8) & 0xffffffffffffull)
+
+/* mm's helpers (0033; Phase 6 step 6): threads of mm's own, each with its
+ * own context (MM_HELPER_PRIO, the fallback's; MM_HELPER_BUDGET in
+ * MM_HELPER_PERIOD; no priority inheritance). A helper never touches mm's
+ * records: it calls mm's endpoint with its badge, its last pager call's
+ * outcome in (r[1] 1 if there is one, r[2] its status, mmlib's MM_PR_*,
+ * r[3] a PG_HELLO's size), and gets its next call out (r[0] the call,
+ * MM_PG_*, | mm's slot of the pager capability << 8; r[1] the file page;
+ * r[2] the pool page's address for a READ or WRITE, the slot of the
+ * capability to give for a HELLO; r[3] the file's size mm knows, for a
+ * WRITE). With nothing to do its reply waits (reply_save) until there is. */
+#define MM_REQ_HELPER (MM_REQ_BASE + 0x300u)
+#define MM_HELPER_BADGE(h) (0x7ffe0000ull + (h))
+#define MM_IS_HELPER_BADGE(b) ((b) >= 0x7ffe0000ull && (b) < 0x7ffe0000ull + 0x100u)
+#define MM_FALLBACK_PRIO 200u /* mm's fallback context's priority (0025), and its helpers' */
+#define MM_HELPER_BUDGET 2000000ull  /* ns: 2 ms in 10 (the owner, 2026-11-24) */
+#define MM_HELPER_PERIOD 10000000ull
+
+/* mm's requests to a pager (0033), made by a helper on the file's pager
+ * capability: r[0] the request, r[1] the file page, r[2] (PG_WRITE) the
+ * file's size in bytes as mm knew it when it sent the write (libpager drops
+ * a write at or past it if the file was truncated since: the owner,
+ * 2026-11-23). PG_HELLO brings a capability to mm (MM_FILE_BADGE). A page
+ * goes in the IPC buffer, all 512 words: PG_WRITE's request, PG_READ's
+ * reply. The reply's r[0]: MM_PGR_*; PG_HELLO's r[1] the file's size in
+ * bytes. */
+#define MM_PG_REQ(op) (MM_REQ_BASE + 0x400u + (op)) /* op: mmlib's MM_PG_HELLO ... MM_PG_EVICTED */
+#define MM_PG_OP(r0)  ((r0) - (MM_REQ_BASE + 0x400u))
+enum { MM_PGR_OK = 0, MM_PGR_PAST_END = 1, MM_PGR_ERROR = 2 };
 
 /* The slots of mm's own space. The root fills the first four before
  * starting it, and slots from MM_S_ROOT to MM_S_CHILD as it hands mm
@@ -97,14 +162,29 @@ enum {
     MM_S_POOL = 2,    /* the frame whose pages it manages */
     MM_S_TABLES = 3,  /* a frame of pages to lend its tasks for their page tables */
     MM_S_TMP = 4,     /* mm's own: a badged capability on its way to a task */
+    MM_S_RX = 5,      /* where a message's capability lands (MAP_FILE's pager capability) */
+    MM_S_DEADN = 6,   /* a notification: dead-name notices of the pagers (0033), a bit a server */
+    MM_S_NTMP = 7,    /* a badged capability to it, on its way to a registration */
     MM_S_FREE = 16,   /* mm's own from here (the table runs it lends) ... */
     MM_S_ROOT = 64,   /* ... to here; from here, the root's (task capabilities) ... */
     MM_S_CHILD = 128, /* ... to here; from here, the tasks mm made (MM_MAX_TASKS) */
     MM_S_REGION = 256, /* the third leaf: mm's region capabilities (MM_KREGIONS), each with
                         * every right */
-    MM_S_GROW = 384    /* the fourth leaf: table runs lent on demand (mmlib.h's
+    MM_S_GROW = 384,   /* the fourth leaf: table runs lent on demand (mmlib.h's
                         * MM_TABLE_GROW pages each; Phase 5 step 7) */
+    /* Phase 6 step 6 (0033), added at MM_REQ_INIT: */
+    MM_S_REPLY = 512,  /* the fifth and sixth leaves: reply objects, one a work entry
+                        * (MM_WORK: a waiting fault's or request's, its token the index plus
+                        * one), then one a helper */
+    MM_S_HELPER = 720, /* helper h's thread (+ h), context (+ 4 + h), capability to mm's
+                        * endpoint (+ 8 + h) and PG_HELLO's capability for a pager (+ 12 + h) */
+    MM_S_FILE = 768    /* the seventh leaf: pager capabilities, one a file mm has */
 };
+/* What these cost mm's quota: reply objects, the helpers' threads and
+ * contexts, three leaves and the dead-name notification. The root's
+ * donation to mm grows by it (mmhost.h's HOST_MM_DONATION). */
+#define MM_REPLIES (MM_WORK + MM_HELPERS)
+#define MM_HELPER_QUOTA (MM_REPLIES + 2u * MM_HELPERS + 3u + 1u)
 
 #define MM_POOL_VA 0x10000000ull  /* where mm maps its pool in its own space (its first
                                    * gigabyte, where the loader lent it tables) */

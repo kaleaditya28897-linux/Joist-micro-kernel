@@ -27,7 +27,24 @@
  * whatever is queued at the start of every message it gets, before looking
  * at it. A badge is only ever used again once collected (mm_task_add reuses
  * a task's index only after mm_task_gone), so a late collection never
- * mistakes a new task for an old one. */
+ * mistakes a new task for an old one.
+ *
+ * Files (0033; Phase 6 step 6, the owner's design of 2026-11-24). A fault
+ * or request that needs a pager is saved (reply_save) in a reply object of
+ * a pool made at MM_REQ_INIT, one a work entry; its token is the object's
+ * index plus one, and mmlib answers it later (mm_pops.answer: reply_saved,
+ * E_PEER being "answered into nothing"). The pager calls are made by four
+ * helper threads of mm's own, each with its own context. A helper never
+ * touches mm's records: it calls mm's endpoint with its badge, the outcome
+ * of its last call in and its next call out, so this thread alone runs
+ * mm_helper_done and mm_helper_take, and every record has one writer; with
+ * nothing to do, a helper's reply waits in a reply object of its own until
+ * there is. A page's data never goes through this loop: the helper points
+ * its IPC buffer at the pool page (call 72) for its PG_READ or PG_WRITE.
+ * A server's death comes as a dead-name notice (call 65) on a notification
+ * of mm's (a bit a server), read here whenever this thread holds no reply
+ * (the kernel's Wait refuses while it does), or as a helper's call ending
+ * E_PEER or E_GONE (mmlib's MM_PR_DEAD); either is mm_server_gone. */
 #include "../../user/lib/joist.h"
 #include "mm_proto.h"
 #include "mmlib.h"
@@ -56,6 +73,42 @@ static struct {
 /* A child not yet confirmed (MM_REQ_CLONE_DONE): its parent's id; 0 when
  * confirmed, or not a clone (an id is never 0: a generation starts at 1). */
 static uint64_t pending[MM_MAX_TASKS];
+
+/* ---- files and helpers (0033; Phase 6 step 6) ---- */
+
+_Static_assert(MM_S_REPLY % 128u == 0 && MM_S_REPLY + MM_REPLIES <= MM_S_HELPER &&
+                   MM_S_HELPER + 4u * MM_HELPERS <= MM_S_FILE && MM_S_FILE % 128u == 0 &&
+                   MM_FILES < 128u && MM_HELPERS <= 4u,
+               "mm's slots for its files and helpers");
+_Static_assert(MM_SEGV_MAPERR == J_SEGV_MAPERR && MM_SEGV_ACCERR == J_SEGV_ACCERR &&
+                   MM_BUS_ADRERR == J_BUS_ADRERR && MM_BUS_OBJERR == J_BUS_OBJERR,
+               "mmlib's pass codes are the kernel's");
+#define H_THREAD(h) (MM_S_HELPER + (h))
+#define H_SC(h)     (MM_S_HELPER + 4u + (h))
+#define H_EP(h)     (MM_S_HELPER + 8u + (h))
+#define H_HELLO(h)  (MM_S_HELPER + 12u + (h))
+#define H_ROBJ(h)   (MM_S_REPLY + MM_WORK + (h))
+#define TOK_ROBJ(t) (MM_S_REPLY + (t) - 1u)
+#define HELPER_STACK 16384u
+
+static uint8_t hstack[MM_HELPERS][HELPER_STACK] __attribute__((aligned(16)));
+static uint8_t hbuf[MM_HELPERS][J_PAGE] __attribute__((aligned(4096)));
+static uint8_t hbusy[MM_HELPERS];   /* a call handed out, its outcome not yet in */
+static uint8_t hop[MM_HELPERS];     /* ... which call */
+static uint8_t hparked[MM_HELPERS]; /* its reply saved in H_ROBJ(h): nothing to do */
+static uint64_t fgen[MM_FILES];     /* PG_HELLOs handed out at each file index (MM_FILE_BADGE) */
+/* The tokens: reply objects for faults and requests that wait, free or in
+ * use (a saved reply mmlib will answer). */
+static uint8_t tok_used[MM_WORK];
+/* Servers with a dead-name registration: bit i of MM_S_DEADN's word. An
+ * entry goes only when its notice comes (a registration can't be taken
+ * back), so a bit never names two servers. */
+#define SERVERS 64u
+static struct {
+    uint8_t used;
+    uint64_t ident;
+} srv[SERVERS];
+static uint64_t deaths_seen, peer_answers, tok_short, deadname_skipped;
 
 /* ---- the kernel, for mmlib ---- */
 
@@ -232,6 +285,427 @@ static const struct mm_kops kops = {
     .undonate = k_undonate,
 };
 
+/* ---- MM_TIMING (a measurement build, Phase 6 step 6): a fault's way
+ * through a helper, stamped (TSC) at each step, for one fault at a time;
+ * MM_REQ_TIMING (the root's) prints each step's median. ---- */
+#ifdef MM_TIMING
+static inline uint64_t tsc(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi));
+    return (uint64_t)hi << 32 | lo;
+}
+#define TS_N 64u
+enum { TS_FAULT, TS_DISP, TS_HJOB, TS_HPG0, TS_HPG1, TS_HOUT, TS_HIN, TS_ANS, TS_STAMPS };
+static volatile uint64_t ts[TS_STAMPS];
+enum { TD_SAVE, TD_IPC1, TD_HBUF, TD_PAGER, TD_IPC2, TD_DONE, TD_N };
+static uint64_t td[TD_N][TS_N];
+static unsigned ntd;
+#define STAMP(i) (ts[i] = tsc())
+/* At a waited fault's answer: its steps, if every stamp is this fault's. */
+static void ts_take(void)
+{
+    if (ntd >= TS_N || ts[TS_FAULT] == 0 || !(ts[TS_FAULT] < ts[TS_DISP] && ts[TS_DISP] < ts[TS_HJOB] &&
+                                               ts[TS_HJOB] < ts[TS_HPG0] && ts[TS_HPG0] < ts[TS_HPG1] &&
+                                               ts[TS_HPG1] < ts[TS_HOUT] && ts[TS_HOUT] < ts[TS_HIN] &&
+                                               ts[TS_HIN] < ts[TS_ANS])) {
+        return;
+    }
+    td[TD_SAVE][ntd] = ts[TS_DISP] - ts[TS_FAULT];
+    td[TD_IPC1][ntd] = ts[TS_HJOB] - ts[TS_DISP];
+    td[TD_HBUF][ntd] = ts[TS_HPG0] - ts[TS_HJOB] + ts[TS_HOUT] - ts[TS_HPG1];
+    td[TD_PAGER][ntd] = ts[TS_HPG1] - ts[TS_HPG0];
+    td[TD_IPC2][ntd] = ts[TS_HIN] - ts[TS_HOUT];
+    td[TD_DONE][ntd] = ts[TS_ANS] - ts[TS_HIN];
+    ntd++;
+    ts[TS_FAULT] = 0;
+}
+static void ts_report(void)
+{
+    static const char *const what[TD_N] = {
+        "fault in to its job sent (mmlib, reply_save, dispatch)", "job to the helper (reply_saved, the switch)",
+        "the helper's two ipc_buffer calls", "the pager's round trip (PG_READ, a page)",
+        "outcome to mm (the helper's Call)", "outcome in to the fault's answer (mmlib, the mapping)"};
+    for (unsigned k = 0; k < TD_N; k++) {
+        for (unsigned i = 1; i < ntd; i++) {
+            uint64_t x = td[k][i];
+            unsigned j = i;
+            for (; j > 0 && td[k][j - 1u] > x; j--) {
+                td[k][j] = td[k][j - 1u];
+            }
+            td[k][j] = x;
+        }
+        j_puts("mm timing: ");
+        j_puts(what[k]);
+        j_puts(": median ");
+        j_putu(ntd != 0 ? td[k][ntd / 2u] : 0);
+        j_puts(", min ");
+        j_putu(ntd != 0 ? td[k][0] : 0);
+        j_puts(" cycles (");
+        j_putu(ntd);
+        j_puts(" faults)\n");
+    }
+}
+#else
+#define STAMP(i) ((void)0)
+#endif
+
+/* ---- saved replies (0033): the tokens ---- */
+
+static uint32_t tok_get(void)
+{
+    for (uint32_t i = 0; i < MM_WORK; i++) {
+        if (!tok_used[i]) {
+            tok_used[i] = 1;
+            return i + 1u;
+        }
+    }
+    tok_short++;
+    return 0;
+}
+
+static void tok_put(uint32_t t)
+{
+    if (t != 0 && t <= MM_WORK) {
+        tok_used[t - 1u] = 0;
+    }
+}
+
+/* The reply now in hand saved under token t (mmlib waits with it). */
+static void tok_save(uint32_t t)
+{
+    if (j_reply_save(TOK_ROBJ(t)) != J_OK) {
+        j_puts("mm: reply_save failed\n"); /* a reply object still bound: can't happen */
+    }
+}
+
+/* mmlib's answer to a reply that waited. MM_ANS_GONE: its task went; the
+ * saved reply is consumed all the same (E_PEER), so the object is free. */
+static void p_answer(void *ctx, uint32_t token, unsigned kind, uint64_t value)
+{
+    (void)ctx;
+    if (token == 0 || token > MM_WORK || !tok_used[token - 1u]) {
+        return;
+    }
+    struct j_msg a = {0};
+#ifdef MM_TIMING
+    if (kind == MM_ANS_RESUME) {
+        STAMP(TS_ANS);
+        ts_take();
+    }
+#endif
+    a.r[0] = kind == MM_ANS_RESUME ? J_FAULT_RESUME : kind == MM_ANS_PASS ? J_FAULT_PASS : value;
+    a.r[1] = kind == MM_ANS_PASS ? value : 0;
+    peer_answers += j_reply_saved(TOK_ROBJ(token), &a) == J_E_PEER;
+    tok_put(token);
+}
+
+static const struct mm_pops pops = {.ctx = 0, .answer = p_answer};
+
+/* ---- the helpers' threads ---- */
+
+/* Helper h's life: its next call from mm, made, its outcome back. It reads
+ * nothing of mm's records; the pool page a READ or WRITE names is its own
+ * until it reports (mmlib.h). */
+static void helper_main(unsigned h)
+{
+    (void)j_ipc_buffer(hbuf[h]);
+    struct j_msg m = {.r = {MM_REQ_HELPER, 0, 0, 0}};
+    for (;;) {
+        if (j_call(H_EP(h), &m, J_FOREVER) != J_OK) {
+            m = (struct j_msg){.r = {MM_REQ_HELPER, 0, 0, 0}}; /* can't happen: mm's own endpoint */
+            continue;
+        }
+        STAMP(TS_HJOB);
+        unsigned op = (unsigned)(m.r[0] & 0xffu);
+        uint64_t slot = m.r[0] >> 8;
+        uint64_t arg = m.r[2];
+        int paged = op == MM_PG_READ || op == MM_PG_WRITE;
+        struct j_msg p = {.r = {MM_PG_REQ(op), m.r[1], m.r[3], 0}};
+        if (op == MM_PG_WRITE) {
+            p.caps = J_WORDS_SET(J_MSG_WORDS);
+        } else if (op == MM_PG_HELLO) {
+            p.caps = J_CAPS1(arg, J_R_SEND);
+        }
+        if (paged) {
+            (void)j_ipc_buffer((void *)(uintptr_t)arg); /* the pool page itself (call 72) */
+        }
+        STAMP(TS_HPG0);
+        uint64_t e = j_call(slot, &p, J_FOREVER);
+        STAMP(TS_HPG1);
+        if (paged) {
+            (void)j_ipc_buffer(hbuf[h]);
+        }
+        int st = e == J_E_PEER || e == J_E_GONE ? MM_PR_DEAD
+                 : e != J_OK                     ? MM_PR_ERROR
+                 : p.r[0] == MM_PGR_OK && (op != MM_PG_READ ||
+                                           (J_WORDS(p.caps) == J_MSG_WORDS && !J_LOST(p.caps)))
+                     ? MM_PR_OK
+                 : p.r[0] == MM_PGR_PAST_END && op == MM_PG_READ ? MM_PR_PAST_END
+                                                                 : MM_PR_ERROR;
+        m = (struct j_msg){.r = {MM_REQ_HELPER, 1, (uint64_t)st, e == J_OK ? p.r[1] : 0}};
+        STAMP(TS_HOUT);
+    }
+}
+
+static void helper0(void)
+{
+    helper_main(0);
+}
+static void helper1(void)
+{
+    helper_main(1);
+}
+static void helper2(void)
+{
+    helper_main(2);
+}
+static void helper3(void)
+{
+    helper_main(3);
+}
+static void (*const helper_entry[4])(void) = {helper0, helper1, helper2, helper3};
+
+/* Helper h's next call, from mmlib, in a reply to it: 1, or 0 if it has
+ * none. A PG_HELLO's capability to mm (a file badge) is minted here; if it
+ * can't be (no badge account left), the call fails at once. */
+static int helper_job(unsigned h, struct j_msg *out)
+{
+    struct mm_job j;
+    while (mm_helper_take(&M, h, &j)) {
+        uint64_t arg = (uint64_t)(uintptr_t)j.buf;
+        if (j.op == MM_PG_HELLO) {
+            (void)j_cap_delete(H_HELLO(h));
+            if (j_cap_mint(MM_S_EP, H_HELLO(h), J_R_SEND | J_R_GRANT, MM_FILE_BADGE(j.file, fgen[j.file] + 1u)) !=
+                J_OK) {
+                struct mm_jobres r = {.status = MM_PR_ERROR};
+                mm_helper_done(&M, h, &r);
+                continue;
+            }
+            fgen[j.file]++;
+            arg = H_HELLO(h);
+        }
+        *out = (struct j_msg){.r = {j.op | (uint64_t)j.slot << 8, j.page, arg, M.file[j.file].size}};
+        hbusy[h] = 1;
+        hop[h] = (uint8_t)j.op;
+        return 1;
+    }
+    return 0;
+}
+
+/* Every helper waiting with nothing to do given its next call, if any:
+ * until one finds none (which call mmlib gives doesn't depend on which idle
+ * helper asks), so after a message that made no work this costs one
+ * mm_helper_take, and that one O(1) when nothing is queued. */
+static void dispatch(void)
+{
+    for (unsigned h = 0; h < MM_HELPERS; h++) {
+        struct j_msg out;
+        if (hparked[h]) {
+            if (!helper_job(h, &out)) {
+                return;
+            }
+            hparked[h] = 0;
+            STAMP(TS_DISP);
+            (void)j_reply_saved(H_ROBJ(h), &out);
+        }
+    }
+}
+
+/* A helper's call: its outcome taken, its next call given (1: reply now),
+ * or its reply saved (0). */
+static int helper_msg(unsigned h, const struct j_msg *in, struct j_msg *out)
+{
+    if (hbusy[h] && in->r[1] == 1) {
+        struct mm_jobres r = {.status = (int)in->r[2], .size = in->r[3], .mmcap = 0};
+        if (r.status < MM_PR_OK || r.status > MM_PR_DEAD) {
+            r.status = MM_PR_ERROR;
+        }
+        if (hop[h] == MM_PG_HELLO) {
+            (void)j_cap_delete(H_HELLO(h)); /* the server has its own (mm keeps none) */
+        }
+        hbusy[h] = 0;
+        mm_helper_done(&M, h, &r);
+    }
+    if (hbusy[h]) {
+        out->r[0] = MM_E_STATE; /* (a helper never calls with a call in hand) */
+        return 1;
+    }
+    if (helper_job(h, out)) {
+        return 1;
+    }
+    if (j_reply_save(H_ROBJ(h)) == J_OK) {
+        hparked[h] = 1;
+    }
+    return 0;
+}
+
+/* Dead-name notices come in, each server's files marked dead (needs no
+ * reply in hand). */
+static void deaths(void)
+{
+    uint64_t bits = 0;
+    if (j_wait(MM_S_DEADN, 0, &bits) != J_OK) {
+        return;
+    }
+    for (unsigned i = 0; i < SERVERS; i++) {
+        if ((bits >> i & 1u) != 0 && srv[i].used) {
+            srv[i].used = 0;
+            deaths_seen++;
+            mm_server_gone(&M, srv[i].ident);
+        }
+    }
+}
+
+/* A dead-name registration for the server of the endpoint capability in
+ * slot (identity ident), unless it has one: best effort (a full table, or
+ * the kernel's, leaves the death to a helper's E_PEER). */
+static void deadname(uint64_t slot, uint64_t ident)
+{
+    int at = -1;
+    for (unsigned i = 0; i < SERVERS; i++) {
+        if (srv[i].used && srv[i].ident == ident) {
+            return;
+        }
+        at = at < 0 && !srv[i].used ? (int)i : at;
+    }
+    if (at < 0 || j_cap_mint(MM_S_DEADN, MM_S_NTMP, J_R_SEND, 1ull << at) != J_OK) {
+        deadname_skipped++;
+        return;
+    }
+    if (j_request_deadname(slot, MM_S_NTMP) == J_OK) {
+        srv[at].used = 1;
+        srv[at].ident = ident;
+    } else {
+        deadname_skipped++;
+    }
+    (void)j_cap_delete(MM_S_NTMP);
+}
+
+/* A free slot of MM_S_FILE's leaf for a pager capability: 0 if none. */
+static uint64_t file_slot(void)
+{
+    for (uint64_t s = MM_S_FILE; s < MM_S_FILE + 128u; s++) {
+        struct j_regs r = {.rax = J_SYS_CAP_READ, .rdi = s};
+        j_syscall(&r);
+        if (r.rax == J_E_EMPTY) {
+            return s;
+        }
+    }
+    return 0;
+}
+
+/* MM_REQ_MAP_FILE from task t: 1 to reply now (out), 0 if the reply was
+ * saved for a helper's PG_HELLO. */
+static int map_file(uint32_t t, const struct j_msg *in, struct j_msg *out)
+{
+    unsigned perms = (unsigned)(in->r[2] >> 32);
+    uint64_t n = in->r[2] & 0xffffffffu;
+    struct j_regs c = {.rax = J_SYS_CAP_READ, .rdi = MM_S_RX};
+    if (J_CAPS_COUNT(in->caps) != 1 || J_CAPS_SLOT(in->caps, 0) != MM_S_RX ||
+        (perms & ~(MM_W | MM_X | MM_SHARED)) != 0) {
+        out->r[0] = MM_E_RANGE;
+        return 1;
+    }
+    j_syscall(&c);
+    if (c.rax != J_OK || (c.rdx & 0xffu) != J_ENDPOINT || (c.rdx >> 8 & J_R_SEND) == 0 || c.r10 == 0) {
+        out->r[0] = MM_E_RANGE; /* not a pager capability */
+        return 1;
+    }
+    uint64_t badge = c.r8, ident = c.r10;
+    uint64_t slot = file_slot();
+    if (slot == 0 || j_cap_derive(MM_S_RX, slot, J_R_SEND) != J_OK) {
+        out->r[0] = MM_E_NOMEM;
+        return 1;
+    }
+    (void)j_cap_delete(MM_S_RX);
+    deadname(slot, ident);
+    uint32_t tok = tok_get();
+    if (tok == 0) {
+        (void)j_cap_delete(slot);
+        out->r[0] = MM_E_NOMEM;
+        return 1;
+    }
+    int e = mm_map_file(&M, t, in->r[1], n, in->r[3], perms, (badge & MM_PAGER_W) != 0, (uint32_t)slot, ident,
+                        badge & ~MM_PAGER_W, tok);
+    if (e == MM_PENDING) {
+        tok_save(tok);
+        return 0;
+    }
+    tok_put(tok);
+    out->r[0] = (uint64_t)e;
+    return 1;
+}
+
+/* A request mmlib may answer later (MM_PENDING with the token): 1 to reply
+ * now with e, 0 if saved. */
+static int maybe_wait(int e, uint32_t tok, struct j_msg *out)
+{
+    if (e == MM_PENDING) {
+        tok_save(tok);
+        return 0;
+    }
+    tok_put(tok);
+    out->r[0] = (uint64_t)e;
+    return 1;
+}
+
+/* A pager's request on its file capability (MM_FILE_BADGE). */
+static int pager_msg(uint64_t b, const struct j_msg *in, struct j_msg *out)
+{
+    uint32_t f = MM_FILE_BADGE_FILE(b);
+    if (!ready || f >= MM_FILES || !M.file[f].live || !M.file[f].ready || MM_FILE_BADGE_GEN(b) != fgen[f]) {
+        out->r[0] = MM_E_STATE; /* not a file mm has, or an earlier one at its index */
+        return 1;
+    }
+    if (in->r[0] == MM_REQ_PG_SIZE) {
+        out->r[0] = (uint64_t)mm_pg_size(&M, f, in->r[1]);
+        return 1;
+    }
+    if (in->r[0] != MM_REQ_PG_SYNC && in->r[0] != MM_REQ_PG_FLUSH) {
+        out->r[0] = MM_E_RANGE;
+        return 1;
+    }
+    uint32_t tok = tok_get();
+    if (tok == 0) {
+        out->r[0] = MM_E_NOMEM;
+        return 1;
+    }
+    int e = in->r[0] == MM_REQ_PG_SYNC ? mm_pg_sync(&M, f, in->r[1], in->r[2], tok)
+                                       : mm_pg_flush(&M, f, in->r[1], in->r[2], in->r[3] != 0, tok);
+    return maybe_wait(e, tok, out);
+}
+
+/* At MM_REQ_INIT: the leaves, the reply objects, the dead-name
+ * notification, and the helpers, each running (it calls in at once and
+ * waits there until there is work). */
+static uint64_t helpers_start(void)
+{
+    if (j_cspace_grow(MM_S_REPLY / 128u) != J_OK || j_cspace_grow(MM_S_REPLY / 128u + 1u) != J_OK ||
+        j_cspace_grow(MM_S_FILE / 128u) != J_OK) {
+        return MM_E_NOMEM;
+    }
+    for (uint32_t i = 0; i < MM_REPLIES; i++) {
+        if (j_obj_create(J_REPLY, MM_S_REPLY + i) != J_OK) {
+            return MM_E_NOMEM;
+        }
+    }
+    if (j_obj_create(J_NOTIFICATION, MM_S_DEADN) != J_OK || j_recv_slots(MM_S_RX, J_SLOT_NONE, 1) != J_OK) {
+        return MM_E_NOMEM;
+    }
+    mm_set_pops(&M, &pops);
+    for (unsigned h = 0; h < MM_HELPERS; h++) {
+        uint64_t sp = (uint64_t)(uintptr_t)(hstack[h] + HELPER_STACK - 8u);
+        if (j_cap_mint(MM_S_EP, H_EP(h), J_R_SEND, MM_HELPER_BADGE(h)) != J_OK ||
+            j_thread_spawn(MM_S_SELF, H_THREAD(h), (uint64_t)(uintptr_t)helper_entry[h], sp) != J_OK ||
+            j_sc_create(H_SC(h), MM_FALLBACK_PRIO, MM_HELPER_BUDGET, MM_HELPER_PERIOD) != J_OK ||
+            j_sc_bind(H_SC(h), H_THREAD(h)) != J_OK) {
+            return MM_E_NOMEM;
+        }
+    }
+    return MM_OK;
+}
+
 /* ---- the root's requests ---- */
 
 /* Map the pool into mm's own space, and take it and the table pages on. */
@@ -268,6 +742,10 @@ static uint64_t init(void)
         return MM_E_NOMEM;
     }
     M.kreg_slot = MM_S_REGION;
+    uint64_t e = helpers_start();
+    if (e != MM_OK) {
+        return e;
+    }
     ready = 1;
     return MM_OK;
 }
@@ -526,21 +1004,42 @@ static void collect(void)
 
 /* ---- the loop ---- */
 
-static void handle(const struct j_msg *in, struct j_msg *out)
+/* One message: 1 to reply with out now, 0 if its reply was saved (a helper
+ * answers it later, through mmlib). */
+static int handle(const struct j_msg *in, struct j_msg *out)
 {
     uint64_t r0 = in->r[0];
     uint64_t b = in->badge;
+    if (MM_IS_HELPER_BADGE(b) && b - MM_HELPER_BADGE(0) < MM_HELPERS && ready) {
+        STAMP(TS_HIN);
+        return helper_msg((unsigned)(b - MM_HELPER_BADGE(0)), in, out);
+    }
+    if (MM_IS_FILE_BADGE(b)) {
+        return pager_msg(b, in, out);
+    }
     if (b == MM_ROOT_BADGE) {
         switch (r0) {
         case MM_REQ_INIT:
             out->r[0] = init();
-            return;
+            return 1;
         case MM_REQ_ADOPT:
             out->r[0] = ready ? adopt(in->r[1], &out->r[1]) : MM_E_STATE;
-            return;
+            return 1;
         case MM_REQ_STATUS:
             out->r[0] = status(out);
-            return;
+            return 1;
+#ifdef MM_TIMING
+        case MM_REQ_TIMING:
+            ts_report();
+            out->r[0] = MM_OK;
+            return 1;
+#endif
+        case MM_REQ_FILE_STATUS:
+            out->r[0] = MM_OK;
+            out->r[1] = M.evicted;
+            out->r[2] = M.lost_dirty;
+            out->r[3] = (deaths_seen & 0xffffffffu) | M.wb_errors << 32;
+            return 1;
         case MM_REQ_SET_LIMIT:
             /* r[1] a task's badge: its tree's limits (0028). */
             out->r[0] = !ready || in->r[1] == 0 || in->r[1] > MM_MAX_TASKS || in->r[3] > UINT32_MAX
@@ -548,33 +1047,45 @@ static void handle(const struct j_msg *in, struct j_msg *out)
                             : (uint64_t)mm_set_limit(&M, (uint32_t)(in->r[1] - 1u),
                                                      in->r[2] & 0xffffffffu, in->r[2] >> 32,
                                                      (uint32_t)in->r[3]);
-            return;
+            return 1;
         default:
             out->r[0] = MM_E_RANGE;
-            return;
+            return 1;
         }
     }
     int served = ready && b != 0 && b <= MM_MAX_TASKS && M.task[b - 1u].live;
     if (r0 < MM_REQ_BASE) { /* a fault */
+        STAMP(TS_FAULT);
         int pf = served && J_FAULT_KIND(r0) == J_FAULT_PAGE;
-        int resume = pf && mm_fault(&M, (uint32_t)(b - 1u), in->r[1] / J_PAGE,
-                                      (unsigned)J_FAULT_ACCESS(r0)) != 0;
-        /* Not resumed: passed on to the task's exception handler (0027);
-         * with none, the kernel ends the task. An access the task's regions
-         * don't allow, as SIGSEGV's codes; a fault mm would serve but
-         * can't (no page: its tree's limits, 0028, or the pool; the kernel
-         * refusing), as SIGBUS/BUS_ADRERR (the owner, 2026-11-21). A fault
-         * of another kind, or from a task mm doesn't serve, ends the
+        /* A page fault: resumed; passed on to the task's exception handler
+         * (0027; with none, the kernel ends the task) with mmlib's code:
+         * SIGSEGV's for an access the task's regions don't allow, SIGBUS's
+         * BUS_ADRERR for a fault mm would serve but can't (no page: its
+         * tree's limits, 0028, or the pool; the kernel refusing: the owner,
+         * 2026-11-21) or past a file's end, BUS_OBJERR for a pager's error
+         * or death (0033); or saved, to be answered when a helper has the
+         * page (a file page not cached, a MAP_SHARED page's first write).
+         * A fault of another kind, or from a task mm doesn't serve, ends the
          * thread. */
-        unsigned why = pf && !resume ? mm_fault_refusal(&M, (uint32_t)(b - 1u), in->r[1] / J_PAGE,
-                                                          (unsigned)J_FAULT_ACCESS(r0))
-                                       : 0;
+        uint64_t code = 0;
+        int r = 0;
+        if (pf) {
+            uint32_t tok = tok_get();
+            r = tok == 0 ? MM_FAULT_PASS
+                         : mm_fault_at(&M, (uint32_t)(b - 1u), in->r[1] / J_PAGE, (unsigned)J_FAULT_ACCESS(r0),
+                                       tok, &code);
+            code = tok == 0 ? MM_BUS_ADRERR : code;
+            if (r == MM_FAULT_WAIT) {
+                tok_save(tok);
+                return 0;
+            }
+            tok_put(tok);
+        }
+        int resume = r == MM_FAULT_RESUME;
         out->r[0] = resume ? J_FAULT_RESUME : pf ? J_FAULT_PASS : 1u;
-        out->r[1] = resume || !pf               ? 0
-                    : why == MM_REFUSE_MAPERR ? J_SEGV_MAPERR
-                    : why == MM_REFUSE_ACCERR ? J_SEGV_ACCERR
-                                              : J_BUS_ADRERR;
+        out->r[1] = resume || !pf ? 0 : code;
 #ifdef MM_REPORT_REFUSED
+        unsigned why = code == MM_SEGV_MAPERR || code == MM_SEGV_ACCERR;
         /* A build for a new program's first runs: each fault refused. */
         if (!resume) {
             j_puts(why != 0 ? "mm: passed fault (code " : "mm: refused fault (");
@@ -612,72 +1123,90 @@ static void handle(const struct j_msg *in, struct j_msg *out)
             j_puts("\n");
         }
 #endif
-        return;
+        return 1;
     }
     if (!served) {
         out->r[0] = MM_E_STATE;
-        return;
+        return 1;
     }
     uint32_t t = (uint32_t)(b - 1u);
     if ((r0 == MM_REQ_MAP_ANON || r0 == MM_REQ_PROTECT) && in->r[3] > (MM_W | MM_X | MM_NONE)) {
         out->r[0] = MM_E_RANGE;
-        return;
+        return 1;
     }
     switch (r0) {
     case MM_REQ_MAP_ANON:
         out->r[0] = (uint64_t)mm_map_anon(&M, t, in->r[1], in->r[2], (unsigned)in->r[3]);
-        return;
+        return 1;
     case MM_REQ_UNMAP:
         out->r[0] = (uint64_t)mm_unmap(&M, t, in->r[1], in->r[2]);
-        return;
+        return 1;
     case MM_REQ_PROTECT:
         out->r[0] = (uint64_t)mm_protect(&M, t, in->r[1], in->r[2], (unsigned)in->r[3]);
-        return;
+        return 1;
     case MM_REQ_CLONE: {
         uint32_t c;
         out->r[0] = clone(t, &c, &out->r[1]);
         if (out->r[0] == MM_OK) {
             out->caps = J_CAPS1(MM_S_CHILD + c, J_R_CONTROL | J_R_GRANT);
         }
-        return;
+        return 1;
     }
     case MM_REQ_SHARE:
         out->r[0] = share(t, in->r[1], in->r[2], in->r[3]);
-        return;
+        return 1;
     case MM_REQ_ID:
         out->r[0] = MM_OK;
         out->r[1] = id_of(t);
-        return;
+        return 1;
     case MM_REQ_SHARE_ACCEPT:
         accept[t].from = in->r[1];
         accept[t].va = in->r[2];
         accept[t].n = in->r[3];
         out->r[0] = MM_OK;
-        return;
+        return 1;
     case MM_REQ_CLONE_DONE:
         out->r[0] = clone_done(t, in->r[1], in->r[2]);
-        return;
+        return 1;
     case MM_REQ_REGION_NEW:
         out->r[0] = in->r[2] >> 8 > (MM_W | MM_X) || in->r[3] > UINT32_MAX
                         ? MM_E_RANGE
                         : (uint64_t)mm_region_new(&M, t, in->r[1], (uint32_t)(in->r[2] & 0xffu),
                                                   (unsigned)(in->r[2] >> 8), (uint32_t)in->r[3]);
-        return;
+        return 1;
     case MM_REQ_REGION_GROW: {
         uint32_t x = 0;
         out->r[0] = in->r[1] > UINT32_MAX
                         ? MM_E_RANGE
                         : (uint64_t)mm_region_grow(&M, t, (uint32_t)in->r[1], in->r[2], &x);
         out->r[1] = x;
-        return;
+        return 1;
     }
     case MM_REQ_REGION_FREE:
         out->r[0] = in->r[1] > UINT32_MAX ? MM_E_RANGE
                                           : (uint64_t)mm_region_free(&M, t, (uint32_t)in->r[1]);
-        return;
+        return 1;
+    case MM_REQ_MAP_FILE:
+        return map_file(t, in, out);
+    case MM_REQ_SYNC: {
+        uint32_t tok = tok_get();
+        if (tok == 0) {
+            out->r[0] = MM_E_NOMEM;
+            return 1;
+        }
+        return maybe_wait(mm_sync(&M, t, in->r[1], in->r[2], tok), tok, out);
+    }
     default: /* INIT, ADOPT and STATUS are the root's */
         out->r[0] = MM_E_STATE;
-        return;
+        return 1;
+    }
+}
+
+/* A capability a message brought and nothing kept (MM_S_RX) let go. */
+static void rx_clear(const struct j_msg *in)
+{
+    if (J_CAPS_COUNT(in->caps) != 0) {
+        (void)j_cap_delete(MM_S_RX);
     }
 }
 
@@ -689,12 +1218,21 @@ void _start(void)
         struct j_msg out = {0};
         if (e == J_OK) {
             collect();
-            handle(&m, &out);
-            m = out;
-            e = j_reply_recv(MM_S_EP, &m, J_FOREVER);
-        } else {
-            m = out;
-            e = j_recv(MM_S_EP, &m, J_FOREVER);
+            int now = handle(&m, &out);
+            rx_clear(&m);
+            if (ready) {
+                if (!now) {
+                    deaths(); /* (no reply in hand: the kernel's Wait allows it) */
+                }
+                dispatch();
+            }
+            if (now) {
+                m = out;
+                e = j_reply_recv(MM_S_EP, &m, J_FOREVER);
+                continue;
+            }
         }
+        m = (struct j_msg){0};
+        e = j_recv(MM_S_EP, &m, J_FOREVER);
     }
 }

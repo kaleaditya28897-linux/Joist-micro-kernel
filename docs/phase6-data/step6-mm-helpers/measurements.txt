@@ -1,0 +1,215 @@
+Phase 6 step 6: mm's file pages on Joist, measured (2026-11-26)
+================================================================
+
+Where: joist-dev2 (the build VM on the P53: QEMU/KVM nested inside it, an
+i7-9850H; the TSC measured at 2 595 625 kHz by the root against the
+kernel's clock). The P53 was otherwise idle (load ~0.2). Not bare-metal
+figures: Phase 4 found nesting multiplies some round trips (docs/phase4-data/
+step7-exit/README.md); quote them as the VM's.
+
+What: pageroot's bench build (user/pageroot, -DPAGEROOT_BENCH; mm, one
+pagerd, mmclient as MMC_FBENCH). The client times each sample with the TSC
+(lfence; rdtsc both sides), 64 samples of each kind a boot:
+
+  read fault, cached file page    a first read of a page through a second
+                                  MAP_PRIVATE mapping of a file whose pages
+                                  mm has cached (read through the first):
+                                  fault, mm finds it in its cache, maps it,
+                                  replies. No helper.
+  read fault, page from the pager a first read of a page mm doesn't have:
+                                  fault, mm saves the reply, a helper calls
+                                  the pager (PG_READ, the page lands in the
+                                  pool page through the helper's IPC
+                                  buffer), reports to mm, mm maps it and
+                                  answers the saved reply.
+  demand-zero write fault         for scale: anonymous memory, one page.
+  mm request round trip           MM_REQ_ID: a Call to the passive mm and its
+                                  reply (Phase 4's "a request").
+  pager round trip, with a page   the client calling pagerd directly with
+                                  PG_READ: 512 words back in its IPC buffer.
+  pager round trip, no page       the same with PGD_REQ_PEEK (registers only).
+
+Medians are of a boot's 64 samples; each boot is a fresh kernel.
+
+1 CPU(s), 10 boots, 64 samples a boot. Per boot: median (cycles).
+                                                 1       2       3       4       5       6       7       8       9      10
+read fault, cached file page                  3596    3598    3616    3662    3636    3608    3644    3634    3640    3644
+read fault, page from the pager              18880   18876   18924   19004   18896   18988   19134   18802   18918   18806
+demand-zero write fault                       7068    7032    7074    7100    7074    7426    7076    7082    7080    7062
+mm request round trip (MM_REQ_ID)             1510    1510    1524    1520    1526    1518    1530    1520    1516    1510
+pager round trip with a page (PG_READ)        3764    3764    3772    3772    3772    3792    3762    3770    3774    3770
+pager round trip, no page (PEEK)              1822    1826    1820    1822    1824    1828    1822    1818    1820    1826
+
+Summary over the boots: median of the boots' medians [lowest, highest boot median]; fastest sample; median of the boots' 10th / 90th percentiles; slowest sample.
+  read fault, cached file page                    3635 [3596, 3662]  fastest 3512  p10 3571  p90 3701  slowest 17716
+  read fault, page from the pager                18907 [18802, 19134]  fastest 18150  p10 18396  p90 32289  slowest 351206
+  demand-zero write fault                         7075 [7032, 7426]  fastest 6974  p10 7025  p90 17602  slowest 62476
+  mm request round trip (MM_REQ_ID)               1519 [1510, 1530]  fastest 1500  p10 1513  p90 1527  slowest 52360
+  pager round trip with a page (PG_READ)          3771 [3762, 3792]  fastest 3722  p10 3750  p90 3806  slowest 15462
+  pager round trip, no page (PEEK)                1822 [1818, 1828]  fastest 1806  p10 1816  p90 1834  slowest 49570
+
+2 CPU(s), 5 boots, 64 samples a boot. Per boot: median (cycles).
+                                                 1       2       3       4       5
+read fault, cached file page                  3830    3818    3898    3828    3826
+read fault, page from the pager             261818  284192  267854  270740  264964
+demand-zero write fault                       7290    7298    7344    7282    7282
+mm request round trip (MM_REQ_ID)             1608    1602    1610    1608    1610
+pager round trip with a page (PG_READ)        3956    3964    3974    3990    3954
+pager round trip, no page (PEEK)              2010    2010    2012    2006    2008
+
+Summary over the boots: median of the boots' medians [lowest, highest boot median]; fastest sample; median of the boots' 10th / 90th percentiles; slowest sample.
+  read fault, cached file page                    3828 [3818, 3898]  fastest 3728  p10 3758  p90 3892  slowest 157914
+  read fault, page from the pager               267854 [261818, 284192]  fastest 19836  p10 70414  p90 418148  slowest 16664276
+  demand-zero write fault                         7290 [7282, 7344]  fastest 7198  p10 7242  p90 21722  slowest 293294
+  mm request round trip (MM_REQ_ID)               1608 [1602, 1610]  fastest 1596  p10 1604  p90 1612  slowest 2726
+  pager round trip with a page (PG_READ)          3964 [3954, 3990]  fastest 3914  p10 3944  p90 4280  slowest 411810
+  pager round trip, no page (PEEK)                2010 [2006, 2012]  fastest 1994  p10 2000  p90 2030  slowest 2408
+
+
+What it costs, 1 CPU (medians of the boots' medians)
+------------------------------------------------------
+  a fault on a cached file page:    3 635 cycles (1.4 us), half a demand-zero
+                                    write fault's 7 075 (no page to zero)
+  a fault read from the pager:     18 907 cycles (7.3 us): 2.7 demand-zero
+                                    faults; 15 270 more than a cached one,
+                                    of which the pager's own round trip with
+                                    the page is 3 771
+  The 90th percentiles of the faults (and the slowest samples) are the
+  timer and the kernel's other work landing in a sample, as in Phase 4's.
+
+The helper's two extra IPCs (the MM_TIMING build: mm and its helper stamp
+the TSC at each step of a fault served from the pager, one at a time; 5
+boots of 64 faults on 1 CPU, 3 boots on 2; medians per boot, cycles)
+-------------------------------------------------------------------------
+  1 CPU:
+    (the whole fault, from the client)                               18610   18818   18782   18742   18484
+    fault in to its job sent (mmlib, reply_save, dispatch)            3294    3264    3268    3350    3316   (fastest 3142)
+    job to the helper (reply_saved, the switch)                       2132    2158    2120    2154    2162   (fastest 2058)
+    the helper's two ipc_buffer calls                                  618     616     618     616     618   (fastest 602)
+    the pager's round trip (PG_READ, a page)                          4392    4586    4490    4480    4306   (fastest 4202)
+    outcome to mm (the helper's Call)                                  770     770     760     766     766   (fastest 750)
+    outcome in to the fault's answer (mmlib, the mapping)             1070    1030    1052    1046    1072   (fastest 880)
+  2 CPUs:
+    (the whole fault, from the client)                              259170  281842  271278
+    fault in to its job sent (mmlib, reply_save, dispatch)            5480    5414    5412   (fastest 3308)
+    job to the helper (reply_saved, the switch)                      85824   83312   84774   (fastest 2338)
+    the helper's two ipc_buffer calls                                  856     834     842   (fastest 642)
+    the pager's round trip (PG_READ, a page)                         26420   31778   31704   (fastest 4566)
+    outcome to mm (the helper's Call)                                 1268    1240    1268   (fastest 820)
+    outcome in to the fault's answer (mmlib, the mapping)             2868    2942    2878   (fastest 956)
+
+  On 1 CPU the two IPCs a helper adds to a fault (beside the pager's own
+  round trip) are the job's way to the helper, waiting with its reply saved
+  (mm's reply_saved and the switch to a thread with a context of its own:
+  2 140) and the helper's Call into mm with the outcome (770: the fast path
+  into a passive server, the helper's context lent). Together ~2 910 cycles
+  (1.1 us), 15 % of the fault. The helper's two ipc_buffer calls (call 72:
+  to the pool page and back) add 620. The steps stamped add up to ~12 300 of
+  the 18 900; the rest is the fault's way into mm and the saved reply's way
+  back to the client, as for any fault mm answers later.
+
+  On 2 CPUs a fault from the pager is ~268 000 cycles (100 us), against
+  19 000 on 1, while every other figure moves a few per cent (below). The
+  stamps say where: the job's way to the helper, 2 400 at its fastest, has a
+  median of ~85 000, and the pager's round trip ~31 000 (4 600 at its
+  fastest): each hop that wakes a thread with a context of its own (the
+  helper, the pager's thread, then the client) lands it on the other CPU,
+  which is idle, halted, and under nested KVM takes some 30 us to wake. A
+  fault on 1 CPU never waits for that. This is wake placement (0018) on a
+  nested VM, not mm: a question for the owner (findings.md), to be measured
+  on the P53 itself before anything is changed for it.
+
+2 CPU(s), 5 boots, 64 samples a boot. Per boot: median (cycles).
+                                                 1       2       3       4       5
+read fault, cached file page                  3830    3818    3898    3828    3826
+read fault, page from the pager             261818  284192  267854  270740  264964
+demand-zero write fault                       7290    7298    7344    7282    7282
+mm request round trip (MM_REQ_ID)             1608    1602    1610    1608    1610
+pager round trip with a page (PG_READ)        3956    3964    3974    3990    3954
+pager round trip, no page (PEEK)              2010    2010    2012    2006    2008
+
+Summary over the boots: median of the boots' medians [lowest, highest boot median]; fastest sample; median of the boots' 10th / 90th percentiles; slowest sample.
+  read fault, cached file page                    3828 [3818, 3898]  fastest 3728  p10 3758  p90 3892  slowest 157914
+  read fault, page from the pager               267854 [261818, 284192]  fastest 19836  p10 70414  p90 418148  slowest 16664276
+  demand-zero write fault                         7290 [7282, 7344]  fastest 7198  p10 7242  p90 21722  slowest 293294
+  mm request round trip (MM_REQ_ID)               1608 [1602, 1610]  fastest 1596  p10 1604  p90 1612  slowest 2726
+  pager round trip with a page (PG_READ)          3964 [3954, 3990]  fastest 3914  p10 3944  p90 4280  slowest 411810
+  pager round trip, no page (PEEK)                2010 [2006, 2012]  fastest 1994  p10 2000  p90 2030  slowest 2408
+
+
+For scale: Phase 4's mmbench, main (ba0f5dd) against this tree
+-----------------------------------------------------------------
+Boots alternating main and tree, 5 each, 1 CPU, the same VM and load.
+This tree's mm costs anonymous memory and requests 1-7 % more than main's
+(a request 1 520 against 1 416 cycles; a demand-zero write fault 6 700
+against 6 500): the work offered to idle helpers after each message (one
+mm_helper_take, O(1) when nothing waits) and the fault path's token and
+on-demand eviction checks. Before the fix recorded in findings.md (each
+message offered every parked helper work by full scans of the queue and the
+pool), the same request was 5 354 cycles and the demand-zero fault 11 078:
+that first bench run is not in the tables.
+
+mmbench (Phase 4's), main against this tree, boots alternating, 1 CPU: median per boot (cycles)
+  main:
+    nosenders_next, nothing queued                                    280      280      286      280      280
+    a demand-zero write fault (one page)                             6474     6738     6648     6494     6488
+    a demand-zero read fault (16 pages)                             47488    47500    48530    47458    47514
+    a write fault that copies (COW, another reference)               6710     6952     6864     6720     6730
+    a write fault that upgrades (COW, the last reference)            3230     3232     3306     3222     3216
+    a request (MM_REQ_ID), round trip                                1416     1416     1446     1416     1416
+    protect, 512 pages, to read-only                                22416    22438    22878    22420    22352
+    protect, 512 pages, to writable                                 23866    23868    24366    23870    23846
+    SHARE, 64 pages none there yet, round trip                     198850   198974   203254   198784   199170
+    CLONE of 1 MiB, every page mapped                               63962    63766    65140    63610    63426
+    churn of 1 page, region_map, write, region_unmap                 7460     7536     7740     7572     7694
+    churn of 4 pages, region_map, writes, region_unmap               9472     9456     9694     9498     9658
+    churn of 16 pages, region_map, writes, region_unmap             17472    17516    17960    17526    17912
+    churn of 64 pages, region_map, writes, region_unmap             48978    49060    50106    49022    50084
+    churn of 1 page, MAP_ANON, write fault, UNMAP                   17282    17362    17746    17338    17694
+    churn of 4 pages, MAP_ANON, write faults, UNMAP                 35554    35540    36322    35354    36362
+    churn of 16 pages, MAP_ANON, write faults, UNMAP               108090   108238   110554   108166   110760
+    churn of 64 pages, MAP_ANON, write faults, UNMAP               401290   402372   410122   401716   410356
+    churn of 1 page, table kept, region_map, write, region_unmap     1656     1654     1692     1656     1690
+    churn of 4 pages, table kept, region_map, writes, region_unmap     3592     3598     3672     3598     3674
+    churn of 16 pages, table kept, region_map, writes, region_unmap    11694    11712    11958    11702    11952
+    churn of 64 pages, table kept, region_map, writes, region_unmap    43254    43316    44224    43252    44236
+    churn of 1 page, table kept, MAP_ANON, write fault, UNMAP       11470    11464    11728    11368    11722
+    churn of 4 pages, table kept, MAP_ANON, write faults, UNMAP     29472    29514    30086    29504    30114
+    churn of 16 pages, table kept, MAP_ANON, write faults, UNMAP   102366   102510   104620   102562   104574
+    churn of 64 pages, table kept, MAP_ANON, write faults, UNMAP   437222   396714   404322   395788   403958
+  tree:
+    nosenders_next, nothing queued                                    278      280      286      286      286
+    a demand-zero write fault (one page)                             6874     6682     6698     6710     6694
+    a demand-zero read fault (16 pages)                             49780    48528    48638    48622    48596
+    a write fault that copies (COW, another reference)               7076     6856     6886     6918     6880
+    a write fault that upgrades (COW, the last reference)            3478     3394     3402     3404     3404
+    a request (MM_REQ_ID), round trip                                1524     1512     1520     1522     1522
+    protect, 512 pages, to read-only                                23144    23090    23110    23152    23144
+    protect, 512 pages, to writable                                 24610    24586    24624    24640    24672
+    SHARE, 64 pages none there yet, round trip                     203870   203714   203920   203908   203656
+    CLONE of 1 MiB, every page mapped                               65620    65512    66094    65872    65694
+    churn of 1 page, region_map, write, region_unmap                 7750     7710     7694     7742     7762
+    churn of 4 pages, region_map, writes, region_unmap               9690     9628     9662     9708     9704
+    churn of 16 pages, region_map, writes, region_unmap             17830    17822    17838    17892    17820
+    churn of 64 pages, region_map, writes, region_unmap             49832    49670    49832    49930    49832
+    churn of 1 page, MAP_ANON, write fault, UNMAP                   17684    17642    17632    17696    17738
+    churn of 4 pages, MAP_ANON, write faults, UNMAP                 36332    36230    36390    36358    36404
+    churn of 16 pages, MAP_ANON, write faults, UNMAP               110958   110414   110962   110860   110788
+    churn of 64 pages, MAP_ANON, write faults, UNMAP               411532   410000   411704   412670   411710
+    churn of 1 page, table kept, region_map, write, region_unmap     1704     1706     1710     1798     1708
+    churn of 4 pages, table kept, region_map, writes, region_unmap     3682     3676     3686     3694     3686
+    churn of 16 pages, table kept, region_map, writes, region_unmap    11910    11872    11900    11936    11906
+    churn of 64 pages, table kept, region_map, writes, region_unmap    43870    43882    43896    44062    43968
+    churn of 1 page, table kept, MAP_ANON, write fault, UNMAP       11672    11626    11676    11738    11718
+    churn of 4 pages, table kept, MAP_ANON, write faults, UNMAP     30284    30156    30334    30360    30340
+    churn of 16 pages, table kept, MAP_ANON, write faults, UNMAP   104816   104424   104876   104878   104868
+    churn of 64 pages, table kept, MAP_ANON, write faults, UNMAP   405710   403604   405442   406004   405418
+
+
+(Phase 4's own figures, docs/phase4-data/step7-exit/README.md, on the same
+VM in 2026-10: a demand-zero write fault ~5 960, a request ~1 170 cycles;
+main measures 6 500 and 1 416 here today, the VM's drift since.)
+
+Logs: logs/pbench-f-{1,2}-N.log (the tables above), logs/pbench-t-{1,2}-N.log
+(the MM_TIMING build), logs/mmbench-{main,tree}-N.log. Driver:
+scratch/pbench.sh, scratch/ab.sh (run from kernel/ on joist-dev2).

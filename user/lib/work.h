@@ -71,10 +71,90 @@ enum {
     MMC_HOG,        /* touches page after page, each index in aux first, until mm ends it */
     MMC_STEADY,     /* after the root's go: faults pages and forks, round after round;
                      * every request must succeed (0028: its tree's reservation) */
-    MMC_PASSED      /* 0027: after the root's go (mark 1), bad accesses mm passes on to
+    MMC_PASSED,     /* 0027: after the root's go (mark 1), bad accesses mm passes on to
                      * the task's exception handler (the root's): outside every region,
                      * a write where it may only read, a guard; each resumed past the
                      * access with RAX set by the handler (MMC_PASS_RAX) */
+    /* Files (0033; Phase 6 step 6, pageroot). Each maps a file of a synthetic
+     * pager (pagerd) through MM_REQ_MAP_FILE, with the pager capability the
+     * root gave it in slot FW_CAP_SLOT, and runs FW_THREADS threads (the root
+     * spawns the others, each on its own stack: FW_STACK_STEP). Every access
+     * to a file page is mmc_load or mmc_store, so the root, its exception
+     * handler, can resume a passed fault past it with RAX = FW_MARK | the
+     * code: a word read so counts as passed, not wrong. */
+    MMC_FREAD,      /* MAP_PRIVATE read-only; each thread reads every page (words 0, 257,
+                     * 511), from its own place, FW_ROUNDS times, against PGD_VAL */
+    MMC_FSHARED,    /* MAP_SHARED writable (its capability allows writing); each thread
+                     * writes its word of every page, and all of them word 0 of page 0,
+                     * FW_ROUNDS times; then MM_REQ_SYNC, each word checked at the pager
+                     * (PGD_REQ_PEEK) and through a second, private, mapping; a third
+                     * mapping, private and written, must reach neither */
+    MMC_FPROBE,     /* MAP_PRIVATE read-only, twice (FW_VA, FW_VA2): word 0 of FW_PRE pages
+                     * of the first read; mark 1, waiting for the root's go (aux 2) if
+                     * FW_WAIT; then word 0 of every page of the second, each value or
+                     * FW_MARK | code in FW_RES + page */
+    MMC_FBENCH      /* the costs, timed (TSC), FB_N samples each: a read fault on a file page
+                     * mm has cached (file FW_FILE, read through another mapping first), one
+                     * mm reads from the pager (file FW_FILE + 1, its capability in
+                     * FW_CAP_SLOT + 1), a demand-zero write fault, a request's round trip
+                     * (MM_REQ_ID), and the pager's own round trip called directly, with a
+                     * page (PG_READ) and without (PGD_REQ_PEEK); each FB_STATS words from
+                     * FW_RES + FB_STATS * kind (FB_*) */
+};
+#define FB_N 64u
+enum { FB_CACHED, FB_PAGER, FB_ZERO, FB_MMRT, FB_PGRT, FB_PGRT0, FB_KINDS };
+enum { FB_MEDIAN, FB_MIN, FB_P10, FB_P90, FB_MAX, FB_STATS };
+/* The file roles' words (MMC_W). The root sets the first ones. */
+#define FW_CAP_SLOT 20u /* the pager capability, from the root (and a second: + 1) */
+#define FW_NOBODY_SLOT 22u /* (the client's own) an endpoint to sleep on */
+enum {
+    FW_VA = 16, FW_VA2, FW_VA3, FW_PAGES, FW_FPAGE, FW_THREADS, FW_ROUNDS, FW_SID, FW_FILE, FW_PRE,
+    FW_WAIT,
+    /* Results. */
+    FW_OK = 32, FW_BAD, FW_PASSED, FW_DONE, FW_GO, FW_STEP, FW_FIRST_BAD, FW_FIRST_VAL, FW_SYNCS,
+    FW_RES = 64 /* ... FW_RES + FW_PAGES */
+};
+#define FW_MARK 0xee00000000000000ull /* RAX of an access the root resumed past: | the code */
+#define FW_IS_MARK(v) (((v) >> 56) == 0xeeu)
+#define FW_STACK_STEP 0x6000ull /* thread i's stack top: CHILD_LO - i * this (4 pages each) */
+#define FW_MAX_THREADS 8u
+/* What MMC_FSHARED's thread i writes in page p at round r (word 8 + i; word 0
+ * of page 0 by all of them). */
+#define FW_TAG(r, i, p) (0xa0ull << 56 | (uint64_t)(r) << 40 | (uint64_t)(i) << 32 | (uint64_t)(p))
+
+/* The synthetic pager (pagerd; Phase 6 step 6): 0033's requests on its
+ * endpoint, for PGD_FILES files; file f's capabilities are badged f + 1 (|
+ * MM_PAGER_W to allow writing). Word w of page p of file f of the pager with
+ * id s is PGD_VAL(s, f, p, w) until written; written pages are kept. What it
+ * is and does is set in its work page (PGD_*, MMC_W words) by the root. */
+#define PGD_FILES 8u
+#define PGD_THREADS 4u        /* threads serving its endpoint, beside thread 0 */
+#define PGD_EP_SLOT 9u        /* its endpoint (RECV), from the root */
+#define PGD_SELF_SLOT 10u     /* its own task (CONTROL), from the root: to die */
+#define PGD_REC_SLOT 11u      /* recursive mode: a capability to its own file PGD_REC_SRC */
+#define PGD_NOBODY 13u        /* (its own) an endpoint to sleep on */
+#define PGD_RX 16u            /* + thread: where a thread's received capability lands */
+#define PGD_ROBJ 24u          /* + thread: a reply object (a delay, a hang) */
+#define PGD_MMCAP 32u         /* + file: the capability to mm its PG_HELLO brought */
+#define PGD_REC_VA 0x50000000ull /* recursive mode: its own mapping of PGD_REC_SRC */
+#define PGD_VAL(s, f, p, w) \
+    ((uint64_t)((s) + 1u) << 56 | (uint64_t)((f) + 1u) << 48 | (uint64_t)(p) << 16 | (uint64_t)(w))
+#define PGD_REQ_PEEK 0x30000u /* on a file's capability: r[1] page, r[2] word -> r[1] the word */
+enum {
+    PGD_ID = 0, PGD_SIZE = 1, /* ... + PGD_FILES: each file's size in bytes */
+    PGD_DELAY = 9,            /* ns each PG_READ takes */
+    PGD_ERR_FILE, PGD_ERR_PAGE, /* a PG_READ of file PGD_ERR_FILE - 1's page PGD_ERR_PAGE fails */
+    PGD_DIE_AFTER,            /* the task destroys itself at this many requests (0: never) */
+    PGD_HANG,                 /* every request it takes from now on held for ever */
+    PGD_REC_FILE, PGD_REC_SRC, /* recursive: a PG_READ of file PGD_REC_FILE - 1 first reads the
+                                * page of file PGD_REC_SRC through its own mapping */
+    /* Counted by it. */
+    PGD_N_REQ = 20, PGD_N_READ, PGD_N_WRITE, PGD_N_HELLO, PGD_N_UNLOCK, PGD_N_EVICT, PGD_N_REC,
+    PGD_N_ERR, PGD_READY, PGD_N_PEEK, PGD_N_FULL, PGD_N_WRONG,
+    /* A request of the root's for it to make to mm (MM_REQ_PG_*), on file PGD_CMD_F's
+     * capability, arguments A-C: the result in RES, ACK set to SEQ. */
+    PGD_CMD_SEQ = 40, PGD_CMD_ACK, PGD_CMD_OP, PGD_CMD_F, PGD_CMD_A, PGD_CMD_B, PGD_CMD_C, PGD_CMD_RES,
+    PGD_REC_MAPPED            /* recursive mode: 1 once its mapping is made, 2 + error if not */
 };
 /* MMC_PASSED's accesses (in MMC_W: where the load and the store that fault
  * are, for the handler to check the pc), and the RAX each is resumed with. */

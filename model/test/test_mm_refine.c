@@ -408,6 +408,7 @@ static struct {
     unsigned long fmaps, fmaps_waited, fwaits, fresumes, freads, fshared_writes, fprivate_writes;
     unsigned long fsyncs, pgsyncs, pgflushes, fsizes, fdeaths, frestarts, fobjerr, fadrerr;
     unsigned long fgone, ftakes, fheld, fdisk_checks, fwrites_back;
+    unsigned long fsame_server; /* calls taken while another helper was busy on the same server */
 } cov;
 #define WRONG(...)                                                                                 \
     do {                                                                                           \
@@ -829,6 +830,45 @@ static int process_answers(void)
     return 1;
 }
 
+/* The helper rule (0033, as amended 2026-11-24), from the test's own view
+ * of which file object (a file in one incarnation of its server) each busy
+ * helper's capability names: never two helpers on one file object, at most
+ * MM_SERVER_HELPERS on one incarnation of a server. Counts the calls taken
+ * beside another on the same server (the old rule, one a server, never
+ * allowed one). */
+static int helper_rule(unsigned took)
+{
+    uint32_t on[MM_HELPERS];
+    unsigned same = 0;
+    for (unsigned h = 0; h < MM_HELPERS; h++) {
+        on[h] = NOBJ;
+        if (m.helper[h].busy && !obj_of_cap(m.helper[h].job.slot, &on[h])) {
+            WRONG("helper %u holds a call on no file object", h);
+        }
+    }
+    for (unsigned h = 0; h < MM_HELPERS; h++) {
+        if (on[h] == NOBJ) {
+            continue;
+        }
+        unsigned srv_h = file_server(on[h] / NINC), n = 1;
+        for (unsigned o = 0; o < MM_HELPERS; o++) {
+            if (o == h || on[o] == NOBJ) {
+                continue;
+            }
+            if (on[o] == on[h]) {
+                WRONG("helpers %u and %u both busy on file object %u", o, h, on[h]);
+            }
+            n += file_server(on[o] / NINC) == srv_h && on[o] % NINC == on[h] % NINC;
+        }
+        if (n > MM_SERVER_HELPERS) {
+            WRONG("%u helpers busy on server %u (at most %u)", n, srv_h, (unsigned)MM_SERVER_HELPERS);
+        }
+        same += h == took && n > 1;
+    }
+    cov.fsame_server += same;
+    return 1;
+}
+
 /* Helper h: takes a call, or makes the one it holds (unless its server is
  * hung); sometimes it takes and holds (slow). */
 static int helper_step(unsigned h)
@@ -841,6 +881,9 @@ static int helper_step(unsigned h)
         }
         if (!took) {
             return 1;
+        }
+        if (!helper_rule(h)) {
+            return 0;
         }
         cov.ftakes++;
         if (pick(3) == 0) {
@@ -1810,10 +1853,11 @@ JT_TEST(mm_refines_the_abstract_machine)
             "  coverage mm files: %lu maps (%lu waited), %lu faults waited (%lu resumed), %lu file reads, "
             "%lu shared and %lu private writes, %lu msyncs, %lu PG_SYNC, %lu PG_FLUSH, %lu PG_SIZE, "
             "%lu deaths, %lu restarts, %lu BUS_OBJERR, %lu BUS_ADRERR, %lu answered gone, %lu calls taken "
-            "(%lu held), %lu written back, %lu evicted, %lu dirty lost, %lu disk checks\n",
+            "(%lu held, %lu beside another on its server), %lu written back, %lu evicted, %lu dirty lost, "
+            "%lu disk checks\n",
             cov.fmaps, cov.fmaps_waited, cov.fwaits, cov.fresumes, cov.freads, cov.fshared_writes,
             cov.fprivate_writes, cov.fsyncs, cov.pgsyncs, cov.pgflushes, cov.fsizes, cov.fdeaths, cov.frestarts,
-            cov.fobjerr, cov.fadrerr, cov.fgone, cov.ftakes, cov.fheld, cov.fwrites_back, cov_evicted, cov_lost,
+            cov.fobjerr, cov.fadrerr, cov.fgone, cov.ftakes, cov.fheld, cov.fsame_server, cov.fwrites_back, cov_evicted, cov_lost,
             cov.fdisk_checks);
     /* Floors: each path is taken often enough to mean something. */
     JT_CHECK(cov.reads_written > 2000 && cov.writes > 2000 && cov.cow_copies > 200);
@@ -1826,6 +1870,7 @@ JT_TEST(mm_refines_the_abstract_machine)
     JT_CHECK(cov.freads > 1500 && cov.fshared_writes > 400 && cov.fprivate_writes > 150 && cov.fsyncs > 50);
     JT_CHECK(cov.pgsyncs > 300 && cov.pgflushes > 300 && cov.fsizes > 80 && cov.fdeaths > 30 && cov.frestarts > 20);
     JT_CHECK(cov.fobjerr > 200 && cov.fadrerr > 300 && cov.fgone > 50 && cov.ftakes > 1000 && cov.fheld > 300);
+    JT_CHECK(cov.fsame_server > 100); /* the helper rule: two at once on server 0's two files */
     JT_CHECK(cov.fwrites_back > 60 && cov_evicted > 150 && cov_lost > 5);
     JT_CHECK(cov.trefused > 50 && cov.tclones_refused > 20);
 }

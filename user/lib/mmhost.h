@@ -36,8 +36,11 @@
 #endif
 #define HOST_TABLE_PAGES (HOST_TABLE_RUNS * MM_TABLE_PAGES + 1u + HOST_TABLE_SHARED)
 /* mm's quota: its leaf for the tasks it makes, its table runs, and each
- * task it makes (MM_CHILD_QUOTA and the task object), with room over. */
-#define HOST_MM_DONATION (64u + MM_MAX_TASKS * (MM_CHILD_QUOTA + 1u))
+ * task it makes (MM_CHILD_QUOTA and the task object), with room over; and
+ * (Phase 6 step 6) its helpers and saved replies (MM_HELPER_QUOTA:
+ * MM_WORK + 4 reply objects, 4 threads, 4 contexts, 3 leaves and a
+ * notification). */
+#define HOST_MM_DONATION (64u + MM_MAX_TASKS * (MM_CHILD_QUOTA + 1u) + MM_HELPER_QUOTA)
 #define HOST_VIEW_VA     0x38000000ull /* the root's view of each record's work page */
 #define ANY_FREE         UINT64_MAX
 
@@ -121,7 +124,7 @@ static void start_mm(void)
     must(j_thread_spawn(mm_task, mm_thread, entry, CHILD_LO), "thread_spawn (mm)");
     /* Passive with a fallback (0025): it runs on it now, to its first Recv,
      * and again only to finish a request whose caller left mid-way. */
-    must(j_sc_create(sc, 200, 2 * J_MS, 10 * J_MS), "sc_create (mm's fallback)");
+    must(j_sc_create(sc, MM_FALLBACK_PRIO, 2 * J_MS, 10 * J_MS), "sc_create (mm's fallback)");
     must(j_sc_bind_fallback(sc, mm_thread), "sc_bind_fallback (mm)");
     struct j_msg r = ask(MM_REQ_INIT, 0);
     if (r.r[0] != MM_OK) {
