@@ -804,3 +804,130 @@ inside it are the implementation's, so *(changeable)*.
   6. *The kernel's 64 badge accounts and 32 dead-name registrations:*
      enough for now; open for Phase 8's servers.
 - **Not in this step:** glibc's `mmap` of a file, libpager (step 7).
+
+### Step 7: the design of libpager and glibc's `mmap` of a file on Joist (2026-11-27, accepted)
+
+From the inventory (`docs/phase6-data/step7-libpager/README.md`), 0033,
+and step 6's `mm`. What exists: `mm` serves `MM_REQ_MAP_FILE`,
+`MM_REQ_SYNC`, a pager's `MM_REQ_PG_SYNC`/`FLUSH`/`SIZE`, and sends 0033's
+five `PG_*` requests (`MM_PG_REQ(op)` in `r[0]`, the page in the IPC
+buffer) from its helpers; `user/pagerd` answers them by hand. libports,
+libiohelp, libfshelp and libtrivfs run on Joist (Phase 5); libpager isn't
+built. glibc's `vm_map` refuses a memory object; `mmap` of a file calls
+`io_map` then `vm_map`; `msync` calls `vm_region` then `vm_object_sync` on
+the object. The design:
+
+1. **libpager built,** Joist's files laid over the Hurd's in
+   `hurd/joist/libpager/` and added to `tools/phase5/hurd-libs.sh`; its
+   users' interface (`pager.h`, the callbacks) unchanged.
+   - **A new `demuxer.c`:** a request whose `r[0]` is `MM_PG_REQ(op)` is
+     0033's; anything else is MIG's, as now. `PG_HELLO`: keep the
+     capability to `mm` it brings (one a pager, for its own requests);
+     answer `pager_report_extent`'s size. `PG_READ`: `pager_read_page`
+     into its buffer, copied to the reply's IPC buffer (4 KiB, as
+     `pagerd`), the buffer freed; `PG_PAST_END` past the extent; the
+     callback's `write_lock` carried in the reply (item 5). `PG_WRITE`:
+     `pager_write_page` from the request's buffer, unless the page is at or
+     past the size `mm` sent and the extent is smaller now (0033's rule
+     against stale writes); an error kept (`pager_get_error`) and returned.
+     `PG_UNLOCK`: `pager_unlock_page`. `PG_EVICTED`: `pager_notify_evict`
+     if the pager asked for it.
+   - **Its calls to `mm`:** `pager_sync`/`_some` are `MM_REQ_PG_SYNC`,
+     `pager_flush`/`_some` `MM_REQ_PG_FLUSH`, `pager_return`/`_some` the
+     same with `pager_return`'s flag, each a Call on the capability
+     `PG_HELLO` brought (nothing to do before it: no page is cached).
+     A size change is `MM_REQ_PG_SIZE`, sent by a new
+     `pager_joist_set_size` that libdiskfs (Phase 8) and the test
+     translator call where the Hurd lets the kernel learn the size at the
+     next request.
+   - **Threads:** the pager bucket's own libports pool (Phase 5 step 8's
+     bounded pool), at least `MM_SERVER_HELPERS + 1` threads, so every
+     helper `mm` lets a server have finds a thread even when page-ins nest
+     (ext2fs's recursion, step 6). `pager_start_workers`,
+     `pager_inhibit_workers` and `pager_resume_workers` map onto it.
+   - **Shutdown, as upstream:** `pager_shutdown` syncs and flushes (so
+     `mm` writes back and drops every cached page) and then destroys the
+     port; a request after it is answered `EOPNOTSUPP` by libports, which
+     `mm` passes as `SIGBUS`/`BUS_OBJERR`. No protocol change: a
+     dead-name notice is the whole server's death (it fires only when the
+     endpoint goes), not a file's.
+   - **Reduced or refused:** `pager_offer_page` `EOPNOTSUPP`;
+     `pager_change_attributes`, `may_cache`, `copy_strategy` accepted and
+     ignored; `pager_write_pages` unused; the asynchronous protocol's
+     files (`data-request.c` and the rest, the inventory's list) not
+     built.
+2. **The two capabilities** (0033: "with or without write permission";
+   step 6's `MM_PAGER_W`): `pager_get_port` gives the port's capability
+   with `MM_PAGER_W` in its badge, `pager_create_ro_port` the same port's
+   without it. Both must reach the one `port_info`: Joist's libports gains
+   an alias badge a port (`ports_joist_alias`, one more entry in its badge
+   table, removed with the port). *(Question 2.)* `io_map` returns both,
+   as `memory_object_t`s (capabilities in its reply).
+3. **glibc:**
+   - `vm_map` of a memory object becomes `MM_REQ_MAP_FILE` (the
+     capability copied into the message, so `mmap`'s
+     `mach_port_deallocate` after it is still right; `copy` is a private
+     mapping, else `MM_SHARED`; `cur_protection` the permissions); the
+     address from the reservation table, as anonymous memory's, the entry
+     marked a file's. `vm_deallocate`, `vm_protect` and `vm_region` work on
+     it as on anonymous memory (`mm` unmaps a file region, step 5).
+   - `msync` (Joist's own file over the Hurd's): `MM_REQ_SYNC` for each
+     file region in the range, `MS_ASYNC` as `MS_SYNC` (POSIX allows it),
+     `MS_INVALIDATE` a no-op (pages are shared through `mm`'s cache, so
+     there is nothing stale to drop); `EINVAL`/`ENOMEM` as POSIX says.
+   - `mmap` itself unchanged (the Hurd's): it already handles `io_map`'s
+     two objects, `EACCES` for a `MAP_SHARED` write without the writable
+     one, and `ENODEV` for a file without `io_map`.
+   - `libpager`'s own `pager_memcpy` maps its object into the server
+     through the same `vm_map`.
+4. **What a fault past the file's end or on a dead server looks like to
+   a program:** a pass (`SIGBUS`/`BUS_ADRERR` or `BUS_OBJERR`) to the
+   task's exception handler; glibc has no signals until Phase 7, so a
+   program without a handler of its own ends, as an anonymous fault does
+   today.
+5. **`write_lock`** (the inventory; *the owner's answer: `mm` uses it
+   now*): `PG_READ`'s reply carries `MM_PGR_WRITABLE` in `r[1]`
+   (`mm_proto.h`) when `pager_read_page` gave `write_lock` false. `mm` then
+   maps the page writable at once for a write fault through a `MAP_SHARED`
+   mapping whose capability carries `MM_PAGER_W` (dirty from then, as after
+   a `PG_UNLOCK`), and read-only otherwise; a pager that never sets it (all
+   before step 7, `pagerd` by default) gets `PG_UNLOCK` as now. A page that
+   was writable at once and is written back stays writable only if its
+   next `PG_READ` says so again: a flush or eviction drops it.
+6. **The test translator** (the plan's choice 8, step 8): a libtrivfs
+   translator serving one file of a few MiB through libpager, its pages
+   computed from their offset, writable, written pages kept; `io_map`
+   returning both capabilities; `pager_joist_set_size` on `io_truncate`.
+   A test client (glibc, static) maps it through `mmap`, `MAP_PRIVATE`
+   and `MAP_SHARED`, reads, writes, `msync`s, and checks what a second
+   mapping, `io_read` through the translator and the translator itself
+   see; past the end (`BUS_ADRERR`); the translator killed mid-run
+   (cached pages served, the rest `BUS_OBJERR`); a truncation; an error
+   from `pager_read_page`. In `kernel/test/selftest.sh` on 1, 2 and 4 CPUs,
+   emulated and under KVM, and on the checking kernel. *(Question 1: one
+   hand-off for steps 7 and 8.)*
+7. **Measured** under KVM on joist-dev2: a fault from the translator
+   through libpager, beside step 6's from `pagerd` (what libports' pool
+   and libpager's demuxer add), and `mmap` plus first touch of a page
+   against `io_read` of it.
+8. **Kept from libpager's own sources:** `pager-memcpy.c` (onto `vm_map`),
+   `pager-attr.c` (reduced), `pager-create.c`, `get-upi.c`,
+   `pager-port.c`, `pager-shutdown.c`, `pager-sync.c`, `pager-flush.c`,
+   `pager-return.c`, `pager-workers.c` as far as they fit, each said in the
+   hand-off's record; anything rewritten carries upstream's copyright and
+   licence.
+9. **Not in this step:** libdiskfs and ext2fs (Phase 8); read-ahead and
+   zero-copy (measured first, 0033); fork's inheritance of file mappings
+   (Phase 7).
+
+Accepted by the owner (2026-11-27), with:
+- *Question 1:* two hand-offs at once, split by what each machine has:
+  the P53 builds libpager, glibc's `vm_map` and `msync` and the test
+  translator (steps 7 and 8: it has the glibc build and KVM); pve1's
+  container 100 makes `mm` use `write_lock` (item 5: `mmlib` host first,
+  `mm.c`, `pagerd`'s option to set the flag, tests and mutations), which
+  needs only clang and QEMU without KVM. The two meet at `MM_PGR_WRITABLE`,
+  defined before either starts; I merge them at review and run the KVM and
+  checking-kernel selftests of the whole on joist-dev2.
+- *Question 2:* the alias badge in libports (item 2).
+- *Question 3:* `mm` uses `write_lock` now (item 5).

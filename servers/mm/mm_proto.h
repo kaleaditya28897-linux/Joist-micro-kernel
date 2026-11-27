@@ -150,6 +150,11 @@ enum {
 #define MM_PG_REQ(op) (MM_REQ_BASE + 0x400u + (op)) /* op: mmlib's MM_PG_HELLO ... MM_PG_EVICTED */
 #define MM_PG_OP(r0)  ((r0) - (MM_REQ_BASE + 0x400u))
 enum { MM_PGR_OK = 0, MM_PGR_PAST_END = 1, MM_PGR_ERROR = 2 };
+/* PG_READ's reply, r[1] (Phase 6 step 7; libpager's write_lock): set, the
+ * page may be written at once through a MAP_SHARED mapping whose capability
+ * carries MM_PAGER_W; clear (as every pager before step 7), mm asks
+ * PG_UNLOCK before its first write. */
+#define MM_PGR_WRITABLE 1ull
 
 /* The slots of mm's own space. The root fills the first four before
  * starting it, and slots from MM_S_ROOT to MM_S_CHILD as it hands mm
