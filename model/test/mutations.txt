@@ -447,6 +447,8 @@ mmf-old-rule-one-helper-a-server @@ ../servers/mm/mmlib.c @@     return on_serve
 mmf-newest-eligible-first @@ ../servers/mm/mmlib.c @@             if (best < 0 || w->seq < m->work[best].seq) { @@             if (best < 0 || w->seq > m->work[best].seq) {
 mmf-no-eviction-for-a-new-tree @@ ../servers/mm/mmlib.c @@         evict_to(m, unused_all(m) + MM_TREE_RESERVE); @@         (void)0;
 mmf-no-eviction-for-a-fault @@ ../servers/mm/mmlib.c @@         evict_for(m, m->task[t].tree, 1); /* (a page it may have, not one the cache holds) */ @@         (void)0;
+mmf-no-eviction-at-own-ceiling @@ ../servers/mm/mmlib.c @@         evict_n(m, r + 1u, g->pages + g->tables - (g->ceil - n)); @@         (void)0;
+mmf-own-ceiling-evicts-anyones @@ ../servers/mm/mmlib.c @@     if ((only != 0 && g->tree != only) || g->file == 0 || @@     if ((only != 0 && 0) || g->file == 0 ||
 mmf-eviction-write-back-not-offered @@ ../servers/mm/mmlib.c @@         m->own_work = 1; /* a helper's to take */ @@         (void)0;
 mmf-notice-not-offered @@ ../servers/mm/mmlib.c @@             m->own_work = 1; /* a notice to send */ @@             (void)0;
 mmf-queue-not-counted @@ ../servers/mm/mmlib.c @@     m->nwork++; @@     (void)0;

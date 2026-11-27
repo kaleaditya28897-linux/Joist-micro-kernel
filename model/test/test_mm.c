@@ -2138,6 +2138,50 @@ JT_TEST(mm_file_a_full_cache_gives_way_to_a_page_and_a_new_tree)
     JT_CHECK(mm_task_add(&m, TD, &d2) == MM_OK && m.nfree >= MM_TREE_RESERVE && clean());
 }
 
+/* The owner's answer (2026-11-27): a tree at its own ceiling, its cached
+ * file pages filling it, has a page by evicting its own clean cached pages,
+ * not SIGBUS. */
+JT_TEST(mm_file_a_tree_at_its_ceiling_evicts_its_own_cache)
+{
+    if (JOIST_MAX_BADGE_ACCTS < 6u) {
+        return; /* (as above: 4 files' capabilities at once) */
+    }
+    file_world();
+    more_tasks();
+    uint64_t code;
+    /* T's cached pages, read first (the oldest): never D's to evict. */
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, 0, 5) == MM_OK);
+    for (uint64_t p = 0; p < 6; p++) {
+        JT_REQUIRE(fault_f(t, 0x400 + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    }
+    static const unsigned files[4] = {0, 1, 2, 4};
+    for (unsigned i = 0; i < 4; i++) {
+        JT_REQUIRE(mapf(d, 0x800 + 0x10u * i, 6, 0, 0, files[i]) == MM_OK);
+    }
+    JT_REQUIRE(mm_map_anon(&m, d, 0xa00, 2, MM_W) == MM_OK);
+    /* Its ceiling, not the pool, binds: 12 pages past its tables. */
+    const struct mm_tree *g = &m.tree[m.task[d].tree];
+    JT_REQUIRE(mm_set_limit(&m, d, 0, g->tables + 12u, MM_MAX_TASKS) == MM_OK);
+    uint64_t evicted0 = m.evicted;
+    for (unsigned i = 0; i < 4; i++) {
+        for (uint64_t p = 0; p < 6; p++) {
+            JT_CHECK(fault_f(d, 0x800 + 0x10u * i + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+            JT_CHECK(seen_in(D, 0x800 + 0x10u * i + p) != NULL &&
+                     seen_in(D, 0x800 + 0x10u * i + p)[3] == pattern(files[i], p, 3));
+            JT_CHECK(g->pages + g->tables <= g->ceil);
+        }
+    }
+    JT_CHECK(m.evicted >= evicted0 + 12u); /* 24 read into 12 */
+    /* An anonymous page too: one of its own cached pages gives way. */
+    for (uint64_t i = 0; i < 2; i++) {
+        JT_CHECK(fault_f(d, 0xa00 + i, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    }
+    JT_CHECK(g->pages + g->tables <= g->ceil && m.nfree > 0 && clean());
+    for (uint64_t p = 0; p < 6; p++) {
+        JT_CHECK(cached(5, p) >= 0 && pte(0x400 + p) != 0); /* T's untouched */
+    }
+}
+
 JT_TEST(mm_file_pg_sync_flush_and_return)
 {
     file_world();

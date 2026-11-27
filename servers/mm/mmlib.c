@@ -62,6 +62,7 @@ static int tree_room(const struct mm *m, uint32_t r, uint64_t n)
  * inside a walk of the tasks' maps, which eviction's scan changes), mm
  * evicts first until what it needs is free. */
 static void evict_to(struct mm *m, uint64_t target);
+static void evict_n(struct mm *m, uint32_t only, uint64_t want);
 
 /* The free pages tree r's taking n pages needs (tree_room's pool rule). */
 static uint64_t room_needed(const struct mm *m, uint32_t r, uint64_t n)
@@ -72,14 +73,21 @@ static uint64_t room_needed(const struct mm *m, uint32_t r, uint64_t n)
     return unused_all(m) - own + n;
 }
 
-/* Room for tree r's next n pages made, as far as eviction can: only where
- * the pool refuses them, not the tree's own ceiling (evicting others' pages
- * can't help that one). */
+/* Room for tree r's next n pages made, as far as eviction can. Where its
+ * own ceiling refuses them, its own clean cached pages go first (the owner,
+ * 2026-11-27: a tree reading a large file must not be refused a page by its
+ * own cache); where the pool refuses them, anyone's. */
 static void evict_for(struct mm *m, uint32_t r, uint64_t n)
 {
     const struct mm_tree *g = &m->tree[r];
-    if (n > g->ceil || g->pages + g->tables > g->ceil - n) {
+    if (n > g->ceil) {
         return;
+    }
+    if (g->pages + g->tables > g->ceil - n) {
+        evict_n(m, r + 1u, g->pages + g->tables - (g->ceil - n));
+        if (g->pages + g->tables > g->ceil - n) {
+            return; /* not enough of its own clean cached pages (yet) */
+        }
     }
     if (!tree_room(m, r, n)) {
         evict_to(m, room_needed(m, r, n));
@@ -1564,10 +1572,10 @@ static void note_add(struct mm *m, uint32_t f, uint64_t fp)
  * first. Never one in a helper's hands or being flushed, nor one whose last
  * write failed (a sync retries it). A dead server's only once unmapped
  * (kept and served while mapped: the plan's choice 6). */
-static int evictable(const struct mm *m, uint32_t p, int clean, uint64_t horizon)
+static int evictable(const struct mm *m, uint32_t p, int clean, uint64_t horizon, uint32_t only)
 {
     const struct mm_page *g = &m->pg[p];
-    if (g->file == 0 || g->state != MM_PS_CACHED || g->wberr || mark[p] || g->age > horizon) {
+    if ((only != 0 && g->tree != only) || g->file == 0 || g->state != MM_PS_CACHED || g->wberr || mark[p] || g->age > horizon) {
         return 0;
     }
     if (m->file[g->file - 1u].dead) {
@@ -1585,10 +1593,16 @@ void mm_evict(struct mm *m)
  * ones marked for write-back for the rest. */
 static void evict_to(struct mm *m, uint64_t target)
 {
-    if (m->nfree >= target) {
-        return;
+    if (m->nfree < target) {
+        evict_n(m, 0, target - m->nfree);
     }
-    uint64_t want = target - m->nfree;
+}
+
+/* Evict `want` cached pages, oldest clean first, the rest marked for
+ * write-back; of every tree's (only 0) or only those charged to the tree
+ * `only` names (its index plus one, as a page's tree). */
+static void evict_n(struct mm *m, uint32_t only, uint64_t want)
+{
     /* Never the last pages read in: one just read for a fault stays until
      * its thread has used it. */
     uint64_t horizon = m->clock > m->fresh ? m->clock - m->fresh : 0;
@@ -1597,7 +1611,7 @@ static void evict_to(struct mm *m, uint64_t target)
     while (marked < want) {
         int64_t best = -1;
         for (uint32_t p = 0; p < m->npages; p++) {
-            if (evictable(m, p, 1, horizon) && (best < 0 || m->pg[p].age < m->pg[best].age)) {
+            if (evictable(m, p, 1, horizon, only) && (best < 0 || m->pg[p].age < m->pg[best].age)) {
                 best = p;
             }
         }
@@ -1626,12 +1640,13 @@ static void evict_to(struct mm *m, uint64_t target)
      * evicted once clean. */
     uint64_t pending = 0;
     for (uint32_t p = 0; p < m->npages; p++) {
-        pending += m->pg[p].file != 0 && (m->pg[p].wbwant || m->pg[p].state == MM_PS_WRITING);
+        pending += m->pg[p].file != 0 && (only == 0 || m->pg[p].tree == only) &&
+                   (m->pg[p].wbwant || m->pg[p].state == MM_PS_WRITING);
     }
     while (marked + pending < want) {
         int64_t best = -1;
         for (uint32_t p = 0; p < m->npages; p++) {
-            if (evictable(m, p, 0, horizon) && (best < 0 || m->pg[p].age < m->pg[best].age)) {
+            if (evictable(m, p, 0, horizon, only) && (best < 0 || m->pg[p].age < m->pg[best].age)) {
                 best = p;
             }
         }
