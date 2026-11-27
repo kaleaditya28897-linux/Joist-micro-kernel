@@ -55,6 +55,37 @@ static int tree_room(const struct mm *m, uint32_t r, uint64_t n)
     return m->nfree - n >= unused_all(m) - own;
 }
 
+/* Eviction on demand (found by pageroot, Phase 6 step 6): with the pool
+ * full of cached file pages mm keeps only mm.low free, so a new tree's
+ * reservation (0028) or a page a tree may have could be refused while clean
+ * cached pages wait to be dropped. Where a request or a fault starts (never
+ * inside a walk of the tasks' maps, which eviction's scan changes), mm
+ * evicts first until what it needs is free. */
+static void evict_to(struct mm *m, uint64_t target);
+
+/* The free pages tree r's taking n pages needs (tree_room's pool rule). */
+static uint64_t room_needed(const struct mm *m, uint32_t r, uint64_t n)
+{
+    const struct mm_tree *g = &m->tree[r];
+    uint64_t below = g->reserve > g->pages ? g->reserve - g->pages : 0;
+    uint64_t own = n < below ? n : below;
+    return unused_all(m) - own + n;
+}
+
+/* Room for tree r's next n pages made, as far as eviction can: only where
+ * the pool refuses them, not the tree's own ceiling (evicting others' pages
+ * can't help that one). */
+static void evict_for(struct mm *m, uint32_t r, uint64_t n)
+{
+    const struct mm_tree *g = &m->tree[r];
+    if (n > g->ceil || g->pages + g->tables > g->ceil - n) {
+        return;
+    }
+    if (!tree_room(m, r, n)) {
+        evict_to(m, room_needed(m, r, n));
+    }
+}
+
 /* Tree r forgotten once it has neither tasks nor pages; with no tasks, its
  * reservation is given back at once. */
 static void tree_drop(struct mm *m, uint32_t r)
@@ -452,7 +483,11 @@ int mm_task_add(struct mm *m, uint32_t slot, uint32_t *t)
     while (r < MM_MAX_TASKS && m->tree[r].live) {
         r++;
     }
-    /* Admission (0028): its reservation must fit beside the others'. */
+    /* Admission (0028): its reservation must fit beside the others' (clean
+     * cached pages evicted to make it). */
+    if (r < MM_MAX_TASKS && m->nfree < unused_all(m) + MM_TREE_RESERVE) {
+        evict_to(m, unused_all(m) + MM_TREE_RESERVE);
+    }
     if (r == MM_MAX_TASKS || m->nfree < unused_all(m) + MM_TREE_RESERVE) {
         return MM_E_NOMEM;
     }
@@ -992,6 +1027,7 @@ int mm_region_grow(struct mm *m, uint32_t t, uint32_t tslot, uint64_t n, uint32_
     if (n == 0 || n > MM_PAGES) {
         return MM_E_RANGE;
     }
+    evict_for(m, m->task[t].tree, n);
     struct mm_kregion *r = &m->kreg[i];
     struct mm_task *tk = &m->task[t];
     if (r->next == MM_REGION_EXTENTS || n > MM_TASK_PAGES - tk->nmap - tk->rpages ||
@@ -1348,10 +1384,13 @@ int mm_share(struct mm *m, uint32_t t, uint64_t va, uint64_t n, uint32_t o, uint
  * pool page) while the fault waits; a MAP_PRIVATE write copies it (the copy
  * anonymous, its tree's); a MAP_SHARED write first makes it dirty (PG_UNLOCK
  * by a helper), and it goes back to the file at a sync, a flush or an
- * eviction (PG_WRITE). At most one helper is busy on one server (the
- * endpoint identity of the files' capabilities: Part A), the oldest
- * takeable work first, so a hung server holds one helper and its own
- * files' work. */
+ * eviction (PG_WRITE). The helper rule (0033, as amended 2026-11-24): at
+ * most one helper busy on one file, and at most MM_SERVER_HELPERS (3 of the
+ * 4) on one server (the endpoint identity of the files' capabilities: Part
+ * A), the oldest takeable work first. A page-in whose server faults on
+ * another of its own files (ext2fs through its disk image) then goes on, a
+ * hung file holds one helper and stalls only its own work, and a hostile
+ * server never holds every helper. */
 
 static void answer(struct mm *m, uint32_t token, unsigned kind, uint64_t value)
 {
@@ -1514,6 +1553,7 @@ static void note_add(struct mm *m, uint32_t f, uint64_t fp)
     for (uint32_t i = 0; i < MM_NOTES; i++) {
         if (m->note[i].file == 0) {
             m->note[i] = (struct mm_note){.file = f + 1u, .page = fp};
+            m->own_work = 1; /* a notice to send */
             return;
         }
     }
@@ -1538,10 +1578,17 @@ static int evictable(const struct mm *m, uint32_t p, int clean, uint64_t horizon
 
 void mm_evict(struct mm *m)
 {
-    if (m->nfree >= m->low) {
+    evict_to(m, m->low);
+}
+
+/* Evict until `target` pages are free, as far as clean pages allow; dirty
+ * ones marked for write-back for the rest. */
+static void evict_to(struct mm *m, uint64_t target)
+{
+    if (m->nfree >= target) {
         return;
     }
-    uint64_t want = m->low - m->nfree;
+    uint64_t want = target - m->nfree;
     /* Never the last pages read in: one just read for a fault stays until
      * its thread has used it. */
     uint64_t horizon = m->clock > m->fresh ? m->clock - m->fresh : 0;
@@ -1592,6 +1639,7 @@ void mm_evict(struct mm *m)
             break;
         }
         m->pg[best].wbwant = 1;
+        m->own_work = 1; /* a helper's to take */
         pending++;
     }
 }
@@ -1618,11 +1666,13 @@ static int queue_add(struct mm *m, const struct mm_work *w)
     }
     m->work[at] = *w;
     m->work[at].seq = ++m->seq;
+    m->nwork++;
     return at;
 }
 
 static void work_free(struct mm *m, uint32_t i)
 {
+    m->nwork -= m->work[i].kind != MM_WK_NONE;
     memset(&m->work[i], 0, sizeof m->work[i]);
 }
 
@@ -1641,15 +1691,22 @@ static int work_file(const struct mm *m, const struct mm_work *w)
     return w->kind == MM_WK_FAULT ? fault_file(m, w->task, w->va) : (int)w->file;
 }
 
-/* Whether a helper is busy on the server of file f. */
-static int server_busy(const struct mm *m, uint32_t f)
+/* Whether the helper rule keeps a call on file f from being made now: a
+ * helper busy on f itself, or MM_SERVER_HELPERS busy on f's server. */
+static int helper_barred(const struct mm *m, uint32_t f)
 {
+    unsigned on_server = 0;
     for (unsigned h = 0; h < MM_HELPERS; h++) {
-        if (m->helper[h].busy && m->file[m->helper[h].job.file].ident == m->file[f].ident) {
-            return 1;
+        const struct mm_helper *hp = &m->helper[h];
+        if (!hp->busy) {
+            continue;
         }
+        if (hp->job.file == f) {
+            return 1; /* one a file */
+        }
+        on_server += m->file[hp->job.file].ident == m->file[f].ident;
     }
-    return 0;
+    return on_server >= MM_SERVER_HELPERS; /* at most 3 of the 4 a server */
 }
 
 /* Whether file f is in use: a region maps it, an entry or a helper names
@@ -1854,6 +1911,9 @@ int mm_fault_at(struct mm *m, uint32_t t, uint64_t va, unsigned access, uint32_t
     uint64_t fp = 0;
     uint32_t p = 0;
     *code = 0;
+    if (task_ok(m, t)) {
+        evict_for(m, m->task[t].tree, 1); /* (a page it may have, not one the cache holds) */
+    }
     int r = fault_core(m, t, va, access, code, &f, &fp, &p);
     if (r == FC_READ || r == FC_UNLOCK || r == FC_WAIT) {
         struct mm_work w = {.kind = MM_WK_FAULT, .task = t, .va = va, .access = access, .token = token};
@@ -2315,11 +2375,12 @@ static void work_settle(struct mm *m, uint32_t i)
 
 int mm_helper_take(struct mm *m, unsigned h, struct mm_job *job)
 {
-    if (h >= MM_HELPERS || m->helper[h].busy) {
+    if (h >= MM_HELPERS || m->helper[h].busy || (m->nwork == 0 && !m->own_work)) {
         return 0;
     }
-    /* The oldest entry whose server has no helper busy: each tried once a
-     * round, a round again whenever one finishes without a call. */
+    /* The oldest entry the helper rule allows (no helper on its file, fewer
+     * than MM_SERVER_HELPERS on its server): each tried once a round, a
+     * round again whenever one finishes without a call. */
     static uint8_t tried[MM_WORK];
     memset(tried, 0, sizeof tried);
     for (;;) {
@@ -2330,7 +2391,7 @@ int mm_helper_take(struct mm *m, unsigned h, struct mm_job *job)
                 continue;
             }
             int f = work_file(m, w);
-            if (f >= 0 && server_busy(m, (uint32_t)f)) {
+            if (f >= 0 && helper_barred(m, (uint32_t)f)) {
                 continue;
             }
             if (best < 0 || w->seq < m->work[best].seq) {
@@ -2352,11 +2413,12 @@ int mm_helper_take(struct mm *m, unsigned h, struct mm_job *job)
     }
     /* mm's own: a write-back eviction asked for, the oldest first ... */
     int64_t best = -1;
+    int own = 0; /* any of mm's own left, barred or not */
     for (uint32_t p = 0; p < m->npages; p++) {
         const struct mm_page *g = &m->pg[p];
-        if (g->file != 0 && g->wbwant && g->state == MM_PS_CACHED && g->dirty &&
-            !m->file[g->file - 1u].dead && !server_busy(m, g->file - 1u) &&
-            (best < 0 || g->age < m->pg[best].age)) {
+        int want = g->file != 0 && g->wbwant && g->state == MM_PS_CACHED && g->dirty && !m->file[g->file - 1u].dead;
+        own |= want;
+        if (want && !helper_barred(m, g->file - 1u) && (best < 0 || g->age < m->pg[best].age)) {
             best = p;
         }
     }
@@ -2372,7 +2434,8 @@ int mm_helper_take(struct mm *m, unsigned h, struct mm_job *job)
     /* ... then a PG_EVICTED notice. */
     for (uint32_t i = 0; i < MM_NOTES; i++) {
         const struct mm_note *n = &m->note[i];
-        if (n->file == 0 || server_busy(m, n->file - 1u)) {
+        own |= n->file != 0;
+        if (n->file == 0 || helper_barred(m, n->file - 1u)) {
             continue;
         }
         uint32_t f = n->file - 1u;
@@ -2381,6 +2444,7 @@ int mm_helper_take(struct mm *m, unsigned h, struct mm_job *job)
         m->note[i] = (struct mm_note){0};
         return 1;
     }
+    m->own_work = (uint8_t)own;
     return 0;
 }
 
@@ -2509,6 +2573,7 @@ void mm_helper_done(struct mm *m, unsigned h, const struct mm_jobres *res)
     if (st == MM_PR_DEAD) {
         mm_server_gone(m, fl->ident);
     }
+    m->own_work = 1; /* (a write-back that failed wants another, and the rule has room now) */
     files_tidy(m);
     mm_evict(m);
 }
@@ -2579,11 +2644,16 @@ static unsigned check_files(const struct mm *m, char *msg, unsigned msglen, unsi
             continue;
         }
         busy_on[h] = hp->job.file;
+        unsigned same_server = 1;
         for (unsigned o = 0; o < h; o++) {
-            if (busy_on[o] < MM_FILES && m->file[busy_on[o]].ident == m->file[hp->job.file].ident) {
-                FAULT("mm: helpers %u and %u both busy on server 0x%llx", o, h,
-                      (unsigned long long)m->file[hp->job.file].ident);
+            if (busy_on[o] == hp->job.file) {
+                FAULT("mm: helpers %u and %u both busy on file %u", o, h, hp->job.file);
             }
+            same_server += busy_on[o] < MM_FILES && m->file[busy_on[o]].ident == m->file[hp->job.file].ident;
+        }
+        if (same_server > MM_SERVER_HELPERS) {
+            FAULT("mm: %u helpers busy on server 0x%llx (at most %u)", same_server,
+                  (unsigned long long)m->file[hp->job.file].ident, (unsigned)MM_SERVER_HELPERS);
         }
         if (hp->work != 0 && (m->work[hp->work - 1u].kind == MM_WK_NONE || m->work[hp->work - 1u].busy != h + 1u)) {
             FAULT("mm: helper %u's entry %u isn't marked its", h, hp->work - 1u);
@@ -2675,10 +2745,27 @@ static unsigned check_files(const struct mm *m, char *msg, unsigned msglen, unsi
     if (threads > MM_FAULTERS) {
         FAULT("mm: %u entries threads wait on, past MM_FAULTERS", threads);
     }
+    /* mm_helper_take's fast way out: the count of entries, and own_work set
+     * whenever a write-back eviction wants or a notice waits. */
+    unsigned used = 0, own = 0;
+    for (uint32_t i = 0; i < MM_WORK; i++) {
+        used += m->work[i].kind != MM_WK_NONE;
+    }
+    if (used != m->nwork) {
+        FAULT("mm: %u entries in use, counted %u", used, m->nwork);
+    }
+    for (uint32_t p = 0; p < m->npages; p++) {
+        const struct mm_page *g = &m->pg[p];
+        own += g->file != 0 && g->wbwant && g->state == MM_PS_CACHED && g->dirty && !m->file[g->file - 1u].dead;
+    }
     for (uint32_t i = 0; i < MM_NOTES; i++) {
+        own += m->note[i].file != 0;
         if (m->note[i].file != 0 && !file_ok(m, m->note[i].file - 1u)) {
             FAULT("mm: notice %u names file %u, not one mm has", i, m->note[i].file);
         }
+    }
+    if (own != 0 && !m->own_work) {
+        FAULT("mm: %u write-backs or notices wait, own_work clear", own);
     }
     return bad - before;
 }

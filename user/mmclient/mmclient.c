@@ -1193,10 +1193,335 @@ static uint64_t steady(struct work *w)
     return 0;
 }
 
+/* ---- files (0033; Phase 6 step 6: pageroot) ----
+ *
+ * Built only with MMC_FILES (pageroot's build): mmroot loads this program
+ * as some 25 tasks, each costing the root its image's pages for good, and
+ * these roles' 6 KB were enough to run the root out of memory (2026-11-26). */
+#ifdef MMC_FILES
+
+#define CHILD_LO 0x400000ull
+static const unsigned fw_words[3] = {0, 257, 511};
+
+/* Which of the task's threads this is: by its stack (work.h, FW_STACK_STEP). */
+static unsigned fw_me(void)
+{
+    uint64_t here = 0;
+    return (unsigned)((CHILD_LO - (uint64_t)(uintptr_t)&here) / FW_STACK_STEP);
+}
+
+static void fw_add(struct work *w, unsigned i, uint64_t n)
+{
+    __atomic_fetch_add(&MMC_W(w, i), n, __ATOMIC_RELAXED);
+}
+
+/* MM_REQ_MAP_FILE of the pager capability in FW_CAP_SLOT. */
+static uint64_t fw_map(uint64_t va, uint64_t pages, uint64_t fpage, unsigned perms)
+{
+    struct j_msg m = {.r = {MM_REQ_MAP_FILE, va / J_PAGE, MM_MAP_FILE_ARG(pages, perms), fpage},
+                      .caps = J_CAPS1(FW_CAP_SLOT, J_R_SEND)};
+    uint64_t e = j_call(MM_SLOT, &m, J_FOREVER);
+    return e != J_OK ? 0x100u + e : m.r[0];
+}
+
+/* What the pager holds at word wd of file page p (PGD_REQ_PEEK). */
+static uint64_t fw_peek(uint64_t p, uint64_t wd)
+{
+    struct j_msg m = {.r = {PGD_REQ_PEEK, p, wd, 0}};
+    return j_call(FW_CAP_SLOT, &m, J_FOREVER) == J_OK && m.r[0] == MM_PGR_OK ? m.r[1] : ~0ull;
+}
+
+static volatile uint64_t *fw_at(uint64_t va, uint64_t p, unsigned wd)
+{
+    return (volatile uint64_t *)(uintptr_t)(va + p * J_PAGE + wd * 8u);
+}
+
+/* A word read: its value checked against want (a passed access counted). */
+static void fw_check(struct work *w, uint64_t v, uint64_t want, uint64_t *ok, uint64_t *bad,
+                     uint64_t *passed)
+{
+    if (FW_IS_MARK(v)) {
+        (*passed)++;
+    } else if (v == want) {
+        (*ok)++;
+    } else {
+        if ((*bad)++ == 0 && MMC_W(w, FW_FIRST_BAD) == 0) {
+            MMC_W(w, FW_FIRST_BAD) = want;
+            MMC_W(w, FW_FIRST_VAL) = v;
+        }
+    }
+}
+
+/* Thread 0 has mapped what the role needs (FW_GO 1; 2 if it failed); then
+ * every thread works, and thread 0 waits for the others. */
+static int fw_go(struct work *w, unsigned me)
+{
+    while (MMC_W(w, FW_GO) == 0 && me != 0) {
+        (void)j_sys4(J_SYS_YIELD, 0, 0, 0, 0); /* (only while thread 0 maps) */
+    }
+    return MMC_W(w, FW_GO) == 1;
+}
+
+/* A millisecond's sleep, on an endpoint nobody calls (thread 0 makes it
+ * before FW_GO): not a yield loop, which on several CPUs keeps the
+ * kernel's lock busy for the threads that work. */
+static void fw_nap(void)
+{
+    struct j_msg m = {0};
+    (void)j_recv(FW_NOBODY_SLOT, &m, J_MS);
+}
+
+static void fw_wait_all(struct work *w)
+{
+    fw_add(w, FW_DONE, 1);
+    while (MMC_W(w, FW_DONE) < MMC_W(w, FW_THREADS)) {
+        fw_nap();
+    }
+}
+
+static uint64_t fw_read(struct work *w, unsigned me)
+{
+    uint64_t va = MMC_W(w, FW_VA), n = MMC_W(w, FW_PAGES), fp = MMC_W(w, FW_FPAGE);
+    uint64_t sid = MMC_W(w, FW_SID), f = MMC_W(w, FW_FILE), t = MMC_W(w, FW_THREADS);
+    if (me == 0) {
+        (void)j_obj_create(J_ENDPOINT, FW_NOBODY_SLOT);
+        MMC_W(w, FW_GO) = fw_map(va, n, fp, 0) == MM_OK ? 1u : 2u;
+    }
+    if (!fw_go(w, me)) {
+        fw_wait_all(w);
+        return 1;
+    }
+    uint64_t ok = 0, bad = 0, passed = 0;
+    for (uint64_t r = 0; r < MMC_W(w, FW_ROUNDS); r++) {
+        for (uint64_t k = 0; k < n; k++) {
+            uint64_t p = (k + me * n / t) % n;
+            for (unsigned i = 0; i < 3; i++) {
+                uint64_t v = mmc_load((uint64_t)(uintptr_t)fw_at(va, p, fw_words[i]));
+                fw_check(w, v, PGD_VAL(sid, f, fp + p, fw_words[i]), &ok, &bad, &passed);
+            }
+        }
+    }
+    fw_add(w, FW_OK, ok);
+    fw_add(w, FW_BAD, bad);
+    fw_add(w, FW_PASSED, passed);
+    fw_wait_all(w);
+    return MMC_W(w, FW_BAD) != 0 ? 2 : 0;
+}
+
+static uint64_t fw_shared(struct work *w, unsigned me)
+{
+    uint64_t va = MMC_W(w, FW_VA), n = MMC_W(w, FW_PAGES), fp = MMC_W(w, FW_FPAGE);
+    uint64_t sid = MMC_W(w, FW_SID), f = MMC_W(w, FW_FILE), t = MMC_W(w, FW_THREADS);
+    uint64_t rounds = MMC_W(w, FW_ROUNDS);
+    if (me == 0) {
+        (void)j_obj_create(J_ENDPOINT, FW_NOBODY_SLOT);
+        MMC_W(w, FW_GO) = fw_map(va, n, fp, MM_W | MM_SHARED) == MM_OK ? 1u : 2u;
+    }
+    if (!fw_go(w, me)) {
+        fw_wait_all(w);
+        return 1;
+    }
+    uint64_t ok = 0, bad = 0, passed = 0;
+    for (uint64_t r = 0; r < rounds; r++) {
+        for (uint64_t k = 0; k < n; k++) {
+            uint64_t p = (k + me * n / t) % n;
+            passed += FW_IS_MARK(mmc_store((uint64_t)(uintptr_t)fw_at(va, p, 8u + me), FW_TAG(r, me, p)));
+            if (p == 0) {
+                passed += FW_IS_MARK(mmc_store((uint64_t)(uintptr_t)fw_at(va, 0, 0), FW_TAG(r, me, 0)));
+            }
+        }
+    }
+    for (uint64_t p = 0; p < n; p++) {
+        fw_check(w, mmc_load((uint64_t)(uintptr_t)fw_at(va, p, 8u + me)), FW_TAG(rounds - 1u, me, p), &ok, &bad,
+                 &passed);
+    }
+    fw_add(w, FW_OK, ok);
+    fw_add(w, FW_BAD, bad);
+    fw_add(w, FW_PASSED, passed);
+    fw_wait_all(w);
+    if (me != 0) {
+        return 0;
+    }
+    /* Thread 0: written back, at the pager, and through other mappings. */
+    if (req(MM_REQ_SYNC, va / J_PAGE, n, 0) != MM_OK) {
+        return 10;
+    }
+    fw_add(w, FW_SYNCS, 1);
+    uint64_t last0 = mmc_load((uint64_t)(uintptr_t)fw_at(va, 0, 0));
+    int one_of = 0;
+    for (uint64_t i = 0; i < t; i++) {
+        one_of |= last0 == FW_TAG(rounds - 1u, i, 0);
+    }
+    if (!one_of) {
+        return 11; /* page 0's word 0: some thread's last */
+    }
+    for (uint64_t p = 0; p < n; p++) {
+        for (uint64_t i = 0; i < t; i++) {
+            if (fw_peek(fp + p, 8u + i) != FW_TAG(rounds - 1u, i, p)) {
+                MMC_W(w, FW_FIRST_BAD) = p;
+                return 12; /* not at the pager */
+            }
+        }
+        if (fw_peek(fp + p, 300) != PGD_VAL(sid, f, fp + p, 300)) {
+            return 13;
+        }
+    }
+    if (fw_peek(fp, 0) != last0) {
+        return 14;
+    }
+    uint64_t va2 = MMC_W(w, FW_VA2), va3 = MMC_W(w, FW_VA3);
+    if (fw_map(va2, n, fp, 0) != MM_OK || fw_map(va3, n, fp, MM_W) != MM_OK) {
+        return 15;
+    }
+    for (uint64_t p = 0; p < n; p++) {
+        for (uint64_t i = 0; i < t; i++) {
+            if (mmc_load((uint64_t)(uintptr_t)fw_at(va2, p, 8u + (unsigned)i)) != FW_TAG(rounds - 1u, i, p)) {
+                return 16; /* a second mapping sees what the first wrote */
+            }
+        }
+    }
+    /* A private write reaches neither the file nor the shared mapping. */
+    uint64_t x = 0x7e57000000000000ull | 300u;
+    if (FW_IS_MARK(mmc_store((uint64_t)(uintptr_t)fw_at(va3, 1, 300), x)) ||
+        mmc_load((uint64_t)(uintptr_t)fw_at(va3, 1, 300)) != x) {
+        return 17;
+    }
+    if (req(MM_REQ_SYNC, va / J_PAGE, n, 0) != MM_OK || req(MM_REQ_SYNC, va3 / J_PAGE, n, 0) != MM_OK) {
+        return 18;
+    }
+    if (fw_peek(fp + 1u, 300) != PGD_VAL(sid, f, fp + 1u, 300) ||
+        mmc_load((uint64_t)(uintptr_t)fw_at(va, 1, 300)) != PGD_VAL(sid, f, fp + 1u, 300) ||
+        mmc_load((uint64_t)(uintptr_t)fw_at(va2, 1, 300)) != PGD_VAL(sid, f, fp + 1u, 300)) {
+        return 19;
+    }
+    return MMC_W(w, FW_BAD) != 0 ? 2 : 0;
+}
+
+static uint64_t fw_probe(struct work *w)
+{
+    uint64_t va = MMC_W(w, FW_VA), va2 = MMC_W(w, FW_VA2), n = MMC_W(w, FW_PAGES), fp = MMC_W(w, FW_FPAGE);
+    if (fw_map(va, n, fp, 0) != MM_OK || fw_map(va2, n, fp, 0) != MM_OK) {
+        return 1;
+    }
+    for (uint64_t p = 0; p < MMC_W(w, FW_PRE) && p < n; p++) {
+        MMC_W(w, FW_RES + p) = mmc_load((uint64_t)(uintptr_t)fw_at(va, p, 0));
+    }
+    (void)j_obj_create(J_ENDPOINT, FW_NOBODY_SLOT);
+    w->aux = 1;
+    while (MMC_W(w, FW_WAIT) != 0 && w->aux != 2) {
+        fw_nap();
+    }
+    for (uint64_t p = 0; p < n; p++) {
+        MMC_W(w, FW_RES + p) = mmc_load((uint64_t)(uintptr_t)fw_at(va2, p, 0));
+    }
+    return 0;
+}
+
+static uint64_t fb_s[FB_N];
+
+/* Samples sorted, their median, fastest, 10th and 90th percentile and
+ * slowest in FB_STATS words from FW_RES + FB_STATS * kind. */
+static void fb_put(struct work *w, unsigned kind)
+{
+    for (unsigned i = 1; i < FB_N; i++) {
+        uint64_t x = fb_s[i];
+        unsigned j = i;
+        for (; j > 0 && fb_s[j - 1u] > x; j--) {
+            fb_s[j] = fb_s[j - 1u];
+        }
+        fb_s[j] = x;
+    }
+    unsigned at = FW_RES + FB_STATS * kind;
+    MMC_W(w, at + FB_MEDIAN) = fb_s[FB_N / 2u];
+    MMC_W(w, at + FB_MIN) = fb_s[0];
+    MMC_W(w, at + FB_P10) = fb_s[FB_N / 10u];
+    MMC_W(w, at + FB_P90) = fb_s[FB_N - 1u - FB_N / 10u];
+    MMC_W(w, at + FB_MAX) = fb_s[FB_N - 1u];
+}
+
+static uint64_t fw_map_cap(uint64_t cap, uint64_t va, uint64_t pages, uint64_t fpage, unsigned perms)
+{
+    struct j_msg m = {.r = {MM_REQ_MAP_FILE, va / J_PAGE, MM_MAP_FILE_ARG(pages, perms), fpage},
+                      .caps = J_CAPS1(cap, J_R_SEND)};
+    uint64_t e = j_call(MM_SLOT, &m, J_FOREVER);
+    return e != J_OK ? 0x100u + e : m.r[0];
+}
+
+static uint64_t fw_bench(struct work *w)
+{
+    uint64_t x1 = MMC_W(w, FW_VA), x2 = MMC_W(w, FW_VA2), y = MMC_W(w, FW_VA3);
+    uint64_t z = MMC_VA + 0x3000000ull, buf = MMC_VA + 0x4000000ull;
+    if (fw_map_cap(FW_CAP_SLOT, x1, FB_N, 0, 0) != MM_OK || fw_map_cap(FW_CAP_SLOT, x2, FB_N, 0, 0) != MM_OK ||
+        fw_map_cap(FW_CAP_SLOT + 1u, y, FB_N, 0, 0) != MM_OK || req(MM_REQ_MAP_ANON, z / J_PAGE, FB_N, MM_W) != MM_OK ||
+        req(MM_REQ_MAP_ANON, buf / J_PAGE, 1, MM_W) != MM_OK) {
+        return 1;
+    }
+    *(volatile uint64_t *)(uintptr_t)buf = 0;
+    if (j_ipc_buffer((void *)(uintptr_t)buf) != J_OK) {
+        return 2;
+    }
+    for (uint64_t i = 0; i < FB_N; i++) {
+        (void)mmc_load(x1 + i * J_PAGE); /* cached now */
+    }
+    uint64_t bad = 0;
+    for (uint64_t i = 0; i < FB_N; i++) {
+        uint64_t t0 = work_tsc();
+        uint64_t v = mmc_load(x2 + i * J_PAGE);
+        fb_s[i] = work_tsc() - t0;
+        bad += v != PGD_VAL(MMC_W(w, FW_SID), MMC_W(w, FW_FILE), i, 0u);
+    }
+    fb_put(w, FB_CACHED);
+    for (uint64_t i = 0; i < FB_N; i++) {
+        uint64_t t0 = work_tsc();
+        uint64_t v = mmc_load(y + i * J_PAGE);
+        fb_s[i] = work_tsc() - t0;
+        bad += v != PGD_VAL(MMC_W(w, FW_SID), MMC_W(w, FW_FILE) + 1u, i, 0u);
+    }
+    fb_put(w, FB_PAGER);
+    for (uint64_t i = 0; i < FB_N; i++) {
+        uint64_t t0 = work_tsc();
+        (void)mmc_store(z + i * J_PAGE, i);
+        fb_s[i] = work_tsc() - t0;
+    }
+    fb_put(w, FB_ZERO);
+    for (uint64_t i = 0; i < FB_N; i++) {
+        struct j_msg m = {.r = {MM_REQ_ID, 0, 0, 0}};
+        uint64_t t0 = work_tsc();
+        (void)j_call(MM_SLOT, &m, J_FOREVER);
+        fb_s[i] = work_tsc() - t0;
+    }
+    fb_put(w, FB_MMRT);
+    for (uint64_t i = 0; i < FB_N; i++) {
+        struct j_msg m = {.r = {MM_PG_REQ(MM_PG_READ), i, 0, 0}};
+        uint64_t t0 = work_tsc();
+        uint64_t e = j_call(FW_CAP_SLOT + 1u, &m, J_FOREVER);
+        fb_s[i] = work_tsc() - t0;
+        bad += e != J_OK || m.r[0] != MM_PGR_OK || J_WORDS(m.caps) != J_MSG_WORDS;
+    }
+    fb_put(w, FB_PGRT);
+    for (uint64_t i = 0; i < FB_N; i++) {
+        struct j_msg m = {.r = {PGD_REQ_PEEK, i, 0, 0}};
+        uint64_t t0 = work_tsc();
+        (void)j_call(FW_CAP_SLOT + 1u, &m, J_FOREVER);
+        fb_s[i] = work_tsc() - t0;
+    }
+    fb_put(w, FB_PGRT0);
+    (void)j_ipc_buffer(0);
+    return bad != 0 ? 3 : 0;
+}
+
+#endif /* MMC_FILES */
+
 void _start(void)
 {
     struct work *w = (struct work *)(uintptr_t)WORK_VA;
+#ifdef MMC_FILES
+    if (fw_me() == 0) {
+        w->count = 1;
+    }
+#else
     w->count = 1;
+#endif
     switch (w->role) {
     case MMC_BASIC:
         w->arg = basic();
@@ -1260,6 +1585,24 @@ void _start(void)
     case MMC_BENCH:
         w->aux = bench(w);
         break;
+#ifdef MMC_FILES
+    case MMC_FREAD:
+    case MMC_FSHARED: {
+        unsigned me = fw_me();
+        uint64_t r = w->role == MMC_FREAD ? fw_read(w, me) : fw_shared(w, me);
+        if (me != 0) {
+            j_exit(0); /* thread 0 says how it went */
+        }
+        w->arg = r;
+        break;
+    }
+    case MMC_FPROBE:
+        w->arg = fw_probe(w);
+        break;
+    case MMC_FBENCH:
+        w->arg = fw_bench(w);
+        break;
+#endif
     default:
         w->arg = 99;
         break;

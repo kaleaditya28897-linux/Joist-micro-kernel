@@ -71,6 +71,12 @@
 #ifndef MM_HELPERS
 #define MM_HELPERS 4u
 #endif
+/* The helper rule (0033, amended 2026-11-24): one helper busy a file, at
+ * most this many a server, so one server never holds every helper. */
+#ifndef MM_SERVER_HELPERS
+#define MM_SERVER_HELPERS (MM_HELPERS - 1u)
+#endif
+_Static_assert(MM_SERVER_HELPERS >= 1u && MM_SERVER_HELPERS < MM_HELPERS, "a server never holds every helper");
 #ifndef MM_NOTES
 #define MM_NOTES 64u
 #endif
@@ -350,6 +356,11 @@ struct mm {
     struct mm_helper helper[MM_HELPERS];
     struct mm_note note[MM_NOTES];
     uint64_t seq;       /* the queue's clock */
+    uint32_t nwork;     /* entries of the queue in use */
+    uint8_t own_work;   /* a write-back eviction wants, or a PG_EVICTED notice, may be
+                         * waiting: 0 only when neither is (mm_helper_take's fast way
+                         * out with nothing to do: mm offers its idle helpers work
+                         * after every message) */
     uint64_t clock;     /* the cache's clock (mm_page.age) */
     uint32_t fresh;     /* the pages read in last that eviction leaves (MM_FRESH): a thread
                          * whose fault waited for one gets to use it (no livelock) */
@@ -462,7 +473,9 @@ int mm_pg_size(struct mm *m, uint32_t f, uint64_t bytes);
 void mm_server_gone(struct mm *m, uint64_t ident);
 
 /* Helper h: take a call to make (1, *job filled) or none (0); and its
- * outcome. Between the two, mm's records may change (other requests and
+ * outcome. The call taken is the oldest work whose file has no helper busy
+ * and whose server has fewer than MM_SERVER_HELPERS, then mm's own
+ * (eviction's write-backs, PG_EVICTED notices) under the same rule. Between the two, mm's records may change (other requests and
  * faults go on); the pool page a READ or WRITE names is the helper's. */
 int mm_helper_take(struct mm *m, unsigned h, struct mm_job *job);
 void mm_helper_done(struct mm *m, unsigned h, const struct mm_jobres *r);

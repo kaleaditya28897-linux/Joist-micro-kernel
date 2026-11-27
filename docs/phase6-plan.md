@@ -199,8 +199,8 @@ Phase 6 of §11: *Paging protocol and libpager*.
 5. ~~**File pages in `mmlib`, host side:** the page cache, private and
    shared mappings, write-back, eviction, a dead server; the refinement
    test with files; mutations.~~ Done 2026-11-22 (*Progress*).
-6. **`mm` on Joist with helpers;** the synthetic pager and the stress
-   test.
+6. ~~**`mm` on Joist with helpers;** the synthetic pager and the stress
+   test.~~ Done 2026-11-26 (*Progress*).
 7. **libpager on Joist,** and glibc's `mmap` of a file.
 8. **libpager's test translator.**
 9. **Exit:** the exit run, the measurements, the record.
@@ -670,3 +670,131 @@ faults into another of the same server's pager objects goes on (ext2fs
 reads its disk image through a mapping); `mmlib`'s rule and its host tests
 and mutations change with it, and the stress test adds a pager whose
 page-in faults on a second object of its own.
+
+### Step 6: `mm` on Joist with helpers; the synthetic pager and the stress test (2026-11-26, by a P53 hand-off, `/srv/joist/handoff/p6-step6`)
+
+Step 6's design (accepted 2026-11-24) built, item by item; the choices
+inside it are the implementation's, so *(changeable)*.
+
+- **The helper rule** (0033's amendment), host first: `mmlib`'s
+  `helper_barred` (one busy a file, at most `MM_SERVER_HELPERS` = 3 of the
+  4 a server; for queued work, eviction's write-backs and PG_EVICTED
+  notices alike), the oldest eligible work first; `mm_check` holds both
+  bounds. Host tests: a nested page-in through a second file of the same
+  server goes on (ext2fs's shape), a hostile server holds at most 3 (the
+  fourth helper serves another server's newer fault), a hung file stalls
+  only its own file, the oldest eligible first; the refinement test checks
+  the rule after every take from its own view and has a floor of calls
+  taken beside another on one server (199; the old rule makes it 0).
+  Mutations: two helpers on one file, a fourth on one server, the old rule
+  (fails the nested test), the newest first: caught. Proposed wording for
+  0033's *Verification*: "helpers: never two busy on one file nor more than
+  3 of the 4 on one server; a page-in that faults on another file of the
+  same server goes on; a hung file stalling only its own file's work", and
+  among the mutations "two helpers on one file, a fourth on one server, the
+  old one-a-server rule (the nested case deadlocks)".
+- **`mm.c`:** at MM_REQ_INIT 4 helper threads (`thread_spawn` on
+  MM_S_SELF, a 16 KiB stack and an IPC buffer page each in mm's image, a
+  context each at the fallback's priority, `MM_FALLBACK_PRIO` 200, 2 ms in
+  10 ms, no priority inheritance). A helper calls mm's endpoint with its
+  badge, its last call's outcome in and its next out; the main loop runs
+  `mm_helper_done`/`mm_helper_take`, and saves an idle helper's reply until
+  there is work, so one thread touches the records. A READ or WRITE points
+  the helper's IPC buffer at the pool page (call 72). Waiting faults and
+  requests are saved in a pool of MM_WORK + 4 reply objects (MM_S_REPLY,
+  two leaves), the token an object's index plus one; E_PEER is "answered
+  into nothing". MM_REQ_MAP_FILE (the pager capability in the message, in
+  a slot of MM_S_FILE, 128 slots, its identity by `cap_read`), MM_REQ_SYNC;
+  a server's MM_REQ_PG_SYNC/FLUSH/SIZE on a capability badged
+  MM_FILE_BADGE(file, generation) (bit 56; the generation counts PG_HELLOs
+  at the index, so an earlier file's capability can't act on a later one).
+  The wire format of mm's requests to a pager (MM_PG_REQ, MM_PGR_*) is in
+  `mm_proto.h`. A server's death: a dead-name notice (call 65; a bit a
+  server, read whenever the loop holds no reply, since the kernel's Wait
+  refuses while it does) or a helper's E_PEER/E_GONE, either
+  `mm_server_gone`. Write permission: a badge bit, MM_PAGER_W *(the
+  owner's question 1)*. MM_REQ_FILE_STATUS (root) counts evictions, lost
+  dirty pages, deaths seen, write-back errors. Every new record against
+  0029: the saved replies, tokens, helpers' state, badge generations and
+  dead-name registrations are not restartable (a restart fails the waiting
+  faults as it fails a request in hand, makes the helpers again and
+  registers again; the servers' capabilities to mm wait for their files'
+  next PG_HELLO); the reply objects, helpers' threads and contexts are made
+  again at INIT; the file table and cache are step 5's.
+- **The root's donation** (`HOST_MM_DONATION`) grows by MM_HELPER_QUOTA =
+  196 reply objects + 4 threads + 4 contexts + 3 leaves + 1 notification =
+  **208 units** (592 -> 800 at the user programs' 16 tasks); mm's image by
+  80 KiB of stacks and buffers (`mm.elf` text 50 -> 56 KB, bss 373 -> 458
+  KB).
+- **`user/pagerd`** (new): 0033's requests from four threads, eight files,
+  pages PGD_VAL(id, file, page, word), writes kept, PGD_REQ_PEEK for
+  clients; fault injection from its work page (a delay a read, an error at
+  a page, sizes, death at the Nth request with one in hand, a hang); a
+  recursive mode (a read of one file reads another of its own through its
+  own mapping from mm); the root's requests to mm made on the capability
+  PG_HELLO brought.
+- **`user/pageroot`** (new) and `mmclient`'s file roles (MMC_FREAD,
+  MMC_FSHARED, MMC_FPROBE, MMC_FBENCH; every file access resumable by the
+  root as exception handler): private reads by 4 threads; shared writes by
+  4 (their own words and one all write), msync, checked at the pager and
+  through a second mapping, a private mapping's write reaching neither; an
+  injected error (BUS_OBJERR), the end of a file (BUS_ADRERR), PG_SIZE,
+  PG_SYNC, PG_FLUSH; two 200-page files and a shared writer at once in a
+  256-page pool, one pager slow (~2 200 pages evicted, PG_EVICTED
+  reaching the pagers); the recursive pager (32 nested page-ins, no
+  deadlock); a hung pager while the other's files are served, then killed
+  (its client's faults BUS_OBJERR); a pager killed mid-run (cached pages
+  served through a second mapping, the rest BUS_OBJERR); one dying by
+  itself mid-read. mm serves nothing and has every page back at the end.
+  `kernel/test/selftest.sh`: on 1, 2 and 4 CPUs emulated and under KVM, and
+  on the checking kernel (`chk-kvm-smp2-pageroot`, longer waits: its
+  eviction test takes 90 s there).
+- **Found and fixed:** (1) with the pool full of cached pages mm kept only
+  `mm.low` free, so a new tree's reservation (0028) and a page a tree may
+  have past its reservation were refused though clean cached pages could
+  go: mmlib now evicts on demand at admission, a fault and REGION_GROW
+  (where the pool, not the tree's ceiling, refuses; never inside a walk of
+  the maps); a host test and two mutations. (2) Each message offered every
+  idle helper work by full scans of the queue and the pool, which made a
+  request 3.8 times and a demand-zero fault 1.6 times their cost: an O(1)
+  way out in `mm_helper_take` (a count of entries and a flag for mm's own
+  work, both in `mm_check`), and the loop stops at the first idle helper
+  that gets nothing; three mutations. After: within 1-7 % of main.
+- **Measured** (KVM on joist-dev2, `docs/phase6-data/step6-mm-helpers/measurements.txt`): 1
+  CPU, 10 boots: a fault on a cached file page 3 635 cycles (1.4 us), one
+  read from the pager 18 907 (7.3 us), a demand-zero write fault 7 075; of
+  the fault from the pager, the helper's two extra IPCs ~2 910 (the job to
+  the parked helper 2 140, its outcome Call 770), the pager's own round trip
+  with the page ~4 400, the helper's two ipc_buffer calls 620. On 2 CPUs a
+  fault from the pager is ~100 us: each thread woken (the helper, the
+  pager's, the client) lands on the other, halted vCPU, ~30 us each under
+  nested KVM *(the owner's question 5)*.
+- **Runs:** `make -C model check` (P53): 355 tests in each of the six builds
+  (two new tests return at once in `small`, whose 4 badge accounts can't hold
+  their files' capabilities); `make -C model mutate` **436 of 436** (run in
+  two parts: the first was stopped at a tool's time limit after 176, all
+  caught; the other 260 run after, all caught); `make -C kernel test` 61
+  tests; `make -C kernel mutate` 64 of 64; `make -C kernel check` on
+  joist-dev2 with GLIBCTEST and HELLO: exit 0, 110 selftests (`pageroot`'s
+  seven and `mmroot`'s seven among them), 35 artifacts reproducible. A first
+  `make -C kernel check` failed every `mmroot` run: the root out of memory,
+  `mmclient`'s new roles adding 2 pages to each of its ~25 images; the file
+  roles are now built only for pageroot (`-DMMC_FILES`).
+- **The owner's answers (2026-11-27):**
+  1. *Write permission:* the badge bit `MM_PAGER_W` stays; libpager mints
+     the two capabilities in step 7.
+  2. *Dead-name notices read only when no reply is held:* accepted as is;
+     a death nothing asks about is seen late, and a helper's call sees it
+     at once. Open: a non-blocking read of a notification's word (a kernel
+     change) if late detection ever matters.
+  3. *A tree at its own ceiling of cached pages:* **fixed**: mm evicts
+     that tree's own clean cached pages before refusing it (the next
+     commit).
+  4. *Two hostile servers can hold all four helpers (3 + 1):* accepted;
+     open, a pool sized against it later.
+  5. *A fault from the pager ~100 us on 2 CPUs (nested KVM):* to be
+     measured on the bare P53 at the exit before any kernel change (wake
+     placement, 0018).
+  6. *The kernel's 64 badge accounts and 32 dead-name registrations:*
+     enough for now; open for Phase 8's servers.
+- **Not in this step:** glibc's `mmap` of a file, libpager (step 7).

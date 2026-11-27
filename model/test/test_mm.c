@@ -1369,7 +1369,7 @@ JT_TEST(mm_tables_come_back_when_the_task_goes)
  * helpers' steps are driven by the tests (helper(), drain()). */
 #define SRV0 64u
 #define FCAP 70u
-#define SIM_FILES 4u
+#define SIM_FILES 6u
 #define SIM_PAGES 16u
 static struct {
     uint8_t data[SIM_FILES][SIM_PAGES][JOIST_PAGE_SIZE];
@@ -1414,8 +1414,8 @@ static uint8_t pattern(unsigned f, uint64_t p, unsigned i)
     return (uint8_t)(f * 31u + p * 7u + i + 1u);
 }
 
-/* The world with files: servers A (files 0, 1) and B (files 2, 3), each
- * file 6 pages but file 3 (2 pages and a half). */
+/* The world with files: servers A (files 0, 1, 4, 5) and B (files 2, 3),
+ * each file 6 pages but file 3 (2 pages and a half). */
 static void file_world(void)
 {
     setup();
@@ -1423,7 +1423,7 @@ static void file_world(void)
     nans = 0;
     next_token = 1;
     for (unsigned f = 0; f < SIM_FILES; f++) {
-        sim.server[f] = f / 2u;
+        sim.server[f] = f < 4u ? f / 2u : 0u; /* files 4 and 5: server A too */
         sim.size[f] = f == 3 ? 2u * JOIST_PAGE_SIZE + 100u : 6u * JOIST_PAGE_SIZE;
         for (uint64_t p = 0; p < SIM_PAGES; p++) {
             for (unsigned i = 0; i < JOIST_PAGE_SIZE; i++) {
@@ -1804,7 +1804,20 @@ JT_TEST(mm_file_dead_server_mid_call_ends_the_fault)
     JT_CHECK(m.file[0].dead && m.nfree == POOL_PAGES && clean());
 }
 
-JT_TEST(mm_file_one_helper_a_server_a_hung_one_holds_only_its_own)
+/* The helper rule (0033, as amended 2026-11-24): one helper busy a file, at
+ * most MM_SERVER_HELPERS (3 of the 4) a server, the oldest eligible work
+ * first. */
+
+/* Helper h's call, made now. */
+static void finish(unsigned h)
+{
+    struct mm_job j = m.helper[h].job;
+    struct mm_jobres r;
+    sim_call(&j, &r);
+    mm_helper_done(&m, h, &r);
+}
+
+JT_TEST(mm_file_one_helper_a_file_a_hung_file_stalls_only_its_own)
 {
     file_world();
     more_tasks();
@@ -1817,43 +1830,149 @@ JT_TEST(mm_file_one_helper_a_server_a_hung_one_holds_only_its_own)
         JT_REQUIRE(mm_fault_at(&m, t, 0x500 + i, MM_ACCESS_READ, 110 + i, &code) == MM_FAULT_WAIT);
         JT_REQUIRE(mm_fault_at(&m, d, 0x800 + i, MM_ACCESS_READ, 120 + i, &code) == MM_FAULT_WAIT);
     }
-    /* Helper 0 takes A's first and hangs; the others may take only B's. */
+    /* Helper 0 takes file 0's first and hangs; the others take file 1's
+     * (the same server) and file 2's, never file 0's. */
     struct mm_job hung;
-    JT_REQUIRE(mm_helper_take(&m, 0, &hung) == 1 && hung.file == 0);
-    for (unsigned n = 0; n < 3; n++) {
+    JT_REQUIRE(mm_helper_take(&m, 0, &hung) == 1 && hung.file == mm_file_of(0));
+    for (unsigned n = 0; n < 4; n++) {
         for (unsigned h = 1; h < MM_HELPERS; h++) {
             struct mm_job j;
             if (mm_helper_take(&m, h, &j)) {
-                JT_CHECK(m.file[j.file].ident != m.file[0].ident);
+                JT_CHECK(j.file != hung.file);
                 JT_CHECK(clean());
-                struct mm_jobres r;
-                sim_call(&j, &r);
-                mm_helper_done(&m, h, &r);
+                finish(h);
             }
         }
     }
     for (unsigned i = 0; i < 3; i++) {
-        JT_CHECK(answer_of(120 + i, &code) == MM_ANS_RESUME);
-        JT_CHECK(answer_of(100 + i, &code) == 0 && answer_of(110 + i, &code) == 0);
+        JT_CHECK(answer_of(110 + i, &code) == MM_ANS_RESUME && answer_of(120 + i, &code) == MM_ANS_RESUME);
+        JT_CHECK(answer_of(100 + i, &code) == 0);
     }
-    /* A's work waits for its one helper: never two on it. */
+    /* File 0's work waits for its one helper: never two on it. */
     for (unsigned h = 1; h < MM_HELPERS; h++) {
         struct mm_job j;
         JT_CHECK(mm_helper_take(&m, h, &j) == 0);
     }
-    /* Two helpers on one server: mm_check says so. */
+    /* Two helpers on one file: mm_check says so. */
     m.helper[1] = m.helper[0];
     m.helper[1].work = 0;
     m.helper[1].pg = 0;
     m.helper[1].job.op = MM_PG_EVICTED;
     JT_CHECK(mm_check(&m, NULL, 0) != 0);
     m.helper[1] = (struct mm_helper){0};
-    struct mm_jobres r;
-    sim_call(&hung, &r);
-    mm_helper_done(&m, 0, &r);
+    JT_CHECK(clean());
+    finish(0);
     drain();
     for (unsigned i = 0; i < 3; i++) {
-        JT_CHECK(answer_of(100 + i, &code) == MM_ANS_RESUME && answer_of(110 + i, &code) == MM_ANS_RESUME);
+        JT_CHECK(answer_of(100 + i, &code) == MM_ANS_RESUME);
+    }
+    JT_CHECK(clean());
+}
+
+/* ext2fs's shape (0033's amendment): the server, paging file 0 in, faults on
+ * file 1, which it serves too (its disk image); that fault's page-in must go
+ * on while the first is in hand, or neither ever finishes. */
+JT_TEST(mm_file_nested_page_in_through_a_second_file_of_the_same_server)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, 0, 0) == MM_OK); /* a client's mapping of file 0 */
+    JT_REQUIRE(mapf(d, 0x800, 6, 0, 0, 1) == MM_OK); /* the server's own of file 1 */
+    uint64_t code;
+    JT_REQUIRE(mm_fault_at(&m, t, 0x402, MM_ACCESS_READ, 130, &code) == MM_FAULT_WAIT);
+    struct mm_job outer;
+    JT_REQUIRE(mm_helper_take(&m, 0, &outer) == 1 && outer.op == MM_PG_READ && outer.file == mm_file_of(0));
+    /* Inside its PG_READ the server touches its mapping of file 1. */
+    JT_REQUIRE(mm_fault_at(&m, d, 0x803, MM_ACCESS_READ, 131, &code) == MM_FAULT_WAIT);
+    struct mm_job inner;
+    JT_REQUIRE(mm_helper_take(&m, 1, &inner) == 1);
+    JT_CHECK(inner.op == MM_PG_READ && inner.file == mm_file_of(1) && inner.page == 3);
+    JT_CHECK(m.file[inner.file].ident == m.file[outer.file].ident && clean());
+    finish(1);
+    JT_CHECK(answer_of(131, &code) == MM_ANS_RESUME && seen_in(D, 0x803)[9] == pattern(1, 3, 9));
+    JT_CHECK(answer_of(130, &code) == 0);
+    finish(0); /* the server's page-in finishes */
+    JT_CHECK(answer_of(130, &code) == MM_ANS_RESUME && seen(0x402)[9] == pattern(0, 2, 9));
+    JT_CHECK(clean());
+}
+
+JT_TEST(mm_file_a_hostile_server_holds_at_most_three_helpers)
+{
+    if (JOIST_MAX_BADGE_ACCTS < 5u) {
+        return; /* (the small build's badge accounts can't hold 5 files' capabilities at once) */
+    }
+    file_world();
+    more_tasks();
+    static const unsigned afile[4] = {0, 1, 4, 5}; /* server A's */
+    for (unsigned i = 0; i < 4; i++) {
+        JT_REQUIRE(mapf(t, 0x400 + 0x100u * i, 6, 0, 0, afile[i]) == MM_OK);
+    }
+    JT_REQUIRE(mapf(d, 0x800, 6, 0, 0, 2) == MM_OK); /* server B */
+    uint64_t code;
+    for (unsigned i = 0; i < 4; i++) {
+        JT_REQUIRE(mm_fault_at(&m, t, 0x400 + 0x100u * i, MM_ACCESS_READ, 140 + i, &code) == MM_FAULT_WAIT);
+    }
+    JT_REQUIRE(mm_fault_at(&m, d, 0x800, MM_ACCESS_READ, 150, &code) == MM_FAULT_WAIT); /* the newest */
+    /* A takes three helpers and keeps them (hung); the fourth goes to B,
+     * though A's fourth file's fault is older. */
+    struct mm_job j;
+    for (unsigned h = 0; h < MM_SERVER_HELPERS; h++) {
+        JT_REQUIRE(mm_helper_take(&m, h, &j) == 1 && j.file == mm_file_of(afile[h]));
+    }
+    JT_REQUIRE(mm_helper_take(&m, 3, &j) == 1);
+    JT_CHECK(j.file == mm_file_of(2) && clean());
+    finish(3);
+    JT_CHECK(answer_of(150, &code) == MM_ANS_RESUME);
+    JT_CHECK(mm_helper_take(&m, 3, &j) == 0); /* A's fourth: barred while three are A's */
+    /* Four on one server: mm_check says so. */
+    m.helper[3] = m.helper[0];
+    m.helper[3].work = 0;
+    m.helper[3].pg = 0;
+    m.helper[3].job.op = MM_PG_EVICTED;
+    m.helper[3].job.file = mm_file_of(5);
+    m.helper[3].job.slot = m.file[mm_file_of(5)].slot;
+    JT_CHECK(mm_check(&m, NULL, 0) != 0);
+    m.helper[3] = (struct mm_helper){0};
+    JT_CHECK(clean());
+    /* One of A's ends: its fourth file goes on. */
+    finish(1);
+    JT_CHECK(answer_of(141, &code) == MM_ANS_RESUME);
+    JT_REQUIRE(mm_helper_take(&m, 3, &j) == 1 && j.file == mm_file_of(5));
+    finish(3);
+    finish(0);
+    finish(2);
+    for (unsigned i = 0; i < 4; i++) {
+        JT_CHECK(answer_of(140 + i, &code) == MM_ANS_RESUME);
+    }
+    JT_CHECK(clean());
+}
+
+JT_TEST(mm_file_oldest_eligible_work_first)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, 0, 0) == MM_OK); /* A */
+    JT_REQUIRE(mapf(t, 0x500, 6, 0, 0, 1) == MM_OK); /* A */
+    JT_REQUIRE(mapf(d, 0x800, 6, 0, 0, 2) == MM_OK); /* B */
+    uint64_t code;
+    JT_REQUIRE(mm_fault_at(&m, t, 0x400, MM_ACCESS_READ, 160, &code) == MM_FAULT_WAIT); /* file 0, oldest */
+    JT_REQUIRE(mm_fault_at(&m, t, 0x401, MM_ACCESS_READ, 161, &code) == MM_FAULT_WAIT); /* file 0 */
+    JT_REQUIRE(mm_fault_at(&m, d, 0x800, MM_ACCESS_READ, 162, &code) == MM_FAULT_WAIT); /* file 2 */
+    JT_REQUIRE(mm_fault_at(&m, t, 0x500, MM_ACCESS_READ, 163, &code) == MM_FAULT_WAIT); /* file 1 */
+    struct mm_job j;
+    JT_REQUIRE(mm_helper_take(&m, 0, &j) == 1 && j.file == mm_file_of(0) && j.page == 0);
+    /* File 0's second is barred (its file busy): the next oldest, file 2's. */
+    JT_REQUIRE(mm_helper_take(&m, 1, &j) == 1 && j.file == mm_file_of(2));
+    JT_REQUIRE(mm_helper_take(&m, 2, &j) == 1 && j.file == mm_file_of(1));
+    JT_CHECK(mm_helper_take(&m, 3, &j) == 0);
+    finish(2);
+    finish(1);
+    JT_CHECK(mm_helper_take(&m, 1, &j) == 0); /* still file 0's alone */
+    finish(0);
+    JT_REQUIRE(mm_helper_take(&m, 3, &j) == 1 && j.file == mm_file_of(0) && j.page == 1);
+    finish(3);
+    for (unsigned i = 0; i < 4; i++) {
+        JT_CHECK(answer_of(160 + i, &code) == MM_ANS_RESUME);
     }
     JT_CHECK(clean());
 }
@@ -1969,6 +2088,54 @@ JT_TEST(mm_file_eviction_oldest_clean_first_from_every_mapper)
         JT_CHECK(seen(0x600 + i) != NULL);
     }
     JT_CHECK(cached(0, 0) >= 0 && m.nfree == POOL_PAGES - 5u && clean()); /* the newest kept (fresh) */
+}
+
+/* Found by pageroot (Phase 6 step 6): with the pool full of cached pages, a
+ * page a tree may have, and a new tree's reservation (0028), are had by
+ * evicting clean cached pages, not refused. */
+JT_TEST(mm_file_a_full_cache_gives_way_to_a_page_and_a_new_tree)
+{
+    if (JOIST_MAX_BADGE_ACCTS < 6u) {
+        return; /* (the small build's badge accounts can't hold 6 files' capabilities at once) */
+    }
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mm_set_limit(&m, t, MM_TREE_RESERVE, POOL_PAGES, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(m.tree[m.task[t].tree].pages == 0); /* T's 32 kept: D (reserve 0) has 16 of the 48 */
+    m.low = 2;
+    static const unsigned files[4] = {0, 1, 2, 4};
+    uint64_t code;
+    for (unsigned i = 0; i < 4; i++) {
+        JT_REQUIRE(mapf(d, 0x800 + 0x10u * i, 6, 0, 0, files[i]) == MM_OK);
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        for (uint64_t p = 0; p < 6; p++) {
+            JT_CHECK(fault_f(d, 0x800 + 0x10u * i + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+            JT_CHECK(seen_in(D, 0x800 + 0x10u * i + p) != NULL &&
+                     seen_in(D, 0x800 + 0x10u * i + p)[3] == pattern(files[i], p, 3));
+        }
+    }
+    JT_CHECK(m.evicted >= 8u && clean()); /* 24 read into D's 16 */
+    /* An anonymous page of D's: one of its cached ones gives way. */
+    JT_REQUIRE(mm_map_anon(&m, d, 0xa00, 4, MM_W) == MM_OK);
+    for (uint64_t i = 0; i < 4; i++) {
+        JT_CHECK(fault_f(d, 0xa00 + i, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    }
+    JT_CHECK(clean());
+    /* D goes (its cached pages mm's own now); T, its reservation given up,
+     * reads more; then a new tree, whose reservation needs 32 free. */
+    mm_task_gone(&m, d);
+    JT_REQUIRE(mm_set_limit(&m, t, 0, POOL_PAGES, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, 0, 5) == MM_OK && mapf(t, 0x500, 3, 0, 0, 3) == MM_OK);
+    for (uint64_t p = 0; p < 6; p++) {
+        JT_CHECK(fault_f(t, 0x400 + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    }
+    for (uint64_t p = 0; p < 3; p++) {
+        JT_CHECK(fault_f(t, 0x500 + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    }
+    JT_REQUIRE(m.nfree < MM_TREE_RESERVE);
+    uint32_t d2;
+    JT_CHECK(mm_task_add(&m, TD, &d2) == MM_OK && m.nfree >= MM_TREE_RESERVE && clean());
 }
 
 JT_TEST(mm_file_pg_sync_flush_and_return)
