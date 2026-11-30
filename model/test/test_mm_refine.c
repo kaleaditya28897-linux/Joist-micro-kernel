@@ -238,6 +238,10 @@ static uint32_t cell_new(uint64_t v)
 #define EPSLOT 64u /* the servers' endpoints: EPSLOT + server * NINC + incarnation */
 #define CAPLO 72u  /* file capabilities, to the end of root's second leaf */
 #define LOW 420u   /* mm's low mark in these runs: file pages evicted past 92 pages in use */
+/* MM_PGR_WRITABLE's floors (set from a run: about a third of what it did) */
+#define FWL_READS 70u
+#define FWL_UNLOCKS 9u
+#define FWL_AT_ONCE 9u
 static struct {
     uint64_t disk[NF][FPAGES];
     uint64_t pages[NF];
@@ -252,7 +256,13 @@ struct fobj {
     uint32_t ver[FPAGES]; /* MAP_SHARED writes so far */
     unsigned errs;        /* read and unlock errors injected, not yet seen as BUS_OBJERR */
     unsigned werrs;       /* write-back errors injected */
+    /* libpager's write_lock (Phase 6 step 7, item 5), as the server sees each
+     * page: locked since its last read or write-back (WL_LOCKED), unlocked
+     * by a PG_UNLOCK, or read with MM_PGR_WRITABLE. A PG_UNLOCK of a page
+     * read writable, or a write-back of a locked one, is wrong. */
+    uint8_t wl[FPAGES];
 };
+enum { WL_LOCKED = 0, WL_UNLOCKED, WL_WRITABLE };
 static struct fobj fo[NOBJ];
 /* The server's own requests (PG_SYNC, PG_FLUSH) waiting, one a file object. */
 static struct waitrec sw[NOBJ];
@@ -409,6 +419,10 @@ static struct {
     unsigned long fsyncs, pgsyncs, pgflushes, fsizes, fdeaths, frestarts, fobjerr, fadrerr;
     unsigned long fgone, ftakes, fheld, fdisk_checks, fwrites_back;
     unsigned long fsame_server; /* calls taken while another helper was busy on the same server */
+    /* MM_PGR_WRITABLE (file 1's reads, mostly): reads that set it, PG_UNLOCKs
+     * of file 0 and of file 1 (its reads without it), write-backs of pages
+     * written with no PG_UNLOCK. */
+    unsigned long fwl_reads, fwl_unlocks0, fwl_unlocks1, fwl_at_once;
 } cov;
 #define WRONG(...)                                                                                 \
     do {                                                                                           \
@@ -540,13 +554,28 @@ static void sim_call(const struct mm_job *j, struct mm_jobres *r)
         } else {
             memset(j->buf, 0, JOIST_PAGE_SIZE);
             memcpy(j->buf, &srv.disk[f][j->page], 8);
+            /* File 1 (server 0's, as file 0) gives most reads write_lock
+             * false; files 0 and 2 never. */
+            r->writable = f == 1u && pick(4) != 0;
+            cov.fwl_reads += r->writable;
+            fo[o].wl[j->page] = r->writable ? WL_WRITABLE : WL_LOCKED;
         }
         return;
     case MM_PG_UNLOCK:
         if (pick(24) == 0) {
             fo[o].errs++;
             r->status = MM_PR_ERROR;
+            return;
         }
+        if (j->page < FPAGES) {
+            if (fo[o].wl[j->page] == WL_WRITABLE && sim_wrong[0] == '\0') {
+                (void)snprintf(sim_wrong, sizeof sim_wrong, "PG_UNLOCK of file %u page %llu, read MM_PGR_WRITABLE", f,
+                               (unsigned long long)j->page);
+            }
+            fo[o].wl[j->page] = WL_UNLOCKED;
+        }
+        cov.fwl_unlocks0 += f == 0u;
+        cov.fwl_unlocks1 += f == 1u;
         return;
     case MM_PG_WRITE: {
         if (pick(24) == 0) {
@@ -556,6 +585,15 @@ static void sim_call(const struct mm_job *j, struct mm_jobres *r)
         }
         uint64_t w;
         memcpy(&w, j->buf, 8);
+        if (j->page < FPAGES) {
+            if (fo[o].wl[j->page] == WL_LOCKED && sim_wrong[0] == '\0') {
+                (void)snprintf(sim_wrong, sizeof sim_wrong,
+                               "file %u page %llu written back, neither unlocked nor read MM_PGR_WRITABLE", f,
+                               (unsigned long long)j->page);
+            }
+            cov.fwl_at_once += fo[o].wl[j->page] == WL_WRITABLE;
+            fo[o].wl[j->page] = WL_LOCKED; /* clean: its next write asks again */
+        }
         if (j->page < srv.pages[f]) {
             if (w != fo[o].v[j->page] && sim_wrong[0] == '\0') {
                 (void)snprintf(sim_wrong, sizeof sim_wrong,
@@ -1854,11 +1892,12 @@ JT_TEST(mm_refines_the_abstract_machine)
             "%lu shared and %lu private writes, %lu msyncs, %lu PG_SYNC, %lu PG_FLUSH, %lu PG_SIZE, "
             "%lu deaths, %lu restarts, %lu BUS_OBJERR, %lu BUS_ADRERR, %lu answered gone, %lu calls taken "
             "(%lu held, %lu beside another on its server), %lu written back, %lu evicted, %lu dirty lost, "
-            "%lu disk checks\n",
+            "%lu disk checks; MM_PGR_WRITABLE: %lu reads, %lu and %lu PG_UNLOCKs of files 0 and 1, "
+            "%lu write-backs with none\n",
             cov.fmaps, cov.fmaps_waited, cov.fwaits, cov.fresumes, cov.freads, cov.fshared_writes,
             cov.fprivate_writes, cov.fsyncs, cov.pgsyncs, cov.pgflushes, cov.fsizes, cov.fdeaths, cov.frestarts,
             cov.fobjerr, cov.fadrerr, cov.fgone, cov.ftakes, cov.fheld, cov.fsame_server, cov.fwrites_back, cov_evicted, cov_lost,
-            cov.fdisk_checks);
+            cov.fdisk_checks, cov.fwl_reads, cov.fwl_unlocks0, cov.fwl_unlocks1, cov.fwl_at_once);
     /* Floors: each path is taken often enough to mean something. */
     JT_CHECK(cov.reads_written > 2000 && cov.writes > 2000 && cov.cow_copies > 200);
     JT_CHECK(cov.clones > 100 && cov.shares > 100 && cov.unmaps > 200 && cov.protects > 100);
@@ -1872,5 +1911,7 @@ JT_TEST(mm_refines_the_abstract_machine)
     JT_CHECK(cov.fobjerr > 200 && cov.fadrerr > 300 && cov.fgone > 50 && cov.ftakes > 1000 && cov.fheld > 300);
     JT_CHECK(cov.fsame_server > 100); /* the helper rule: two at once on server 0's two files */
     JT_CHECK(cov.fwrites_back > 60 && cov_evicted > 150 && cov_lost > 5);
+    JT_CHECK(cov.fwl_reads > FWL_READS && cov.fwl_unlocks0 > FWL_UNLOCKS && cov.fwl_unlocks1 > FWL_UNLOCKS &&
+             cov.fwl_at_once > FWL_AT_ONCE);
     JT_CHECK(cov.trefused > 50 && cov.tclones_refused > 20);
 }

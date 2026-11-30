@@ -43,3 +43,10 @@ routine lpt_get(
 	target: lpt_t;
 	id: int;
 	out obj: mach_port_make_send_t);
+
+/* (Phase 6 step 7) A send right to the live object ID's alias
+   (ports_joist_alias: its badge with bit 63), made if it has none. */
+routine lpt_alias(
+	target: lpt_t;
+	id: int;
+	out obj: mach_port_make_send_t);

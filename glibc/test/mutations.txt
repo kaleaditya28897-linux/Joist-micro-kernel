@@ -155,8 +155,10 @@
 == vm-protect-hole sysdeps/joist/joist-vm.c
 -- find
       if (i == t->n || t->r[i].page > at)
+	return JV_INVALID_ADDRESS;	/* a hole */
 -- replace
       if (i == t->n)
+	return JV_INVALID_ADDRESS;	/* a hole */
 
 == vm-protect-room sysdeps/joist/joist-vm.c
 -- find
@@ -295,3 +297,67 @@
   if (i == t->n || t->r[i].page != page || !t->r[i].held)
 -- replace
   if (i == t->n || !t->r[i].held)
+
+# Phase 6 step 7: a file's mappings and msync's plan (joist-vm.c; test_vm.c)
+== vm-file-unmarked sysdeps/joist/joist-vm.c
+-- find
+  t->r[first_after (t, page)].file = JV_FILE | (shared ? JV_FILE_SHARED : 0u);
+-- replace
+  (void) shared;
+
+== vm-file-shared-lost sysdeps/joist/joist-vm.c
+-- find
+  t->r[first_after (t, page)].file = JV_FILE | (shared ? JV_FILE_SHARED : 0u);
+-- replace
+  t->r[first_after (t, page)].file = JV_FILE;
+
+== vm-reserve-keeps-kind sysdeps/joist/joist-vm.c
+-- find
+  t->r[i].held = 0;
+  t->r[i].file = 0;
+-- replace
+  t->r[i].held = 0;
+
+== vm-file-no-protection-failure sysdeps/joist/joist-vm.c
+-- find
+  if (r == 1 && shared && (perms & JV_MM_W))
+-- replace
+  if (0)
+
+== vm-file-none-to-mm sysdeps/joist/joist-vm.c
+-- find
+  if (perms == JV_MM_NONE)
+    return JV_INVALID_ARGUMENT;	/* (mm maps a file readable at least) */
+-- replace
+
+
+== vm-file-unshared-to-mm sysdeps/joist/joist-vm.c
+-- find
+			      perms | (shared ? JV_MM_SHARED : 0u),
+-- replace
+			      perms,
+
+== vm-sync-private-too sysdeps/joist/joist-vm.c
+-- find
+      if ((t->r[i].file & JV_FILE_SHARED) != 0)
+-- replace
+      if (t->r[i].file != 0)
+
+== vm-sync-hole-skipped sysdeps/joist/joist-vm.c
+-- find
+	return JV_INVALID_ADDRESS;	/* a hole: msync's ENOMEM */
+-- replace
+	break;
+
+== vm-sync-part-past-entry sysdeps/joist/joist-vm.c
+-- find
+      uint64_t e = end_of (&t->r[i]) < end ? end_of (&t->r[i]) : end;
+-- replace
+      uint64_t e = end;
+
+== vm-region-kind-lost sysdeps/joist/joist-vm.c
+-- find
+  *file = r.file;
+-- replace
+  *file = 0;
+

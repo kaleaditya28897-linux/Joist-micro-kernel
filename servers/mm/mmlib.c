@@ -743,7 +743,8 @@ static int unmap_pages(struct mm *m, struct mm_task *tk, uint64_t va, uint64_t n
  * region, no write while COW-shared (it is copied on the first write). A
  * file's page (0033): never writable in a private region (a write copies
  * it); in a MAP_SHARED one, only while dirty (the first write after it is
- * clean is a PG_UNLOCK) and not in a helper's hands. */
+ * clean is a PG_UNLOCK, or, for a page read with MM_PGR_WRITABLE, marks it
+ * dirty at once: file_fault) and not in a helper's hands. */
 static unsigned page_perms(const struct mm *m, uint32_t p, unsigned perms, int shared)
 {
     const struct mm_page *g = &m->pg[p];
@@ -1391,7 +1392,9 @@ int mm_share(struct mm *m, uint32_t t, uint64_t va, uint64_t n, uint32_t o, uint
  * with a file. A page not cached is read in by a helper (PG_READ into a
  * pool page) while the fault waits; a MAP_PRIVATE write copies it (the copy
  * anonymous, its tree's); a MAP_SHARED write first makes it dirty (PG_UNLOCK
- * by a helper), and it goes back to the file at a sync, a flush or an
+ * by a helper, unless the page's PG_READ said MM_PGR_WRITABLE and the
+ * mapping's capability carries MM_PAGER_W: then at once; Phase 6 step 7,
+ * item 5), and it goes back to the file at a sync, a flush or an
  * eviction (PG_WRITE). The helper rule (0033, as amended 2026-11-24): at
  * most one helper busy on one file, and at most MM_SERVER_HELPERS (3 of the
  * 4) on one server (the endpoint identity of the files' capabilities: Part
@@ -1445,6 +1448,7 @@ static void cache_drop(struct mm *m, uint32_t p)
     g->state = MM_PS_CACHED;
     g->wbwant = 0;
     g->wberr = 0;
+    g->wok = 0; /* lost with the page: its next PG_READ decides again */
     g->next = m->free;
     m->free = p + 1u;
     m->nfree++;
@@ -1547,6 +1551,7 @@ static void write_start(struct mm *m, uint32_t p, uint8_t state)
 {
     struct mm_page *g = &m->pg[p];
     g->wbwant = 0;
+    g->wok = 0; /* a write-back cleans it: the next write asks PG_UNLOCK (step 7, item 5) */
     g->state = state; /* (page_perms: no W from here) */
     mark[p] = 1;
     remap_marked(m);
@@ -1891,6 +1896,14 @@ static int file_fault(struct mm *m, uint32_t t, int ri, uint64_t va, unsigned ac
     if (g->state != MM_PS_CACHED) {
         return FC_WAIT; /* being written back */
     }
+    if (g->wok && r->fwrite) {
+        /* Its PG_READ said MM_PGR_WRITABLE (libpager's write_lock false) and
+         * this mapping's capability carries MM_PAGER_W: no PG_UNLOCK. */
+        m->pg[p].dirty = 1; /* writable at once: dirty from now (as after a PG_UNLOCK) */
+        m->pg[p].wberr = 0;
+        return m->k.protect(m->k.ctx, tk->slot, va, 1, r->perms) == 0 ? FC_RESUME
+                                                                      : (*code = MM_BUS_ADRERR, FC_PASS);
+    }
     *pp = p;
     return FC_UNLOCK;
 }
@@ -2161,7 +2174,7 @@ int mm_pg_flush(struct mm *m, uint32_t f, uint64_t page, uint64_t n, int ret, ui
     }
     /* The range's cached pages unmapped from every mapper now (no write can
      * reach them after), clean ones dropped; dirty ones wait for a helper
-     * (or are dropped, for pager_return). One being read in is the file's
+     * (or are dropped, for pager_flush). One being read in is the file's
      * own: left. */
     int any = 0;
     for (uint32_t p = 0; p < m->npages; p++) {
@@ -2335,7 +2348,7 @@ static int work_step(struct mm *m, uint32_t i, unsigned h, struct mm_job *job)
         uint32_t f = w->file;
         int flush = w->kind == MM_WK_PGFLUSH;
         /* The range's page with the lowest file page past the cursor that
-         * still wants writing; pager_return's (or a dead server's) flushed
+         * still wants writing; pager_flush's (or a dead server's) flushed
          * pages dropped on the way. */
         int64_t next = -1;
         for (uint32_t p = 0; p < m->npages; p++) {
@@ -2348,7 +2361,7 @@ static int work_step(struct mm *m, uint32_t i, unsigned h, struct mm_job *job)
             }
             if (flush && g->state == MM_PS_FLUSHING && (w->ret || m->file[f].dead)) {
                 m->lost_dirty += m->file[f].dead && g->dirty;
-                cache_drop(m, p); /* pager_return: dropped, not written */
+                cache_drop(m, p); /* pager_flush: dropped, not written */
                 continue;
             }
             if (g->fpage - w->page < w->at || m->file[f].dead ||
@@ -2526,6 +2539,7 @@ void mm_helper_done(struct mm *m, unsigned h, const struct mm_jobres *res)
         if (st == MM_PR_OK && g->fpage < file_pages(fl)) {
             g->state = MM_PS_CACHED;
             g->age = ++m->clock;
+            g->wok |= (uint8_t)(res->writable != 0); /* (0 till now: a free page's is) */
         } else {
             cache_drop(m, p);
         }
@@ -2690,7 +2704,7 @@ static unsigned check_files(const struct mm *m, char *msg, unsigned msglen, unsi
     for (uint32_t p = 0; p < m->npages; p++) {
         const struct mm_page *g = &m->pg[p];
         if (g->file == 0) {
-            if (g->dirty || g->state != 0 || g->wbwant || g->wberr || g->fpage != 0) {
+            if (g->dirty || g->state != 0 || g->wbwant || g->wberr || g->wok || g->fpage != 0) {
                 FAULT("mm: page %u, no file's, carries cache state", p);
             }
             continue;
@@ -2708,6 +2722,10 @@ static unsigned check_files(const struct mm *m, char *msg, unsigned msglen, unsi
         }
         if (g->state == MM_PS_LOADING && g->dirty) {
             FAULT("mm: page %u dirty before it is read in", p);
+        }
+        if (g->wok && in_transit(g)) {
+            /* (MM_PGR_WRITABLE: set by its read's outcome, lost at a write-back) */
+            FAULT("mm: page %u in state %u marked writable at once", p, g->state);
         }
         if (!in_transit(g) && g->fpage >= file_pages(&m->file[g->file - 1u])) {
             FAULT("mm: page %u is file %u's page %llu, past its end", p, g->file, (unsigned long long)g->fpage);

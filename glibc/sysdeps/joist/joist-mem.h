@@ -41,6 +41,8 @@ rtld_hidden_proto (__jv_vm_protect)
 rtld_hidden_proto (__jv_vm_region)
 rtld_hidden_proto (__jv_hold)
 rtld_hidden_proto (__jv_unhold)
+rtld_hidden_proto (__jv_map_file)
+rtld_hidden_proto (__jv_sync_next)
 
 /* The body of a vm_* call on TASK: CALL, with T the table.  */
 #define JOIST_VM_CALL(task, call)				\

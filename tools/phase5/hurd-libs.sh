@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
 # hurd-libs.sh - the Hurd's libraries for Joist (Phase 5 step 8: libports;
-# step 10: libtrivfs): the Hurd's own source, fetched and checked by its
+# step 10: libtrivfs; Phase 6 step 7: libpager): the Hurd's own source, fetched and checked by its
 # SHA-256 as glibc's is (glibc-cross.sh), Joist's files from hurd/joist/
 # laid over it (a file there replaces the Hurd's of the same name, as
 # glibc/sysdeps/joist does glibc's; the owner's choice, 2026-11-12), MIG's
@@ -117,6 +117,12 @@ srcs() { # LIB
     done
     echo "$s"
 }
+# The same, less the files named (upstream's that Joist doesn't build).
+srcs_without() { # LIB "FILE..."
+    for f in $(srcs "$1"); do
+        case " $2 " in *" $f "*) ;; *) printf '%s ' "$f" ;; esac
+    done
+}
 
 build libihash ihash.c murmur3.c
 cp "$S/libihash/ihash.h" "$OUT/include/hurd/"
@@ -148,3 +154,17 @@ migu libtrivfs "$W/headers/include/hurd/fsys_reply.defs"
 # shellcheck disable=SC2046
 build libtrivfs $(srcs libtrivfs) fsServer.c ioServer.c fsysServer.c fsys_replyUser.c
 cp "$S/libtrivfs/trivfs.h" "$OUT/include/hurd/"
+
+# Phase 6 step 7 (the design's items 1 and 8, accepted 2026-11-27):
+# libpager on decision 0033's paging protocol. Joist's files (hurd/joist/
+# libpager) replace its demuxer, creation, ports, sync, flush, return,
+# attributes, offer, clean and memcpy, and add its calls to mm (joist.c)
+# and its threads (pager-workers.c); upstream's asynchronous memory-object
+# protocol is not built (the list below, and no memory_object server), and
+# mm's protocol comes from servers/mm (mm_proto.h, and mmlib.h's request
+# numbers and helper bounds).
+LP_DROP="data-request.c data-return.c data-unlock.c inhibit-term.c lock-completed.c \
+    lock-object.c object-init.c object-terminate.c stubs.c chg-compl.c"
+# shellcheck disable=SC2046
+LIBFLAGS="-I$repo/servers/mm" build libpager $(srcs_without libpager "$LP_DROP")
+cp "$S/libpager/pager.h" "$OUT/include/hurd/"

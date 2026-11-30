@@ -248,7 +248,7 @@ JT_TEST(names_transfer_and_nosenders)
     JT_REQUIRE(got != 0);
     __jn_send_done(&TA, port, JN_MAKE_SEND, slot, temp, 1);
     uint64_t badge = __jn_badge(&TA, port);
-    JT_CHECK(badge >= (1ull << 63)); /* no payload: the counter's */
+    JT_CHECK(badge >= (1ull << 62) && badge < (1ull << 63)); /* no payload: the counter's */
     struct joist_cap c;
     JT_CHECK(joist_cap_read(&k, B, got, &c) == JOIST_OK && c.badge == badge);
     /* MOVE_SEND gives up one reference once sent, none if not. */
@@ -412,7 +412,10 @@ JT_TEST(names_refusals)
     JT_CHECK(__jn_insert_right(&TA, r + 1u, r, JN_MAKE_SEND) == JN_INVALID_VALUE);
     JT_CHECK(__jn_insert_right(&TA, r + 1u, r, JN_COPY_SEND) == JN_INVALID_RIGHT);
     JT_CHECK(__jn_send_prepare(&TA, s, JN_MAKE_SEND, &slot, &temp) == JN_INVALID_RIGHT);
-    JT_CHECK(__jn_set_payload(&TA, r, 1ull << 63) == JN_INVALID_RIGHT); /* the counter's range */
+    JT_CHECK(__jn_set_payload(&TA, r, 1ull << 62) == JN_INVALID_RIGHT); /* the counter's range */
+    JT_CHECK(__jn_set_payload(&TA, r, (1ull << 63) - 1u) == JN_INVALID_RIGHT);
+    JT_CHECK(__jn_set_payload(&TA, r, 1ull << 63 | 5u) == JN_OK); /* past it: a pager's alias */
+    JT_CHECK(__jn_set_payload(&TA, r, 0) == JN_OK);
     /* References at their limit. */
     JT_REQUIRE(__jn_insert_right(&TA, r, r, JN_MAKE_SEND) == JN_OK);
     JT_CHECK(__jn_mod_refs(&TA, r, JN_RIGHT_SEND, (int)JN_MAX_REFS) == JN_UREFS_OVERFLOW);

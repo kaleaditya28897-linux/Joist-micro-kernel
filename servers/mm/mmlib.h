@@ -231,6 +231,11 @@ struct mm_page {
     uint8_t state;   /* MM_PG_*: in a helper's hands, or being flushed */
     uint8_t wbwant;  /* eviction wants it written back */
     uint8_t wberr;   /* its last write-back failed: eviction leaves it */
+    uint8_t wok;     /* its PG_READ's reply said MM_PGR_WRITABLE (libpager's write_lock
+                      * false; Phase 6 step 7): a MAP_SHARED write through a capability
+                      * with MM_PAGER_W makes it dirty and writable at once, no PG_UNLOCK.
+                      * Lost with the page (flush, eviction, PG_SIZE) and at a write-back:
+                      * its next PG_READ decides again */
 };
 #define MM_TREE_MM 0xffffffffu /* a page's tree: mm's own count (0028, 0033) */
 enum { MM_PS_CACHED = 0, MM_PS_LOADING = 1, MM_PS_WRITING = 2, MM_PS_FLUSHING = 3,
@@ -252,7 +257,7 @@ struct mm_file {
 };
 
 /* An entry of the work queue: a thread's (a fault, MAP_FILE's PG_HELLO, a
- * client's SYNC) or a file's (PG_SYNC, PG_FLUSH, pager_return), answered
+ * client's SYNC) or a file's (PG_SYNC, PG_FLUSH either way), answered
  * through mm_pops.answer with its token. */
 enum { MM_WK_NONE = 0, MM_WK_FAULT, MM_WK_MAP, MM_WK_SYNC, MM_WK_PGSYNC, MM_WK_PGFLUSH };
 struct mm_work {
@@ -260,7 +265,7 @@ struct mm_work {
     uint8_t busy;   /* a helper has its call in hand: that helper plus one */
     uint8_t gone;   /* its task went while it was in hand: answered into nothing */
     uint8_t failed; /* a write-back of it failed */
-    uint8_t ret;    /* PG_FLUSH: pager_return (dirty pages dropped, not written) */
+    uint8_t ret;    /* PG_FLUSH: dirty pages dropped, not written (libpager's pager_flush) */
     uint8_t fwrite; /* MAP */
     uint32_t file;  /* index (all but FAULT) */
     uint32_t task;  /* FAULT, MAP, SYNC */
@@ -284,12 +289,15 @@ struct mm_job {
 };
 /* Its outcome: OK, the page past the file's end (READ), the pager's error,
  * or the pager gone (E_PEER, E_GONE). HELLO: the size, and mm's slot of the
- * capability it gave. */
+ * capability it gave. READ: writable, the reply's MM_PGR_WRITABLE (mm_proto.h;
+ * libpager's write_lock false): the page may be written through a MAP_SHARED
+ * mapping allowed to write without a PG_UNLOCK. */
 enum { MM_PR_OK = 0, MM_PR_PAST_END, MM_PR_ERROR, MM_PR_DEAD };
 struct mm_jobres {
     int status;
     uint64_t size;
     uint32_t mmcap;
+    uint8_t writable;
 };
 struct mm_helper {
     uint8_t busy;
@@ -462,7 +470,8 @@ int mm_map_file(struct mm *m, uint32_t t, uint64_t va, uint64_t n, uint64_t fpag
  * written back: MM_OK (nothing to write), MM_PENDING, or an error. */
 int mm_sync(struct mm *m, uint32_t t, uint64_t va, uint64_t n, uint32_t token);
 /* The server's requests on file f (its badge less one): MM_REQ_PG_SYNC,
- * MM_REQ_PG_FLUSH (ret: pager_return, dirty pages dropped unwritten), each
+ * MM_REQ_PG_FLUSH (ret: dirty pages dropped unwritten, pager_flush; else
+ * written back first, pager_return), each
  * MM_OK, MM_PENDING or an error (MM_E_STATE: one already waiting for f);
  * MM_REQ_PG_SIZE (bytes): pages past it dropped, faults past it SIGBUS. */
 int mm_pg_sync(struct mm *m, uint32_t f, uint64_t page, uint64_t n, uint32_t token);

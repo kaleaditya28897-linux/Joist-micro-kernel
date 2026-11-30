@@ -148,13 +148,17 @@ enum {
     PGD_HANG,                 /* every request it takes from now on held for ever */
     PGD_REC_FILE, PGD_REC_SRC, /* recursive: a PG_READ of file PGD_REC_FILE - 1 first reads the
                                 * page of file PGD_REC_SRC through its own mapping */
+    PGD_WRITABLE,             /* a mask, bit f for file f: its PG_READs say MM_PGR_WRITABLE
+                               * (libpager's write_lock false; Phase 6 step 7). 0: none */
     /* Counted by it. */
     PGD_N_REQ = 20, PGD_N_READ, PGD_N_WRITE, PGD_N_HELLO, PGD_N_UNLOCK, PGD_N_EVICT, PGD_N_REC,
     PGD_N_ERR, PGD_READY, PGD_N_PEEK, PGD_N_FULL, PGD_N_WRONG,
     /* A request of the root's for it to make to mm (MM_REQ_PG_*), on file PGD_CMD_F's
      * capability, arguments A-C: the result in RES, ACK set to SEQ. */
     PGD_CMD_SEQ = 40, PGD_CMD_ACK, PGD_CMD_OP, PGD_CMD_F, PGD_CMD_A, PGD_CMD_B, PGD_CMD_C, PGD_CMD_RES,
-    PGD_REC_MAPPED            /* recursive mode: 1 once its mapping is made, 2 + error if not */
+    PGD_REC_MAPPED,           /* recursive mode: 1 once its mapping is made, 2 + error if not */
+    PGD_N_WREAD,              /* PG_READs answered MM_PGR_WRITABLE */
+    PGD_N_UNLOCK_F            /* ... + PGD_FILES: each file's PG_UNLOCKs */
 };
 /* MMC_PASSED's accesses (in MMC_W: where the load and the store that fault
  * are, for the handler to check the pc), and the RAX each is resumed with. */

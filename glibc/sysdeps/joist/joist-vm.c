@@ -155,6 +155,7 @@ __jv_reserve (struct jv_table *t, uint64_t page, uint64_t pages,
   t->r[i].pages = pages;
   t->r[i].prot = prot;
   t->r[i].held = 0;
+  t->r[i].file = 0;
 }
 
 int
@@ -373,6 +374,66 @@ __jv_allocate (struct jv_table *t, uint64_t *addr, uint64_t size,
 }
 
 int
+__jv_map_file (struct jv_table *t, uint64_t *addr, uint64_t size,
+	       uint64_t mask, int anywhere, uint32_t prot, int shared,
+	       uint64_t file_page, uint32_t obj)
+{
+  uint64_t page, pages;
+  uint32_t perms;
+  if (size == 0 || !pages_of (anywhere ? 0 : *addr, size, &page, &pages))
+    return JV_INVALID_ARGUMENT;
+  if (!perms_of (prot, &perms))
+    return JV_PROTECTION_FAILURE;
+  if (perms == JV_MM_NONE)
+    return JV_INVALID_ARGUMENT;	/* (mm maps a file readable at least) */
+  if (anywhere)
+    {
+      uint64_t align = (mask >> JV_PAGE_SHIFT) + 1;
+      if ((mask & (mask + 1)) != 0)
+	return JV_INVALID_ARGUMENT;
+      int e = __jv_find (t, pages, align, &page);
+      if (e != JV_OK)
+	return e;
+    }
+  int e = __jv_can_reserve (t, page, pages);
+  if (e != JV_OK)
+    return e;
+  int r = __joist_vm_mm_file (page, pages,
+			      perms | (shared ? JV_MM_SHARED : 0u),
+			      file_page, obj);
+  if (r == 1 && shared && (perms & JV_MM_W))
+    return JV_PROTECTION_FAILURE;	/* no write through this capability */
+  e = mm_result (r);
+  if (e != JV_OK)
+    return e;
+  __jv_reserve (t, page, pages, prot);
+  t->r[first_after (t, page)].file = JV_FILE | (shared ? JV_FILE_SHARED : 0u);
+  *addr = page << JV_PAGE_SHIFT;
+  return JV_OK;
+}
+
+int
+__jv_sync_next (const struct jv_table *t, uint64_t *page, uint64_t end,
+		uint64_t *pages)
+{
+  uint64_t at = *page;
+  for (uint32_t i = first_after (t, at); at < end; i++)
+    {
+      if (i == t->n || t->r[i].page > at)
+	return JV_INVALID_ADDRESS;	/* a hole: msync's ENOMEM */
+      uint64_t e = end_of (&t->r[i]) < end ? end_of (&t->r[i]) : end;
+      if ((t->r[i].file & JV_FILE_SHARED) != 0)
+	{
+	  *page = at;
+	  *pages = e - at;
+	  return JV_OK;
+	}
+      at = e;
+    }
+  return JV_NO_SPACE;
+}
+
+int
 __jv_deallocate (struct jv_table *t, uint64_t addr, uint64_t size)
 {
   uint64_t page, pages;
@@ -414,7 +475,7 @@ __jv_vm_protect (struct jv_table *t, uint64_t addr, uint64_t size,
 
 int
 __jv_vm_region (const struct jv_table *t, uint64_t *addr, uint64_t *size,
-		uint32_t *prot)
+		uint32_t *prot, uint32_t *file)
 {
   struct jv_res r;
   int e = __jv_region (t, *addr >> JV_PAGE_SHIFT, &r);
@@ -423,5 +484,6 @@ __jv_vm_region (const struct jv_table *t, uint64_t *addr, uint64_t *size,
   *addr = r.page << JV_PAGE_SHIFT;
   *size = r.pages << JV_PAGE_SHIFT;
   *prot = r.prot;
+  *file = r.file;
   return JV_OK;
 }

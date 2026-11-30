@@ -1,0 +1,226 @@
+Phase 6 steps 7 and 8: libpager's test translator on Joist, measured (2026-11-27)
+==================================================================================
+
+Where: joist-dev2 (the build VM on the P53: QEMU/KVM nested inside it, an
+i7-9850H; the TSC at 2 595 586 kHz as pageroot's bench measured it against
+the kernel's clock). The P53 otherwise idle (load 0.1-0.5). Not bare-metal
+figures: quote them as the VM's. Cycles are TSC counts; 1 us = 2 596 cycles.
+
+What: glibcroot built with GT_PAGER and GT_PAGER_BENCH (kernel/test/
+selftest.sh's pagertr-bench): mm, libpager's test translator (user/pagertr:
+glibc, libtrivfs, libpager, libports) and its client pagertest, a glibc
+program, in "bench" mode. Beside it, in the same sessions (alternate boots),
+step 6's pageroot bench (pagerd, a pager of Joist's own; -DMMC_FILES
+-DPAGEROOT_BENCH), rebuilt from this tree. Each sample timed by the client
+with the TSC (lfence; rdtsc both sides). Each boot a fresh kernel. Medians
+are of a boot's samples (64 or 512); the summary is over the boots.
+
+The kinds (the translator's):
+
+  libpager's round trip, PG_READ / PG_UNLOCK (no mm)
+      the client calling the pager capability io_map gave it, as mm's
+      helpers do (0033's requests), from a thread with its own IPC buffer:
+      glibc's server loop, libports' _ports_joist_serve, libpager's demuxer,
+      the callback (pager_read_page's page into a buffer it mmaps, copied
+      into the reply, the buffer freed; pager_unlock_page), and back. To
+      compare with pagerd's "pager round trip with a page (PG_READ)" and
+      "no page (PEEK)".
+  a fault from the translator through libpager
+      a first read of a page mm doesn't have (pager_flush dropped them
+      all first), through a MAP_SHARED mapping from glibc's mmap: the fault,
+      mm, a helper's PG_READ to the translator (libports' pool thread,
+      libpager, pager_read_page), mm maps it. To compare with pagerd's
+      "read fault, page from the pager".
+  ... split (a ring of the translator's own TSC stamps at pager_read_page's
+      entry and exit, read back through io_read; one CPU, one TSC)
+      into: the fault's start to pager_read_page's; inside it; its end to
+      the fault's end.
+  a write fault on a cached page, its PG_UNLOCK from the translator
+      the first MAP_SHARED write to a page read with write_lock: a helper's
+      round trip to the translator in which the translator asks mm nothing.
+  right after a flush / notices drained / 2 ms apart
+      the same page-in, with the wait for PG_EVICTED notices (there were
+      none: mm sends none on a flush) and spaced 2 ms apart: ruling out a
+      queue of notices and a budget being used up.
+  a fault on a page mm has (second mapping)
+      the same page read through a second mapping just after: mm's cache.
+  mmap + first touch + munmap / io_read of 4 KiB
+      the design's item 7: a page through glibc's mmap (io_map, MAP_FILE,
+      the fault, munmap) against the same page by pread (io_read through
+      the translator, which copies it with pager_memcpy through its own
+      mapping of the file from mm), the page from the translator (dropped
+      first) or in mm's cache.
+  anonymous page: mmap + first touch + munmap
+      for scale: what the buffer pager_read_page allocates costs a task.
+
+The translator (pagertest bench), 1 CPU(s), 10 boots. Per boot: median (cycles).
+                                                                                  1        2        3        4        5        6        7        8        9       10
+  libpager's round trip, PG_READ with a page (no mm)                          19292    20548    19236    19704    19252    19214    19232    19260    19726    19044
+  libpager's round trip, PG_UNLOCK (registers only)                            3202     3388     3160     3262     3156     3174     3182     3202     3220     3174
+  a fault's start to pager_read_page's (mm, its helper, libports, libpager   123578   119156    16380   122918   121578   127054   121834   120220    16006   121566
+  inside pager_read_page                                                      26336    25514    18350    26134    25648    26748    26156    25618    17876    25568
+  pager_read_page's end to the fault's (libpager's copy and free, the repl   132932   127446    22170   131750   130022   135590   130454   129530    21850   129968
+  a write fault on a cached page, its PG_UNLOCK from the translator          224336   213704   212888   219024   217266   226800   220488   215150    35002   220158
+  a fault from the translator right after a flush (notices queued)           277766   284950   271912   284050   282552   280900   273468   278186   279504   270146
+  the same, the notices drained first                                        278634   275214   275490   284026   291080   284284   280486   278458   279846   275764
+  the same, 2 ms apart                                                       322916   328452   298626   317698   316404   317104   323382   332370   304858   314528
+  a fault from the translator through libpager                               277204   269128   276024   274982   275416   284850   275044   276356   275492   269446
+  a fault on a page mm has (second mapping)                                    9822     9714     9870     9908     9796    10334     9948     9892     9934     9698
+  mmap + first touch + munmap, page from the translator                      311226   304868   307010   311390   304906   311438   312326   308454   302630   298460
+  io_read of 4 KiB, page from the translator                                 323472   316546   318576   323578   317142   325040   325348   319926   315548   310846
+  mmap + first touch + munmap, page mm has                                    30926    30034    30476    30710    30108    30870    30782    30606    30122    29698
+  io_read of 4 KiB, page mm has                                               26400    25740    26120    26182    25806    26376    26380    26216    25818    25590
+  anonymous page: mmap + first touch + munmap                                 14394    14372    14388    14390    14346    14414    14410    14444    14394    14374
+  Over the boots: median of the medians [lowest, highest]; fastest sample; median p10 / p90; slowest sample.
+  libpager's round trip, PG_READ with a page (no mm)                          19256 [19044, 20548]  fastest 18630  p10 19057  p90 32419  slowest 214950
+  libpager's round trip, PG_UNLOCK (registers only)                            3192 [3156, 3388]  fastest 3092  p10 3153  p90 3410  slowest 149540
+  a fault's start to pager_read_page's (mm, its helper, libports, libpager   121572 [16006, 127054]  fastest 15690  p10 16759  p90 124769  slowest 6311814
+  inside pager_read_page                                                      25633 [17876, 26748]  fastest 17368  p10 18592  p90 25976  slowest 205300
+  pager_read_page's end to the fault's (libpager's copy and free, the repl   129995 [21850, 135590]  fastest 21548  p10 22966  p90 140146  slowest 6384358
+  a write fault on a cached page, its PG_UNLOCK from the translator          218145 [35002, 226800]  fastest 19990  p10 215919  p90 236046  slowest 12061520
+  a fault from the translator right after a flush (notices queued)           278845 [270146, 284950]  fastest 57762  p10 275393  p90 333226  slowest 5446914
+  the same, the notices drained first                                        279240 [275214, 291080]  fastest 56676  p10 274087  p90 307553  slowest 10697392
+  the same, 2 ms apart                                                       317401 [298626, 332370]  fastest 81304  p10 108474  p90 369558  slowest 1409310
+  a fault from the translator through libpager                               275454 [269128, 284850]  fastest 55074  p10 57396  p90 319852  slowest 10863900
+  a fault on a page mm has (second mapping)                                    9881 [9698, 10334]  fastest 5034  p10 5262  p90 10488  slowest 10080244
+  mmap + first touch + munmap, page from the translator                      307732 [298460, 312326]  fastest 73760  p10 84510  p90 382127  slowest 8069614
+  io_read of 4 KiB, page from the translator                                 319251 [310846, 325348]  fastest 75940  p10 86904  p90 390581  slowest 7711098
+  mmap + first touch + munmap, page mm has                                    30541 [29698, 30926]  fastest 22686  p10 23789  p90 44385  slowest 269926
+  io_read of 4 KiB, page mm has                                               26151 [25590, 26400]  fastest 23300  p10 24706  p90 40949  slowest 271900
+  anonymous page: mmap + first touch + munmap                                 14392 [14346, 14444]  fastest 13972  p10 14081  p90 14744  slowest 341556
+  Inside pager_read_page (means over each boot's 512 reads; median over the boots): all 25536, its buffer's mmap 10226, filling it 15165
+
+Step 6's pagerd (pageroot bench), the same boots' sessions, 1 CPU(s), 10 boots. Per boot: median (cycles).
+                                                                                  1        2        3        4        5        6        7        8        9       10
+  read fault, cached file page                                                 3616     3700     3588     3610     3618     3564     3600     3584     3592     3630
+  read fault, page from the pager                                             18628    19148    18542    18526    18424    18348    18512    18418    18778    18726
+  demand-zero write fault                                                      7040     7236     7048     7052     7052     7000     7052     7048     7042     7066
+  mm request round trip (MM_REQ_ID)                                            1492     1528     1494     1490     1494     1480     1492     1480     1492     1492
+  pager round trip with a page (PG_READ)                                       3766     3856     3782     3776     3782     3766     3768     3776     3768     3762
+  pager round trip, no page (PEEK)                                             1822     1864     1824     1820     1826     1824     1820     1826     1822     1826
+  Over the boots: median of the medians [lowest, highest]; fastest sample; median p10 / p90; slowest sample.
+  read fault, cached file page                                                 3605 [3564, 3700]  fastest 3522  p10 3569  p90 3651  slowest 10750
+  read fault, page from the pager                                             18534 [18348, 19148]  fastest 17586  p10 18079  p90 30564  slowest 358666
+  demand-zero write fault                                                      7050 [7000, 7236]  fastest 6932  p10 6991  p90 18392  slowest 75116
+  mm request round trip (MM_REQ_ID)                                            1492 [1480, 1528]  fastest 1474  p10 1488  p90 1501  slowest 54198
+  pager round trip with a page (PG_READ)                                       3772 [3762, 3856]  fastest 3720  p10 3752  p90 3813  slowest 67102
+  pager round trip, no page (PEEK)                                             1824 [1820, 1864]  fastest 1804  p10 1816  p90 1842  slowest 2164
+
+The translator (pagertest bench), 2 CPU(s), 5 boots. Per boot: median (cycles).
+                                                                                  1        2        3        4        5
+  libpager's round trip, PG_READ with a page (no mm)                          20306    20728    20298    20288    20272
+  libpager's round trip, PG_UNLOCK (registers only)                            3452     3528     3452     3448     3450
+  a fault's start to pager_read_page's (mm, its helper, libports, libpager   241860   236466   230954   235524   238034
+  inside pager_read_page                                                      28524    27266    26882    27280    27858
+  pager_read_page's end to the fault's (libpager's copy and free, the repl   179544   175874   171660   173844   176386
+  a write fault on a cached page, its PG_UNLOCK from the translator          369680   376708   361660   370606   372322
+  a fault from the translator right after a flush (notices queued)           435830   447796   449138   436824   432950
+  the same, the notices drained first                                        444790   451030   445880   444140   448590
+  the same, 2 ms apart                                                       533862   568634   541966   522896   535458
+  a fault from the translator through libpager                               444862   459670   447564   446696   453596
+  a fault on a page mm has (second mapping)                                   36974    38284    37246    37254    37858
+  mmap + first touch + munmap, page from the translator                      706382   726146   708308   712476   712774
+  io_read of 4 KiB, page from the translator                                 668536   684820   669014   674366   675378
+  mmap + first touch + munmap, page mm has                                   154322   157028   154304   153052   154888
+  io_read of 4 KiB, page mm has                                              158678   162524   158452   160130   160216
+  anonymous page: mmap + first touch + munmap                                 14846    15156    14838    15106    15160
+  Over the boots: median of the medians [lowest, highest]; fastest sample; median p10 / p90; slowest sample.
+  libpager's round trip, PG_READ with a page (no mm)                          20298 [20272, 20728]  fastest 19790  p10 20038  p90 35230  slowest 428580
+  libpager's round trip, PG_UNLOCK (registers only)                            3452 [3448, 3528]  fastest 3388  p10 3422  p90 3656  slowest 293868
+  a fault's start to pager_read_page's (mm, its helper, libports, libpager   236466 [230954, 241860]  fastest 23612  p10 205880  p90 284874  slowest 13942160
+  inside pager_read_page                                                      27280 [26882, 28524]  fastest 23066  p10 26150  p90 32806  slowest 14840502
+  pager_read_page's end to the fault's (libpager's copy and free, the repl   175874 [171660, 179544]  fastest 119054  p10 143334  p90 227970  slowest 368360
+  a write fault on a cached page, its PG_UNLOCK from the translator          370606 [361660, 376708]  fastest 22464  p10 358458  p90 462128  slowest 16314706
+  a fault from the translator right after a flush (notices queued)           436824 [432950, 449138]  fastest 61856  p10 324740  p90 565024  slowest 14689688
+  the same, the notices drained first                                        445880 [444140, 451030]  fastest 215984  p10 434560  p90 536960  slowest 14968234
+  the same, 2 ms apart                                                       535458 [522896, 568634]  fastest 187302  p10 264332  p90 637632  slowest 831064
+  a fault from the translator through libpager                               447564 [444862, 459670]  fastest 66752  p10 404918  p90 556138  slowest 14693830
+  a fault on a page mm has (second mapping)                                   37254 [36974, 38284]  fastest 5710  p10 23668  p90 40046  slowest 13804758
+  mmap + first touch + munmap, page from the translator                      712476 [706382, 726146]  fastest 255698  p10 531058  p90 872844  slowest 5770154
+  io_read of 4 KiB, page from the translator                                 674366 [668536, 684820]  fastest 265590  p10 409712  p90 774542  slowest 6629518
+  mmap + first touch + munmap, page mm has                                   154322 [153052, 157028]  fastest 33212  p10 148480  p90 191980  slowest 379528
+  io_read of 4 KiB, page mm has                                              160130 [158452, 162524]  fastest 26676  p10 31254  p90 232986  slowest 467780
+  anonymous page: mmap + first touch + munmap                                 15106 [14838, 15160]  fastest 14710  p10 14790  p90 15238  slowest 316816
+  Inside pager_read_page (means over each boot's 512 reads; median over the boots): all 106868, its buffer's mmap 89115, filling it 17422
+
+Step 6's pagerd (pageroot bench), the same boots' sessions, 2 CPU(s), 5 boots. Per boot: median (cycles).
+                                                                                  1        2        3        4        5
+  read fault, cached file page                                                 3790     3776     3850     3772     3800
+  read fault, page from the pager                                            272162   274978   258730   269632   289734
+  demand-zero write fault                                                      7232     7254     7222     7200     7244
+  mm request round trip (MM_REQ_ID)                                            1576     1582     1576     1582     1566
+  pager round trip with a page (PG_READ)                                       3980     3960     3960     3988     3956
+  pager round trip, no page (PEEK)                                             2012     2020     2012     2020     2012
+  Over the boots: median of the medians [lowest, highest]; fastest sample; median p10 / p90; slowest sample.
+  read fault, cached file page                                                 3790 [3772, 3850]  fastest 3704  p10 3752  p90 3852  slowest 157978
+  read fault, page from the pager                                            272162 [258730, 289734]  fastest 19598  p10 157948  p90 445202  slowest 17086876
+  demand-zero write fault                                                      7232 [7200, 7254]  fastest 7122  p10 7148  p90 20596  slowest 15251410
+  mm request round trip (MM_REQ_ID)                                            1576 [1566, 1582]  fastest 1562  p10 1572  p90 1580  slowest 2528
+  pager round trip with a page (PG_READ)                                       3960 [3956, 3988]  fastest 3918  p10 3940  p90 4076  slowest 330424
+  pager round trip, no page (PEEK)                                             2012 [2012, 2020]  fastest 1992  p10 2002  p90 2032  slowest 36588
+
+
+What it costs, 1 CPU (medians of the boots' medians)
+-----------------------------------------------------
+  libpager's own round trip, PG_READ with a page:   19 256 cycles (7.4 us), against
+                                                    pagerd's 3 772: 15 500 more. Of it,
+                                                    pager_read_page itself ~18 000-25 500
+                                                    (its buffer's mmap ~10 200 and the
+                                                    buffer's first touch, a demand-zero
+                                                    fault, ~15 200, as an anonymous page
+                                                    costs any task: 14 392 for mmap,
+                                                    touch and munmap); libpager's copy
+                                                    into the reply and the buffer's
+                                                    vm_deallocate the rest.
+  libpager's round trip with no page (PG_UNLOCK):    3 192 cycles, against pagerd's PEEK
+                                                    1 824: what glibc's server loop,
+                                                    libports and libpager's demuxer add,
+                                                    ~1 370 (0.5 us).
+  a fault from the translator through libpager:    275 454 cycles (106 us), against
+                                                    pagerd's 18 534 (7.1 us). Expected from
+                                                    the parts: pagerd's fault less its
+                                                    round trip (18 534 - 3 772 = 14 762,
+                                                    mm and its helper) plus libpager's
+                                                    round trip (19 256): ~34 000. The rest,
+                                                    ~240 000, is the open finding below.
+  a fault on a page mm has:                          9 881 cycles (pagerd's client: 3 605)
+                                                    through a MAP_SHARED read mapping of
+                                                    a glibc client; not looked into
+                                                    further (p10 5 262).
+  mmap + first touch + munmap vs io_read of a page:
+      from the translator:  307 732 against 319 251 (io_read 4 % dearer: it is a
+                            MIG round trip plus the translator's own mapping, fault
+                            and copy through pager_memcpy)
+      from mm's cache:       30 541 against  26 151 (mmap 17 % dearer: io_map, then
+                            MAP_FILE, the fault and munmap, against one MIG round trip
+                            whose pager_memcpy maps and faults on the translator's side)
+
+The open finding: ~100 000 cycles on each hop between mm's helper and the
+translator (1 CPU)
+--------------------------------------------------------------------------
+  The fault's split: start to pager_read_page 121 572, inside 25 633, its end
+  to the fault's end 129 995. Each side carries ~100 000 cycles (~40 us) more
+  than its parts, and steadily (each boot's p10 and p90 close). A write fault
+  whose only pager call is PG_UNLOCK (the translator asks mm nothing) costs
+  218 145: the same two stalls. Not the PG_EVICTED queue (none came), not a
+  budget (2 ms apart: no better), not the pager's priority (pagerd moved to
+  the translator's priority, 100: its fault still 18 566, a scratch run not
+  kept in the tree), not the FPU (the kernel saves it eagerly). The hops in
+  question: mm answering the parked helper (reply_saved), the helper's Call
+  to a glibc thread of the translator (in libports' ReplyRecv with a 10 s
+  timeout), that thread's answer, the helper's Call to mm. pagerd's threads
+  (raw, J_FOREVER receives) make the same hops without the stall, and a
+  glibc client calling the same translator thread directly doesn't see it
+  (3 192 a round trip). It comes and goes: in boots 3 and 9 one test ran
+  without it (its fault ~64 000: 16 000 before, 26 000 in pager_read_page,
+  22 000 after), while later tests in the same boots had it again. Where it
+  is needs the kernel's view (a trace of the scheduler and timers at those
+  hops); the findings' Question 4.
+
+2 CPUs
+------
+  Everything that wakes another thread is slower, as step 6 found for pagerd
+  (its fault from the pager 272 162 here, 267 854 then): each woken thread
+  lands on the other, halted vCPU (step 6's Question 5, wake placement on a
+  nested VM). The translator's fault 447 564; inside pager_read_page its
+  buffer's mmap is now ~89 000 (a call to mm on the other CPU).

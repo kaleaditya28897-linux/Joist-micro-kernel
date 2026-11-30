@@ -62,7 +62,7 @@ $(BUILD)/elf.o: ../kernel/elf/elf.c ../kernel/elf/elf.h
 
 define libprog
 $(BUILD)/$(1).o: $(1)/$(1).c lib/joist.h lib/loader.h lib/work.h lib/testroot.h lib/fi.h ../kernel/elf/elf.h \
-                 lib/mmhost.h lib/cow.h $(MM)/mm_proto.h $(MM)/mmlib.h
+                 lib/mmhost.h lib/cow.h $(MM)/mm_proto.h $(MM)/mmlib.h pagertr/pagertr.h
 	@mkdir -p $$(@D)
 	$$(CC) $$(UFLAGS) -I../kernel/include -I../kernel/elf -I$(MM) -c $$< -o $$@
 $(BUILD)/$(1).elf: $(BUILD)/$(1).o $(BUILD)/string.o $(2) user.ld
@@ -110,6 +110,16 @@ $(eval $(call libprog,glibcroot,$(BUILD)/elf.o $(GLIBC_CONSOLE) $(GLIBC_HELLO)))
 GLIBCTEST ?=
 $(BUILD)/glibctest.elf: $(GLIBCTEST)
 	@[ -n "$(GLIBCTEST)" ] || { echo "GLIBCTEST: the ELF tools/phase5/glibc-test.sh built"; exit 1; }
+	@mkdir -p $(@D)
+	cp $< $@
+
+# Phase 6 step 8: libpager's test translator's client, a second glibc
+# program (user/pagertr, built outside by ../tools/phase6/pagertr.sh):
+# PAGERTEST names its ELF. The translator itself is GLIBCTEST's module, as
+# trans/hello is; glibcroot built with GT_PAGER starts both.
+PAGERTEST ?=
+$(BUILD)/pagertest.elf: $(PAGERTEST)
+	@[ -n "$(PAGERTEST)" ] || { echo "PAGERTEST: the ELF tools/phase6/pagertr.sh built"; exit 1; }
 	@mkdir -p $(@D)
 	cp $< $@
 

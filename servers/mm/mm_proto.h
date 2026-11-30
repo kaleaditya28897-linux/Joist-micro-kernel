@@ -113,8 +113,9 @@ enum {
  * later one). Each answered with MM_OK or an MM_E_* in r[0], when done. */
 enum {
     MM_REQ_PG_SYNC = MM_REQ_BASE + 0x200u, /* file page, pages: dirty ones written back */
-    MM_REQ_PG_FLUSH,                       /* file page, pages, 1 for pager_return (dirty pages
-                                            * dropped unwritten): unmapped and dropped */
+    MM_REQ_PG_FLUSH,                       /* file page, pages, 1 to drop dirty pages unwritten
+                                            * (libpager's pager_flush; 0, written back first:
+                                            * pager_return): unmapped and dropped */
     MM_REQ_PG_SIZE                         /* the file's size, in bytes: pages past it dropped */
 };
 #define MM_FILE_BADGE(f, gen) (1ull << 56 | (uint64_t)(gen) << 8 | (uint64_t)(f))
@@ -127,7 +128,8 @@ enum {
  * MM_HELPER_PERIOD; no priority inheritance). A helper never touches mm's
  * records: it calls mm's endpoint with its badge, its last pager call's
  * outcome in (r[1] 1 if there is one, r[2] its status, mmlib's MM_PR_*,
- * r[3] a PG_HELLO's size), and gets its next call out (r[0] the call,
+ * r[3] the pager's reply's r[1]: a PG_HELLO's size, a PG_READ's
+ * MM_PGR_WRITABLE), and gets its next call out (r[0] the call,
  * MM_PG_*, | mm's slot of the pager capability << 8; r[1] the file page;
  * r[2] the pool page's address for a READ or WRITE, the slot of the
  * capability to give for a HELLO; r[3] the file's size mm knows, for a

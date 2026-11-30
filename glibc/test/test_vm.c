@@ -21,8 +21,26 @@
  * permissions predicted, give mm's refusal as its Mach result, and leave
  * the table as it was on any refusal.
  *
+ * Phase 6 step 7: a file's mappings (__jv_map_file, vm_map of a memory
+ * object: mm's MM_REQ_MAP_FILE, the capability's name passed on), private
+ * or shared, marked in their entries, kept by every cut, shown by
+ * vm_region; mm refusing a shared writable one (the capability lacks
+ * write) is a protection failure; and msync's plan (__jv_sync_next): the
+ * shared file parts of a range, in order, a hole refused. The request
+ * numbers glibc's mm calls use are mm's own (mm_proto.h, mmlib.h).
+ *
  * usage: test-vm [SEEDS] */
 #include "joist-vm.h"
+#include "joist-sys.h"
+#include "mm_proto.h" /* (servers/mm: the Makefile's MM_DIR) */
+#include "mmlib.h"
+
+_Static_assert(JOIST_MM_MAP_ANON == MM_REQ_MAP_ANON && JOIST_MM_UNMAP == MM_REQ_UNMAP &&
+                   JOIST_MM_PROTECT == MM_REQ_PROTECT && JOIST_MM_MAP_FILE == MM_REQ_MAP_FILE &&
+                   JOIST_MM_SYNC == MM_REQ_SYNC,
+               "glibc's mm requests are mm's");
+_Static_assert(JV_MM_W == MM_W && JV_MM_X == MM_X && JV_MM_NONE == MM_NONE && JV_MM_SHARED == MM_SHARED,
+               "glibc's permissions are mm's");
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +53,7 @@
 
 static struct jv_table T;
 static unsigned failed;
+static uint32_t fk; /* vm_region's kind, where a test doesn't look at it */
 
 #define CHECK(c)                                                                  \
     do {                                                                          \
@@ -49,6 +68,7 @@ static unsigned failed;
 static int prot[NP + 1];
 static unsigned char start[NP + 1];
 static unsigned char held[NP + 1]; /* in a held reservation (__jv_hold) */
+static unsigned char kind[NP + 1]; /* a file's (jv_res's file: JV_FILE, JV_FILE_SHARED) */
 
 static void model_init(void)
 {
@@ -56,6 +76,7 @@ static void model_init(void)
         prot[p] = -1;
         start[p] = 0;
         held[p] = 0;
+        kind[p] = 0;
     }
     __jv_init(&T);
 }
@@ -82,6 +103,14 @@ static void m_reserve(uint64_t a, uint64_t n, int pr)
         prot[p] = pr;
         start[p] = p == a;
         held[p] = 0;
+        kind[p] = 0;
+    }
+}
+static void m_map_file(uint64_t a, uint64_t n, int pr, int shared)
+{
+    m_reserve(a, n, pr);
+    for (uint64_t p = a; p < a + n; p++) {
+        kind[p] = (unsigned char)(JV_FILE | (shared ? JV_FILE_SHARED : 0u));
     }
 }
 static void m_hold(uint64_t a, uint64_t n)
@@ -106,6 +135,7 @@ static void m_release(uint64_t a, uint64_t n)
         prot[p] = -1;
         start[p] = 0;
         held[p] = 0;
+        kind[p] = 0;
     }
     if (a + n < NP && prot[a + n] >= 0) {
         start[a + n] = 1;
@@ -140,7 +170,7 @@ static int agree(void)
             i++;
         }
         if (i == 0 || p >= T.r[i - 1].page + T.r[i - 1].pages || T.r[i - 1].prot != (uint32_t)prot[p] ||
-            T.r[i - 1].held != held[p]) {
+            T.r[i - 1].held != held[p] || T.r[i - 1].file != kind[p]) {
             return __LINE__;
         }
         if (p + 1 < NP && prot[p + 1] < 0 && p + 1 != T.r[i - 1].page + T.r[i - 1].pages) {
@@ -168,7 +198,7 @@ static int agree(void)
         while (!start[s]) {
             s--;
         }
-        if (e != JV_OK || r.page != s || r.prot != (uint32_t)prot[q]) {
+        if (e != JV_OK || r.page != s || r.prot != (uint32_t)prot[q] || r.file != kind[q]) {
             return __LINE__;
         }
     }
@@ -215,9 +245,11 @@ static int predict_reserve(uint64_t a, uint64_t n)
 static unsigned entries_after(int protect, uint64_t a, uint64_t n)
 {
     int sp[NP + 1];
-    unsigned char ss[NP + 1];
+    unsigned char ss[NP + 1], sh[NP + 1], sk[NP + 1];
     memcpy(sp, prot, sizeof sp);
     memcpy(ss, start, sizeof ss);
+    memcpy(sh, held, sizeof sh);
+    memcpy(sk, kind, sizeof sk);
     if (protect) {
         m_protect(a, n, 0);
     } else {
@@ -226,6 +258,8 @@ static unsigned entries_after(int protect, uint64_t a, uint64_t n)
     unsigned e = entries();
     memcpy(prot, sp, sizeof sp);
     memcpy(start, ss, sizeof ss);
+    memcpy(held, sh, sizeof sh);
+    memcpy(kind, sk, sizeof sk);
     return e;
 }
 static int predict_release(uint64_t a, uint64_t n)
@@ -313,9 +347,84 @@ static struct {
     int req;
     uint64_t page, pages;
     uint32_t perms;
+    uint64_t fpage;
+    uint32_t obj;
     unsigned calls;
     int answer;
 } mm;
+
+#define JV_MM_MAP_FILE 9 /* the fake's record of a MM_REQ_MAP_FILE */
+int __joist_vm_mm_file(uint64_t page, uint64_t pages, uint32_t perms, uint64_t file_page, uint32_t obj)
+{
+    mm.req = JV_MM_MAP_FILE;
+    mm.page = page;
+    mm.pages = pages;
+    mm.perms = perms;
+    mm.fpage = file_page;
+    mm.obj = obj;
+    mm.calls++;
+    return mm.answer;
+}
+
+/* msync's plan, from the model: each shared file part of [a, end), its
+ * reservation's pages in the range, in order (at most NP parts); -1 at a
+ * hole met before the range's end. The number of parts, or -1. */
+static int m_sync_plan(uint64_t a, uint64_t end, uint64_t part[][2])
+{
+    int k = 0;
+    for (uint64_t p = a; p < end;) {
+        if (prot[p] < 0) {
+            return -1;
+        }
+        uint64_t q = p + 1;
+        while (q < end && prot[q] >= 0 && !start[q]) {
+            q++;
+        }
+        if (kind[p] & JV_FILE_SHARED) {
+            part[k][0] = p;
+            part[k][1] = q - p;
+            k++;
+        }
+        p = q;
+    }
+    return k;
+}
+
+/* The table's plan, as msync walks it: the same parts, or -1 if it met a
+ * hole (none of the parts after it). */
+static int t_sync_plan(uint64_t a, uint64_t end, uint64_t part[][2])
+{
+    int k = 0;
+    for (uint64_t at = a, n = 0; at < end; at += n) {
+        int e = __jv_sync_next(&T, &at, end, &n);
+        if (e == JV_NO_SPACE) {
+            break;
+        }
+        if (e != JV_OK) {
+            return -1;
+        }
+        if (n == 0 || k == (int)NP) {
+            return -2; /* no progress */
+        }
+        part[k][0] = at;
+        part[k][1] = n;
+        k++;
+    }
+    return k;
+}
+
+/* The plans agree: the model's parts, or a hole; the table's parts before
+ * its hole are the model's first ones. */
+static int plans_agree(uint64_t a, uint64_t end)
+{
+    static uint64_t mp[NP][2], tp[NP][2];
+    int mk = m_sync_plan(a, end, mp), tk = t_sync_plan(a, end, tp);
+    if (mk >= 0) {
+        return tk == mk && memcmp(mp, tp, sizeof mp[0] * (size_t)mk) == 0;
+    }
+    /* A hole: msync checks first (the same walk), and writes nothing. */
+    return tk == -1;
+}
 
 int __joist_vm_mm(int req, uint64_t page, uint64_t pages, uint32_t perms)
 {
@@ -393,11 +502,11 @@ static void directed_calls(void)
           mm.perms == 0);
     m_protect(2, 1, 1);
     at = PG(2) + 9;
-    CHECK(__jv_vm_region(&T, &at, &size, &pr) == JV_OK && at == PG(2) && size == PG(1) && pr == 1);
+    CHECK(__jv_vm_region(&T, &at, &size, &pr, &fk) == JV_OK && at == PG(2) && size == PG(1) && pr == 1);
     at = PG(3);
-    CHECK(__jv_vm_region(&T, &at, &size, &pr) == JV_OK && at == PG(JV_LO) && size == PG(1) && pr == 3);
+    CHECK(__jv_vm_region(&T, &at, &size, &pr, &fk) == JV_OK && at == PG(JV_LO) && size == PG(1) && pr == 3);
     at = PG(JV_LO + 5);
-    CHECK(__jv_vm_region(&T, &at, &size, &pr) == JV_NO_SPACE);
+    CHECK(__jv_vm_region(&T, &at, &size, &pr, &fk) == JV_NO_SPACE);
     CHECK(agree() == 0);
 }
 
@@ -435,7 +544,7 @@ static void directed_hold(void)
     CHECK(__jv_allocate(&T, &at, PG(1), 0, 0, JV_PROT_READ) == JV_NO_SPACE);
     CHECK(mm.calls == 0 && agree() == 0);
     a = PG(h) + 5;
-    CHECK(__jv_vm_region(&T, &a, &s, &pr) == JV_OK && a == PG(h) && s == PG(8) &&
+    CHECK(__jv_vm_region(&T, &a, &s, &pr, &fk) == JV_OK && a == PG(h) && s == PG(8) &&
           pr == (JV_PROT_READ | JV_PROT_WRITE));
     /* Given up only at its first page, and only if held. */
     CHECK(__jv_unhold(&T, h + 1) == JV_INVALID_ADDRESS);
@@ -454,6 +563,80 @@ static void directed_hold(void)
     CHECK(__jv_hold(&T, 1, 1, &h) == JV_RESOURCE_SHORTAGE && agree() == 0);
 }
 
+/* A file's mappings (Phase 6 step 7): placed as anonymous memory is, mm
+ * asked with the capability's name, the file page and MM_SHARED; marked,
+ * the marks kept by cuts (vm_deallocate inside one, vm_protect of part);
+ * vm_region's kind; a shared writable mapping mm refuses is a protection
+ * failure, any other refusal as for anonymous memory; no access refused
+ * before mm; msync's plan. */
+static void directed_files(void)
+{
+    uint64_t at, s;
+    uint32_t pr, k;
+    model_init();
+    mm.answer = 0;
+    mm.calls = 0;
+    at = 0;
+    CHECK(__jv_map_file(&T, &at, PG(4), 0, 1, JV_PROT_READ, 0, 7, 123) == JV_OK);
+    CHECK(at == PG(JV_LO) && mm.calls == 1 && mm.req == JV_MM_MAP_FILE && mm.page == JV_LO && mm.pages == 4 &&
+          mm.perms == 0 && mm.fpage == 7 && mm.obj == 123);
+    m_map_file(JV_LO, 4, JV_PROT_READ, 0);
+    at = PG(20);
+    CHECK(__jv_map_file(&T, &at, PG(6), 0, 0, JV_PROT_READ | JV_PROT_WRITE, 1, 0, 9) == JV_OK);
+    CHECK(at == PG(20) && mm.page == 20 && mm.pages == 6 && mm.perms == (JV_MM_W | JV_MM_SHARED));
+    m_map_file(20, 6, JV_PROT_READ | JV_PROT_WRITE, 1);
+    at = PG(2);
+    CHECK(__jv_allocate(&T, &at, PG(2), 0, 0, JV_PROT_READ) == JV_OK);
+    m_reserve(2, 2, JV_PROT_READ);
+    CHECK(agree() == 0);
+    at = PG(21);
+    CHECK(__jv_vm_region(&T, &at, &s, &pr, &k) == JV_OK && at == PG(20) && s == PG(6) &&
+          k == (JV_FILE | JV_FILE_SHARED));
+    at = PG(JV_LO);
+    CHECK(__jv_vm_region(&T, &at, &s, &pr, &k) == JV_OK && k == JV_FILE);
+    at = PG(2);
+    CHECK(__jv_vm_region(&T, &at, &s, &pr, &k) == JV_OK && k == 0);
+    /* Cuts keep the marks. */
+    CHECK(__jv_deallocate(&T, PG(22), PG(1)) == JV_OK);
+    m_release(22, 1);
+    CHECK(__jv_vm_protect(&T, PG(24), PG(1), JV_PROT_READ) == JV_OK);
+    m_protect(24, 1, JV_PROT_READ);
+    CHECK(agree() == 0);
+    /* msync's plan: the shared parts, a reservation at a time; a hole. */
+    CHECK(plans_agree(20, 22) && plans_agree(23, 26) && plans_agree(JV_LO, JV_LO + 4) && plans_agree(2, 4));
+    CHECK(plans_agree(20, 26) == 1); /* (a hole at 22) */
+    uint64_t pp = 23, pn = 0;
+    CHECK(__jv_sync_next(&T, &pp, 26, &pn) == JV_OK && pp == 23 && pn == 1);
+    pp = 24;
+    CHECK(__jv_sync_next(&T, &pp, 26, &pn) == JV_OK && pp == 24 && pn == 1);
+    pp = 20;
+    CHECK(__jv_sync_next(&T, &pp, 26, &pn) == JV_OK && pp == 20 && pn == 2);
+    pp = 22;
+    CHECK(__jv_sync_next(&T, &pp, 26, &pn) == JV_INVALID_ADDRESS);
+    pp = 2;
+    CHECK(__jv_sync_next(&T, &pp, 4, &pn) == JV_NO_SPACE);
+    /* Refusals: no access (mm not asked); mm's, the table unchanged (an
+     * entry freed first: the small table holds 6). */
+    CHECK(__jv_deallocate(&T, PG(2), PG(2)) == JV_OK);
+    m_release(2, 2);
+    mm.calls = 0;
+    at = PG(30);
+    CHECK(__jv_map_file(&T, &at, PG(1), 0, 0, 0, 0, 0, 9) == JV_INVALID_ARGUMENT && mm.calls == 0);
+    CHECK(__jv_map_file(&T, &at, PG(1), 0, 0, 7, 0, 0, 9) == JV_PROTECTION_FAILURE && mm.calls == 0);
+    CHECK(__jv_map_file(&T, &at, 0, 0, 0, 1, 0, 0, 9) == JV_INVALID_ARGUMENT && mm.calls == 0);
+    at = PG(21);
+    CHECK(__jv_map_file(&T, &at, PG(1), 0, 0, 1, 1, 0, 9) == JV_NO_SPACE && mm.calls == 0);
+    mm.answer = 1;
+    at = PG(30);
+    CHECK(__jv_map_file(&T, &at, PG(1), 0, 0, JV_PROT_READ | JV_PROT_WRITE, 1, 0, 9) == JV_PROTECTION_FAILURE);
+    CHECK(__jv_map_file(&T, &at, PG(1), 0, 0, JV_PROT_READ | JV_PROT_WRITE, 0, 0, 9) == JV_INVALID_ADDRESS);
+    CHECK(__jv_map_file(&T, &at, PG(1), 0, 0, JV_PROT_READ, 1, 0, 9) == JV_INVALID_ADDRESS);
+    mm.answer = 5;
+    CHECK(__jv_map_file(&T, &at, PG(1), 0, 0, JV_PROT_READ, 1, 0, 9) == JV_FAILURE && at == PG(30));
+    mm.answer = 0;
+    CHECK(agree() == 0);
+}
+
 static int predict_perms(uint32_t pr)
 {
     if ((pr & 6u) == 6u) {
@@ -465,7 +648,7 @@ static int predict_perms(uint32_t pr)
     return (int)((pr & 2u ? JV_MM_W : 0) | (pr & 4u ? JV_MM_X : 0));
 }
 
-static unsigned calls_counts[5][8];
+static unsigned calls_counts[6][8];
 
 static uint64_t rng;
 static uint64_t rnd(void)
@@ -616,6 +799,9 @@ static uint64_t rsize(void)
     return rnd() % 4u == 0 && n > 0 ? PG(n) - rnd() % PG(1) : PG(n);
 }
 
+static unsigned plan_counts[3]; /* msync's plans: a hole, no shared part, some */
+static uint64_t plan_scratch[NP][2];
+
 /* Seeded sequences of the vm_* calls, mm refusing one in five. */
 static void property_calls(unsigned seeds)
 {
@@ -626,7 +812,11 @@ static void property_calls(unsigned seeds)
         for (unsigned step = 0; step < 300; step++) {
             uint64_t addr = raddr(), size = rsize(), mask = 0, at = addr;
             uint32_t vp = (uint32_t)(rnd() % 8u);
-            int op = rnd() % 10u == 0 ? 4 : (int)(rnd() % 4u), e, w = JV_OK;
+            unsigned pick = (unsigned)(rnd() % 10u);
+            int op = pick == 0 ? 4 : pick <= 2 ? 5 : (int)(rnd() % 4u), e, w = JV_OK;
+            int shared = (int)(rnd() % 2u);
+            uint64_t fpage = rnd() % 100u;
+            uint32_t obj = 1u + (uint32_t)(rnd() % 50u);
             uint64_t hp = 0;
             int perms = predict_perms(vp);
             /* The pages of [addr, addr + size), or none if past the end. */
@@ -684,6 +874,28 @@ static void property_calls(unsigned seeds)
                     mm_req = w == JV_OK ? JV_MM_MAP_ANON : 0;
                 }
                 break;
+            case 5: { /* a file's (Phase 6 step 7), anywhere or fixed */
+                int anywhere = (int)(rnd() % 2u);
+                if (anywhere) {
+                    size = size > PG(16) ? 1 + size % PG(16) : size;
+                    n = (size + PG(1) - 1) >> JV_PAGE_SHIFT;
+                }
+                e = __jv_map_file(&T, &at, size, 0, anywhere, vp, shared, fpage, obj);
+                if (size == 0 || (!anywhere && !fits)) {
+                    w = JV_INVALID_ARGUMENT;
+                } else if (perms < 0) {
+                    w = JV_PROTECTION_FAILURE;
+                } else if (perms == (int)JV_MM_NONE) {
+                    w = JV_INVALID_ARGUMENT;
+                } else {
+                    w = anywhere ? predict_find(n, 1, &a) : JV_OK;
+                    if (w == JV_OK) {
+                        w = predict_reserve(a, n);
+                    }
+                    mm_req = w == JV_OK ? JV_MM_MAP_FILE : 0;
+                }
+                break;
+            }
             case 4: /* libc's own: held (mm isn't asked) */
                 n = 1 + rnd() % 8u;
                 e = __jv_hold(&T, n, 1, &hp);
@@ -707,7 +919,12 @@ static void property_calls(unsigned seeds)
                 }
                 break;
             }
-            if (mm_req != 0) {
+            if (mm_req == JV_MM_MAP_FILE) {
+                CHECK(mm.calls == 1 && mm.req == mm_req && mm.page == a && mm.pages == n &&
+                      mm.perms == ((uint32_t)perms | (shared ? JV_MM_SHARED : 0u)) && mm.fpage == fpage &&
+                      mm.obj == obj);
+                w = mm.answer == 1 && shared && (perms & (int)JV_MM_W) ? JV_PROTECTION_FAILURE : mach_of(mm.answer);
+            } else if (mm_req != 0) {
                 CHECK(mm.calls == 1 && mm.req == mm_req && mm.page == a && mm.pages == n &&
                       (mm_req == JV_MM_UNMAP || mm.perms == (uint32_t)perms));
                 w = mach_of(mm.answer);
@@ -723,6 +940,9 @@ static void property_calls(unsigned seeds)
             } else if (op <= 1) {
                 CHECK(at == PG(a));
                 m_reserve(a, n, (int)vp);
+            } else if (op == 5) {
+                CHECK(at == PG(a));
+                m_map_file(a, n, (int)vp, shared);
             } else if (op == 2 && size != 0) {
                 m_release(a, n);
             } else if (op == 3 && size != 0) {
@@ -734,8 +954,13 @@ static void property_calls(unsigned seeds)
             uint32_t rp = 0;
             struct jv_res r;
             int re = __jv_region(&T, addr >> JV_PAGE_SHIFT, &r);
-            CHECK(__jv_vm_region(&T, &ra, &rs, &rp) == re &&
-                  (re != JV_OK || (ra == PG(r.page) && rs == PG(r.pages) && rp == r.prot)));
+            CHECK(__jv_vm_region(&T, &ra, &rs, &rp, &fk) == re &&
+                  (re != JV_OK || (ra == PG(r.page) && rs == PG(r.pages) && rp == r.prot && fk == r.file)));
+            /* msync's plan over a range. */
+            uint64_t pa = 1 + rnd() % (NP - 1u);
+            uint64_t pe = pa + rnd() % (NP - pa + 1u);
+            CHECK(plans_agree(pa, pe));
+            plan_counts[m_sync_plan(pa, pe, plan_scratch) < 0 ? 0 : m_sync_plan(pa, pe, plan_scratch) == 0 ? 1 : 2]++;
             int line = agree();
             if (line != 0) {
                 fprintf(stderr, "test-vm: calls, seed %u step %u: op %d (%d): disagrees (%d)\n", seed, step, op,
@@ -754,6 +979,7 @@ int main(int argc, char **argv)
     property(seeds);
     directed_calls();
     directed_hold();
+    directed_files();
     property_calls(seeds);
     static const char *const names[5] = {"anywhere", "anywhere", "fixed", "release", "protect"};
     for (unsigned op = 1; op < 5; op++) {
@@ -776,6 +1002,16 @@ int main(int argc, char **argv)
     fprintf(stderr, "test-vm: held     (among the calls) OK=%u NO_SPACE=%u RESOURCE_SHORTAGE=%u\n",
             calls_counts[4][0], calls_counts[4][3], calls_counts[4][6]);
     CHECK(calls_counts[4][0] > 0);
+    {
+        unsigned *c = calls_counts[5];
+        fprintf(stderr, "test-vm: map_file OK=%u INVALID_ADDRESS=%u PROTECTION_FAILURE=%u NO_SPACE=%u "
+                        "INVALID_ARGUMENT=%u FAILURE=%u RESOURCE_SHORTAGE=%u\n",
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6]);
+        CHECK(c[0] > 0 && c[1] > 0 && c[2] > 0 && c[3] > 0 && c[4] > 0 && c[5] > 0 && c[6] > 0);
+        fprintf(stderr, "test-vm: msync's plans: a hole %u, nothing shared %u, shared parts %u\n", plan_counts[0],
+                plan_counts[1], plan_counts[2]);
+        CHECK(plan_counts[0] > 0 && plan_counts[1] > 0 && plan_counts[2] > 0);
+    }
     static const char *const cnames[4] = {"allocate", "fixed", "dealloc", "vm_prot"};
     for (unsigned op = 0; op < 4; op++) {
         unsigned *c = calls_counts[op];

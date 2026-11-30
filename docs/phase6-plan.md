@@ -931,3 +931,175 @@ Accepted by the owner (2026-11-27), with:
   checking-kernel selftests of the whole on joist-dev2.
 - *Question 2:* the alias badge in libports (item 2).
 - *Question 3:* `mm` uses `write_lock` now (item 5).
+
+### Steps 7 and 8: libpager on Joist, glibc's `mmap` of a file, libpager's test translator (2026-11-27, by a P53 hand-off, `/srv/joist/handoff/p6-step7`)
+
+Step 7's design (accepted 2026-11-27) built, item by item; the choices
+inside it are the implementation's, so *(changeable)*. Item 5 (`mm` acting
+on `write_lock`) is pve1's hand-off; here libpager sets `MM_PGR_WRITABLE`
+and the tests check data, so they pass with either `mm`.
+
+- **libports' alias badge** (item 2): `ports_joist_alias (port, badge)`,
+  `ports_joist_alias_right (port)`: a second receive right in the port's
+  bucket, its payload the alias badge, in a table of aliases beside the
+  table of badges; looked up as the port; its senders hold a reference
+  until their own no-senders; removed with the port (destroyed: its
+  senders' reference deferred as the port's own; cleaned). glibc's name
+  table moves its counter badges to `[1 << 62, 1 << 63)`, so a payload may
+  carry bit 63 (`MM_PAGER_W`) and a port without one never reads as
+  writable *(the owner's question 5)*. libports' test gains `part_alias`.
+- **libpager** (items 1, 2, 8), Joist's files over the Hurd's in
+  `hurd/joist/libpager/`, built by `tools/phase5/hurd-libs.sh` (19 objects;
+  the asynchronous protocol's 10 files and MIG's `memory_object` server not
+  built): a new `demuxer.c` serving 0033's `PG_*` (HELLO keeps mm's
+  capability and answers the extent; READ copies `pager_read_page`'s page
+  into the reply, `PG_PAST_END` past the extent, `write_lock` clear as
+  `MM_PGR_WRITABLE`; WRITE drops stale writes, 0033's rule and a page cut
+  off by a shrink until mm reads it again; UNLOCK; EVICTED if asked), the
+  rest MIG's; `pager_sync`/`_some` `MM_REQ_PG_SYNC`, `pager_flush`/`_some`
+  `MM_REQ_PG_FLUSH` dropping dirty pages, `pager_return`/`_some` writing
+  them back first (upstream's meaning: *the owner's question 1*),
+  `pager_joist_set_size` `MM_REQ_PG_SIZE`, all waiting for mm's answer;
+  `pager_start_workers` the bucket's libports pool (at least
+  `MM_SERVER_HELPERS + 1`), inhibit and resume the bucket's RPCs;
+  `pager_shutdown` upstream's; `pager_offer_page` `EOPNOTSUPP`, attributes
+  kept without effect; `pager_get_port` the writable (alias) capability,
+  `pager_create_ro_port` the port's own; `pager-memcpy.c` rewritten for
+  clang, no fault recovery until Phase 7's signals.
+- **glibc** (item 3): `vm_map` of a memory object is `MM_REQ_MAP_FILE` (the
+  capability copied into the message; private if `copy`); the reservation
+  marked a file's (shared or private), kept by every cut; `vm_deallocate`,
+  `vm_protect` as for anonymous memory; `vm_region` says shared; Joist's own
+  `msync.c` (`MM_REQ_SYNC` for each shared part, `MS_ASYNC` as `MS_SYNC`,
+  `MS_INVALIDATE` nothing; `EINVAL`, `ENOMEM` checked first). `mmap`
+  unchanged: its read-write case fails `EACCES` with two objects *(the
+  owner's question 2)*. `glibc/test`'s `test_vm.c` gains file kinds,
+  `__jv_map_file` in the property test and msync's plan against the model;
+  10 mutations. glibc rebuilt in `~/joist-p5s10/wg`.
+- **The test translator** (item 6): `user/pagertr` (`pagertr.c`, a
+  libtrivfs translator over libpager, one 3 MiB file, pages from their
+  offset, written pages kept, `io_map` returning both capabilities,
+  `file_set_size` (the Hurd has no `io_truncate`) calling
+  `pager_joist_set_size`, an injected `pager_read_page` error, io_read and
+  io_write through `pager_memcpy`; `pagertest.c`, a glibc client with its
+  own exception handler), built by `tools/phase6/pagertr.sh`, started by
+  `glibcroot -DGT_PAGER`. Checked: private reads and writes (a private
+  write seen by nothing else), shared writes seen by a second mapping and
+  io_read at once, by the translator after msync; msync's errors; a shared
+  write through the read-only capability `EACCES` from mmap and refused by
+  mm through vm_map; past the end `BUS_ADRERR`; the error `BUS_OBJERR`;
+  `pager_sync`, `pager_return`, `pager_flush`, `pager_offer_page`; a
+  truncation (pages past it `BUS_ADRERR` though mm had them); the
+  translator killed mid-run (cached pages served through a second mapping,
+  the rest `BUS_OBJERR`, io_read failing, mmap refused). On 1, 2 and 4 CPUs,
+  emulated and under KVM, and on the checking kernel. Found: a client may
+  send the pager's requests itself, `PG_WRITE` through the read-only
+  capability included *(the owner's question 3)*.
+- **Measured** (item 7; `docs/phase6-data/step7-libpager/measurements.txt`,
+  KVM on joist-dev2, 1 CPU, 10 boots): a fault from the translator 275 454
+  cycles against pagerd's 18 534; libpager's own round trip 19 256 with a
+  page (pagerd's 3 772: the page's buffer is an mmap and a first-touch
+  fault) and 3 192 without (pagerd's 1 824); ~100 000 cycles on each hop
+  between mm's helper and the translator's thread unexplained *(the
+  owner's question 4)*. mmap + first touch against io_read of a page:
+  307 732 / 319 251 from the translator, 30 541 / 26 151 cached.
+- **Runs:** `make -C model check` 356 tests in each of six builds, `mutate` 438 of 438; `make -C kernel test` 61, `mutate` 64 of 64; `make -C glibc/test check`, `mutate` 51 of 51; `make -C kernel check` on joist-dev2 with GLIBCTEST, HELLO and PAGERTR: exit 0, 117 selftests (the seven `pagertr` runs among them), 35 artifacts reproducible; libports' test seeds 1-7 on 1, 2 and 4 CPUs (one failure in 50 runs, also seen on main).
+- **Not in this step:** libdiskfs and ext2fs (Phase 8); `pager_memcpy`'s
+  fault recovery (Phase 7's signals); fork's inheritance of file mappings.
+
+### Step 7, item 5: `mm` acts on libpager's `write_lock` (2026-11-27, by a pve1 container-100 hand-off, `/root/handoff/p6-wlock`)
+
+Item 5 of step 7's design (accepted 2026-11-27), built in `mm`, `pagerd` and
+`pageroot`; the choices inside it are the implementation's, so *(changeable)*.
+
+- **`mmlib`, host first:** a cached page carries `wok`, set when its
+  PG_READ's outcome says MM_PGR_WRITABLE (`mm_jobres.writable`). A write to a
+  present read-only page of a MAP_SHARED file region whose capability carries
+  MM_PAGER_W (`fwrite`), with `wok`: dirty and writable at once, no PG_UNLOCK.
+  Without `wok`, MAP_PRIVATE (COW, as before), a page in a helper's hands
+  (waits) or a dead server's (BUS_OBJERR, as a clean page's first write was):
+  as before. `wok` goes with the page (eviction, PG_FLUSH and pager_return,
+  PG_SIZE, a failed read) and at every write-back (sync, flush, eviction's), so
+  the next read decides again; a page read for a read fault with it and written
+  later needs no PG_UNLOCK either. `mm_check`: no `wok` on a page with no file or
+  in a helper's hands. MM_PAGER_W's test there is defence in depth: a MAP_SHARED
+  region never holds W without it (`mm_map_file` and `mm_protect` refuse), so
+  its host test makes that record by hand.
+- **Tests:** 3 unit tests (`test_mm.c`: the simulated server sets the flag per
+  file): a write fault on a page not cached and one read first, both with no
+  PG_UNLOCK, a second mapping seeing them, msync writing both; file 1 of the
+  same server without the flag PG_UNLOCKing; after a write-back the flag gone;
+  MAP_PRIVATE never reaching the file; without MM_PAGER_W refused; the flag lost
+  by eviction (reread without it: PG_UNLOCK), by PG_FLUSH and by PG_SIZE, kept
+  by a page still cached. The refinement test: file 1's reads mostly set the
+  flag (files 0 and 2, the same and the other server, never), and its server
+  holds each page's lock as libpager would (locked, unlocked by PG_UNLOCK, read
+  writable) and refuses a PG_UNLOCK of a page read writable and a write-back of
+  one neither unlocked nor read writable; floors on reads with the flag,
+  PG_UNLOCKs of both files and write-backs never unlocked (220, 63, 29, 28 a
+  run). 359 tests in each of the six builds of `make -C model check`.
+- **Mutations:** 7 new (`mmf-writable-*`): the flag ignored, never taken from
+  the outcome, honoured without MM_PAGER_W, honoured for MAP_PRIVATE, kept with
+  the page dropped, kept across a write-back, a page made writable but not
+  dirty: each caught by a behavioural check (PG_UNLOCK counts, the pager's
+  data), all but the MM_PAGER_W one by the refinement test too. `make -C model
+  mutate`: **445 of 445** (MUTATE_JOBS=8, the whole list, 2 h 28 min).
+- **`mm.c`:** a READ's outcome (the pager's r[1], which the helper returns in
+  r[3]) passes MM_PGR_WRITABLE to `mmlib`.
+- **`pagerd`:** PGD_WRITABLE, a mask of files whose reads say MM_PGR_WRITABLE
+  (0 by default); PG_UNLOCKs counted a file (`user/lib/work.h`).
+- **`pageroot`:** `test_write_lock`, on a pager of its own: shared writes by
+  four threads to a file read writable and by two to another of the same pager
+  without, at once, msync, checked at the pager and through a second mapping;
+  no PG_UNLOCK reaches the first, the second asks a page at least; then 400
+  pages read through the 256-page pool evict everything and the first file is
+  written again, each page read writable again, still no PG_UNLOCK.
+  `kernel/test/selftest.sh` expects "page: write_lock ok" in every pageroot run.
+- **Runs (pve1, container 100: no KVM):** `make -C model check` (exit 0) and
+  `make -C model mutate` 445 of 445; `make -C kernel test` 61 tests.
+  **The selftests were not booted:** the container has no Limine (no
+  `/usr/share/limine`, no source to build it, no downloads), so no ISO can be
+  made; the kernel and every user program of the pageroot and mmroot builds
+  were built (`-Werror`), and `pageroot`'s new test has never run. pageroot and
+  mmroot on 1, 2 and 4 CPUs emulated, under KVM and on the checking kernel are
+  for joist-dev2 at the merge.
+- **Found on the way:** a write fault on a MAP_SHARED page not yet mapped that
+  needs PG_UNLOCK resumes with the page read-only (the re-step finds it mapped
+  and doesn't protect it), so the thread faults once more before it can write;
+  one extra fault, not a wrong result; left as it was (a page writable at once
+  doesn't have it).
+- **Not in this item:** libpager setting the flag (the P53's hand-off).
+
+- **The owner's answers (2026-11-29) to both hand-offs' questions:**
+  - *`pager_flush` and `pager_return`:* upstream's meaning kept (`pager_return`
+    writes dirty pages back, `pager_flush` drops them); 0033's table and
+    `mm`'s comments, which had them reversed, corrected.
+  - *glibc's `mmap` of a file read-write:* Joist gets its own `mmap.c`, the
+    Hurd's with one change: with both of `io_map`'s objects valid, a
+    `MAP_SHARED` mapping uses the writable one and a `MAP_PRIVATE` one the
+    read-only one (next commit).
+  - *A client sending 0033's requests itself:* a hole; 0033 amended so that
+    `PG_HELLO`'s reply gives `mm` a capability of its own for every later
+    request, and libpager serves page requests only on it (next commit,
+    before anything is pushed).
+  - *The ~100 000 cycles a hop between `mm`'s helper and a glibc server's
+    thread:* investigated next, with a kernel trace, before Phase 8; with
+    the bare-P53 measurement of step 6's question 5.
+  - *The name table's counter badges below bit 63; libports' test failing 1
+    in 21 on 4 CPUs on main too; a dead server's page read writable refused
+    at its first write:* accepted as they are (the flaky test for Phase 7).
+  - *The flag after a write-back:* cleared, as built (the design's rule),
+    not kept as Mach keeps a page unlocked through a sync.
+  - *pve1 could not boot (no Limine in container 100):* pageroot's new
+    test, and every selftest, run on joist-dev2 at the merge.
+- **At the merge (2026-11-29):** both patches applied cleanly together. On
+  its first boot, pageroot's `write_lock` test failed in all seven runs:
+  its two writers wrote 32 + 24 pages to one `pagerd`, which keeps 48, so
+  the second `msync`'s write-back found the store full. That was the
+  test's mistake, not `mm`'s. The second writer now writes 16 pages
+  (`cfg_wl_small`, the test's bounds with it). Its five clients and a
+  pager then left the root out of memory two tests later (the root keeps
+  every image it loads), so pageroot's root pool is 16 MiB
+  (`RUN_POOL_PAGES=1024u` in `selftest.sh`, as glibc's tests set it). Then `make -C kernel check`
+  on joist-dev2, with GLIBCTEST, HELLO and PAGERTR from step 7's rebuild:
+  see the commit.

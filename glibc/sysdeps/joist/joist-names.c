@@ -21,9 +21,14 @@
 
 #include <stddef.h>
 
-/* Badges for receive rights without a payload: above any address, so
-   never one a payload (a pointer) could be.  */
-#define FIRST_BADGE (1ull << 63)
+/* Badges for receive rights without a payload: from FIRST_BADGE, above
+   any address, so never one a payload (a pointer) could be; a payload in
+   their range, [FIRST_BADGE, LAST_BADGE), is refused.  Below bit 63
+   (Phase 6 step 7): a pager capability's badge has decision 0033's write
+   bit there (mm_proto.h's MM_PAGER_W), which libpager's alias badge needs
+   in a payload, and which a port without one must not read as.  */
+#define FIRST_BADGE (1ull << 62)
+#define LAST_BADGE (1ull << 63)
 
 void
 __jn_init (struct jn_table *t, uint32_t fixed)
@@ -602,7 +607,7 @@ __jn_set_payload (struct jn_table *t, uint32_t name, uint64_t payload)
     return JN_INVALID_RIGHT;
   if (e->badge == payload)
     return JN_OK;
-  if (e->minted || payload >= FIRST_BADGE)
+  if (e->minted || (payload >= FIRST_BADGE && payload < LAST_BADGE))
     return JN_INVALID_RIGHT;
   e->badge = payload;
   return JN_OK;

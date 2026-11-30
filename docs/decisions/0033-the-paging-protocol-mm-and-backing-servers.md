@@ -91,7 +91,7 @@ served by libpager. Five requests from `mm`, three from the server.
 | Request | What `mm` does |
 |---|---|
 | `MM_REQ_PG_SYNC(file, page, n)` | writes back the dirty pages in the range (by helper), answers when done |
-| `MM_REQ_PG_FLUSH(file, page, n)` | unmaps the range's pages from every mapper and drops them from the cache, dirty ones written first (`pager_return`: the same, dirty ones not written) |
+| `MM_REQ_PG_FLUSH(file, page, n)` | unmaps the range's pages from every mapper and drops them from the cache, dirty ones written first (`pager_return`); or with dirty ones dropped unwritten (`pager_flush`) |
 | `MM_REQ_PG_SIZE(file, bytes)` | the file's new size: pages past it are flushed; later faults past it pass `SIGBUS`/`BUS_ADRERR` |
 
 - The server proves which file by the badge of the capability it calls
@@ -99,6 +99,11 @@ served by libpager. Five requests from `mm`, three from the server.
   endpoint, badged with the file's table index. A server can act only on
   its own files. (`PG_HELLO` is a helper's call too: `MAP_FILE`'s reply
   waits for it.)
+- **Corrected (the owner, 2026-11-29, from step 7):** this table had
+  `pager_flush` and `pager_return` the wrong way round. Upstream (Mach's
+  `lock_request`), `pager_return` writes dirty pages back before dropping
+  them and `pager_flush` drops them unwritten; libpager on Joist keeps
+  upstream's meaning, and `mm`'s flag was always "drop unwritten".
 - Work that needs the pager (sync, a flush's write-back) is a helper's;
   `mm`'s main loop saves the request's reply and goes on.
 

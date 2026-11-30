@@ -19,7 +19,7 @@
    Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA. */
 
 /* Joist's copy (Phase 5 step 8): the port leaves the table of live ports
-   by badge too (joist.c).  */
+   by badge too (joist.c), and (Phase 6 step 7) its alias with it.  */
 
 #include "ports.h"
 #include <assert-backtrace.h>
@@ -47,6 +47,10 @@ _ports_complete_deallocate (struct port_info *pi)
       hurd_ihash_locp_remove (&_ports_htable, pi->ports_htable_entry);
       hurd_ihash_locp_remove (&pi->bucket->htable, pi->hentry);
       _ports_joist_badge_remove (pi);
+      /* (Its alias has no senders: they hold a reference.)  */
+      int alias_senders;
+      mach_port_t alias = _ports_joist_alias_remove (pi, &alias_senders);
+      assert_backtrace (!alias_senders);
       /* Drop the reference held by the hash tables.  */
       refcounts_deref_weak (&pi->refcounts, &result);
       pthread_rwlock_unlock (&_ports_htable_lock);
@@ -55,6 +59,12 @@ _ports_complete_deallocate (struct port_info *pi)
 					MACH_PORT_RIGHT_RECEIVE, -1);
       assert_perror_backtrace (err);
       pi->port_right = MACH_PORT_NULL;
+      if (MACH_PORT_VALID (alias))
+	{
+	  err = mach_port_mod_refs (mach_task_self (), alias,
+				    MACH_PORT_RIGHT_RECEIVE, -1);
+	  assert_perror_backtrace (err);
+	}
     }
 
   pthread_mutex_lock (&_ports_lock);
