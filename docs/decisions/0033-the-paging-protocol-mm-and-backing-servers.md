@@ -86,6 +86,35 @@ served by libpager. Five requests from `mm`, three from the server.
   truncated since, so a write in flight across a shrink and a regrowth
   can't land stale data inside the file.
 
+- **Amended (the owner, 2026-11-29, from step 7): only `mm` may page.**
+  Step 7 found that a client holding a file's pager capability (from
+  `io_map`) could send these requests to the server itself: a `PG_WRITE`
+  through the read-only capability changed the file. Now:
+  1. **`PG_HELLO` is checked.** The server answers it only if the
+     capability it brings names `mm`'s endpoint (its `cap_read` identity is
+     that of the server's own capability to `mm`, glibc's `JOIST_MM_SLOT`)
+     and carries a file badge (`MM_FILE_BADGE`'s range, which only `mm`
+     mints). A client has a capability to `mm` too, but badged for its task,
+     so it can't pass. Anything else is refused (`MM_PGR_ERROR`), and the
+     capability `mm` gave earlier is kept.
+  2. **Its reply gives `mm` a capability of its own:** a badge of the
+     pager's port that is never handed out (a third alias beside the
+     writable and read-only ones). `mm` keeps it with the file and makes
+     every later request on it. A `PG_HELLO` reply without one fails the
+     mapping, so every pager must give one.
+  3. **The server answers `PG_READ`, `PG_WRITE`, `PG_UNLOCK` and
+     `PG_EVICTED` only on that badge;** on any other it refuses them
+     (`MM_PGR_ERROR`, and `PG_EVICTED` ignored). A later checked `PG_HELLO`
+     (`mm` asking again after it forgot the file) replaces both the
+     capability to `mm` and the private badge. The old badge is destroyed.
+  4. **Tests:** libpager's and `pagerd`'s, where a client's `PG_*` requests
+     through either public capability are refused, and so is a `PG_HELLO`
+     with a task's capability to `mm`. `mm`'s host tests, where every
+     request after `PG_HELLO` goes on the private capability. Mutations:
+     `mm` using the public capability after `PG_HELLO`, the server not
+     checking the badge, and the server not checking `PG_HELLO`'s
+     capability.
+
 ### A pager's requests to `mm` (libpager's `pager_sync`, `pager_flush`, `pager_return`)
 
 | Request | What `mm` does |
