@@ -517,7 +517,12 @@ static void dispatch(void)
 static int helper_msg(unsigned h, const struct j_msg *in, struct j_msg *out)
 {
     if (hbusy[h] && in->r[1] == 1) {
-        struct mm_jobres r = {.status = (int)in->r[2], .size = in->r[3], .mmcap = 0};
+        /* r[3]: the pager's reply's r[1], a PG_HELLO's size or a PG_READ's
+         * MM_PGR_WRITABLE (libpager's write_lock false: Phase 6 step 7). */
+        struct mm_jobres r = {.status = (int)in->r[2],
+                              .size = in->r[3],
+                              .mmcap = 0,
+                              .writable = (uint8_t)(hop[h] == MM_PG_READ && (in->r[3] & MM_PGR_WRITABLE) != 0)};
         if (r.status < MM_PR_OK || r.status > MM_PR_DEAD) {
             r.status = MM_PR_ERROR;
         }

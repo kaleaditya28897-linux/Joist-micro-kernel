@@ -17,7 +17,13 @@
  * goes on serving (its reply fails, E_PEER, and is dropped), and a killed
  * queued client is never served; and every thread the test makes starts,
  * with its argument (a kernel bug after a kill: spawn). Each part prints a
- * line as it ends (stdout a line at a time). Exit 0 if all hold. */
+ * line as it ends (stdout a line at a time). Exit 0 if all hold.
+ *
+ * Phase 6 step 7: a port's alias (ports_joist_alias, libpager's second
+ * pager capability): its requests served as the port's, one alias a port
+ * and a badge taken refused, its send rights keeping the port as the
+ * port's own do until their no-senders (cleaned once, after both kinds
+ * went), the alias gone with its port, destroyed or cleaned. */
 #define _GNU_SOURCE 1
 #include <errno.h>
 #include <hurd/ports.h>
@@ -220,6 +226,28 @@ S_lpt_get (lpt_obj_t o, int id, mach_port_t *obj)
   *obj = ports_get_right (p);
   ports_port_deref (p);
   return 0;
+}
+
+kern_return_t
+S_lpt_alias (lpt_obj_t o, int id, mach_port_t *obj)
+{
+  if (o == NULL)
+    return EOPNOTSUPP;
+  if (id < 0 || id >= IDS)
+    return EINVAL;
+  struct lpt_obj *p = find (id);
+  if (p == NULL)
+    return ENOENT;
+  error_t err = 0;
+  if (!MACH_PORT_VALID (p->pi.joist_alias_right))
+    err = ports_joist_alias (p, p->pi.joist_badge | 1ull << 63);
+  if (!err)
+    {
+      *obj = ports_joist_alias_right (p);
+      err = MACH_PORT_VALID (*obj) ? 0 : EINVAL;
+    }
+  ports_port_deref (p);
+  return err;
 }
 
 static void *
@@ -512,6 +540,81 @@ part_destroyed (void)
 }
 
 static void
+part_alias (void)
+{
+  mach_port_t n, a, a2;
+  int c = 0;
+  CHECK (lpt_make (s2, 210, &n) == 0);
+  CHECK (lpt_alias (s2, 210, &a) == 0 && MACH_PORT_VALID (a) && a != n);
+  CHECK (lpt_alias (s2, 210, &a2) == 0 && MACH_PORT_VALID (a2));
+  struct lpt_obj *o = find (210);
+  CHECK (o != NULL);
+  if (o == NULL)
+    return;
+  uintptr_t ab = o->pi.joist_badge | 1ull << 63;
+  /* One alias a port; a badge taken (an alias's, a port's own) refused.  */
+  CHECK (ports_joist_alias (o, ab + 1) == EEXIST);
+  /* (211 in b1, the one-thread loop, as part_destroyed's: a destroyed
+     port's last reference is dropped once every thread of its bucket has
+     passed a quiescent point, and b2's idle threads pass one only as
+     their 10 s receive ends.)  */
+  mach_port_t n2;
+  CHECK (lpt_make (s1, 211, &n2) == 0);
+  struct lpt_obj *o2 = find (211);
+  CHECK (o2 != NULL);
+  if (o2 != NULL)
+    {
+      CHECK (ports_joist_alias (o2, ab) == EEXIST);
+      CHECK (ports_joist_alias (o2, o->pi.joist_badge) == EEXIST);
+    }
+  /* Served as the port.  */
+  struct lpt_obj *x = ports_lookup_payload (NULL, ab, objc);
+  CHECK (x == o);
+  if (x != NULL)
+    ports_port_deref (x);
+  CHECK (ports_payload_get_name (ab) == o->pi.joist_alias_right);
+  CHECK (lpt_add (a, 3, 4, &c) == 0 && c == 7);
+  CHECK (lpt_add (a2, 30, 40, &c) == 0 && c == 70);
+  ports_port_deref (o);
+  /* The port's own right gone: its alias's keep it.  */
+  mach_port_deallocate (mach_task_self (), n);
+  sleep_ms (200);
+  CHECK (cleaned[210] == 0);
+  CHECK (lpt_add (a, 1, 1, &c) == 0 && c == 2);
+  mach_port_deallocate (mach_task_self (), a);
+  sleep_ms (200);
+  CHECK (cleaned[210] == 0);
+  mach_port_deallocate (mach_task_self (), a2);
+  CHECK (WAIT_FOR (all_cleaned (210, 211), 5000));
+  x = ports_lookup_payload (NULL, ab, NULL);
+  CHECK (x == NULL);
+  /* Destroyed with its alias held: the alias's calls answered EOPNOTSUPP,
+     the alias gone, cleaned once both kinds of right went.  */
+  mach_port_t b = MACH_PORT_NULL;
+  CHECK (lpt_alias (s1, 211, &b) == 0);
+  uintptr_t ab2 = o2 != NULL ? o2->pi.joist_badge | 1ull << 63 : 0;
+  if (o2 != NULL)
+    {
+      ports_destroy_right (o2);
+      ports_port_deref (o2);
+    }
+  kern_return_t r = lpt_add (b, 1, 2, &c);
+  CHECK (r == EOPNOTSUPP);
+  x = ports_lookup_payload (NULL, ab2, NULL);
+  CHECK (x == NULL);
+  mach_port_deallocate (mach_task_self (), b);
+  mach_port_deallocate (mach_task_self (), n2);
+  /* Its two deferred references (the port's senders', the alias's) go a
+     generation apart: one quiescent point of b1's thread each.  */
+  CHECK (lpt_add (s1, 5, 6, &c) == 0 && c == 11);
+  CHECK (WAIT_FOR (all_cleaned (211, 212), 5000));
+  sleep_ms (100);
+  printf ("alias: served as its port, kept it until its own no-senders, gone with it (cleaned %d, %d; destroyed's call %d)\n",
+	  cleaned[210], cleaned[211], r);
+  CHECK (cleaned[210] == 1 && cleaned[211] == 1);
+}
+
+static void
 part_interrupt (void)
 {
   struct client c = { .ms = 3000, .n = 1 };
@@ -657,6 +760,7 @@ main (int argc, char **argv)
   part_nosenders ();
   part_race ();
   part_destroyed ();
+  part_alias ();
   part_interrupt ();
   part_kills ();
 

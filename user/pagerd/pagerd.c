@@ -8,7 +8,10 @@
  * aside): PG_HELLO (the file's size; the capability to mm it brings kept, for
  * its own requests to mm), PG_READ (the page in the IPC buffer: what was
  * written to it, else PGD_VAL of (id, file, page, word)), PG_WRITE (the page
- * kept), PG_UNLOCK and PG_EVICTED (counted). Anyone holding a file's
+ * kept), PG_UNLOCK and PG_EVICTED (counted; PG_UNLOCK each file's too).
+ * A file whose bit is set in PGD_WRITABLE has its reads answered with
+ * MM_PGR_WRITABLE (libpager's write_lock false: Phase 6 step 7), so mm
+ * asks it no PG_UNLOCK before a MAP_SHARED write. Anyone holding a file's
  * capability may also ask what a word of it holds now (PGD_REQ_PEEK): how
  * a client checks what reached the pager.
  *
@@ -174,7 +177,11 @@ static int serve(unsigned i, struct j_msg *m)
             }
             give();
         }
-        *m = (struct j_msg){.r = {st}, .caps = st == MM_PGR_OK ? J_WORDS_SET(J_MSG_WORDS) : 0};
+        uint64_t wl = st == MM_PGR_OK && (CFG(PGD_WRITABLE) >> f & 1u) != 0 ? MM_PGR_WRITABLE : 0;
+        if (wl != 0) {
+            count(PGD_N_WREAD);
+        }
+        *m = (struct j_msg){.r = {st, wl}, .caps = st == MM_PGR_OK ? J_WORDS_SET(J_MSG_WORDS) : 0};
         if (CFG(PGD_DELAY) != 0) {
             (void)j_reply_saved(PGD_ROBJ + i, m);
             return 0;
@@ -210,6 +217,7 @@ static int serve(unsigned i, struct j_msg *m)
     }
     case MM_PG_UNLOCK:
         count(PGD_N_UNLOCK);
+        count(PGD_N_UNLOCK_F + f);
         *m = (struct j_msg){.r = {MM_PGR_OK}};
         return 1;
     case MM_PG_EVICTED:

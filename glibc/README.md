@@ -46,6 +46,12 @@ Mach's `.defs` (`mach_port_allocate.c`, `RPC_mach_port_mod_refs.c`, ...).
   checked before any change, so a refusal changes nothing. Host-tested
   against a page-level model (`test/test_vm.c`). The `vm_*` calls on it
   are not here yet.
+  Phase 6 step 7: `vm_map` of a memory object (a file's pager
+  capability, `io_map`'s) is `mm`'s `MM_REQ_MAP_FILE` (decision 0033), its
+  reservation marked a file's (`JV_FILE`, `JV_FILE_SHARED`), kept by every
+  cut; `vm_region` says whether it is shared; `msync.c` is Joist's own:
+  `MM_REQ_SYNC` for each shared part of the range (`__jv_sync_next`).
+  glibc's `mmap` itself is the Hurd's, unchanged.
 - `test/`: host tests (`make check`: the futex queues with real threads on
   an exact emulation of Joist's notifications, and the reservations
   against their model, under ASan, UBSan, MSan and TSan), mutations

@@ -72,6 +72,16 @@ struct port_info
      of live ports by badge.  */
   uintptr_t joist_badge;
   hurd_ihash_locp_t joist_badge_entry;
+  /* Joist: its alias, if it has one (ports_joist_alias, Phase 6 step 7):
+     a second receive right in the same bucket, whose badge is another
+     entry, in the table of aliases, for this port; its make-send count,
+     and whether send rights made from it may be extant (they hold a
+     reference, as the port's own do).  */
+  mach_port_t joist_alias_right;
+  uintptr_t joist_alias_badge;
+  hurd_ihash_locp_t joist_alias_entry;
+  mach_port_mscount_t joist_alias_mscount;
+  int joist_alias_senders;
 };
 typedef struct port_info *port_info_t;
 
@@ -482,6 +492,12 @@ error_t _ports_joist_cancel (thread_t thread);
 /* The table of live ports by badge (joist.c), under _ports_htable_lock.  */
 error_t _ports_joist_badge_add (struct port_info *pi);
 void _ports_joist_badge_remove (struct port_info *pi);
+/* PI's alias, if it has one, out of the table of aliases, its receive
+   right returned (MACH_PORT_NULL if none) for the caller to destroy once
+   the locks are let go; and its senders' reference, if they hold one,
+   given up: nonzero if they did, for the caller to drop it.  Under
+   _ports_htable_lock (and _ports_lock for the senders).  */
+mach_port_t _ports_joist_alias_remove (struct port_info *pi, int *senders);
 /* One request (joist.c): its port found by badge, ports_begin_rpc, the
    demuxer, ports_end_rpc; *OUT is the answer, and nonzero is returned if
    it is to be sent (not MIG_NO_REPLY).  A request that failed has its
@@ -496,6 +512,20 @@ int _ports_joist_serve (struct port_bucket *bucket, ports_demuxer_type demuxer,
 error_t _ports_joist_nosenders_start (struct port_bucket *bucket);
 #endif
 
+/* Joist (Phase 6 step 7): a port's alias, a second badge that reaches the
+   same port_info (libpager's two pager capabilities, with and without
+   decision 0033's write bit, MM_PAGER_W).  ports_joist_alias gives PORT
+   one, BADGE (which no other port or alias has): a receive right of its
+   own in PORT's bucket, its protected payload BADGE.  A request with
+   BADGE is served as one to PORT; ports_joist_alias_right is
+   ports_get_right for it (the caller makes the send right, MAKE_SEND,
+   from the name it returns), and its senders hold a reference to PORT
+   until their no-senders, as the port's own do.  The alias goes with the
+   port (ports_destroy_right, or its last reference).  0, or EEXIST if
+   PORT has an alias or BADGE is taken, or the kernel's error.  */
+error_t ports_joist_alias (void *port, uintptr_t badge);
+mach_port_t ports_joist_alias_right (void *port);
+
 /* Private data */
 extern pthread_mutex_t _ports_lock;
 extern pthread_cond_t _ports_block;

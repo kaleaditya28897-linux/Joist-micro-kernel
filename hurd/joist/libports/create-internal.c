@@ -20,7 +20,8 @@
 
 /* Joist's copy (Phase 5 step 8; the owner's design of 2026-11-12): the
    port's protected payload, which becomes its badge, is a serial number
-   in the table of live ports (joist.c), not the port_info's address.  */
+   in the table of live ports (joist.c), not the port_info's address; and
+   (Phase 6 step 7) it starts with no alias.  */
 
 #include <assert-backtrace.h>
 #include <hurd/ihash.h>
@@ -66,6 +67,11 @@ _ports_create_port_internal (struct port_class *class,
   pi->port_right = port;
   pi->current_rpcs = 0;
   pi->bucket = bucket;
+  /* Joist: no alias yet (ports_joist_alias).  */
+  pi->joist_alias_right = MACH_PORT_NULL;
+  pi->joist_alias_badge = 0;
+  pi->joist_alias_mscount = 0;
+  pi->joist_alias_senders = 0;
   
   pthread_mutex_lock (&_ports_lock);
   

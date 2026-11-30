@@ -44,8 +44,23 @@
  * it through joistmig's user stubs (io_read, io_seek, io_stat, io_write
  * refused), the stubs and the server built with glibc's headers into
  * GLIBC_HELLO. Last, hello is killed while a call of the root's waits in
- * it: the call fails, and the root's teardown checks finds nothing left. */
+ * it: the call fails, and the root's teardown checks finds nothing left.
+ *
+ * Built with GT_PAGER (Phase 6 step 8; docs/phase6-plan.md, step 7's
+ * design, item 6), module 1 is libpager's test translator (user/pagertr,
+ * tools/phase6/pagertr.sh), attached as hello is, and module 2 its client,
+ * pagertest, a second glibc program: the root opens the translator's file
+ * (fsys_getroot) read-write and read-only, starts the client with them as
+ * its descriptors 3 and 4 and an exception handler's endpoint of its own
+ * (pagertr.h's slots; the root makes it the task's fault handler), serves
+ * both, kills the translator when the client asks (PTR_BOOT_KILL on its
+ * bootstrap port), and checks the client's exit status and that mm forgot
+ * both and has every page back. */
 #define TEST_NAME "glibcroot"
+#ifdef GT_PAGER
+#define GT_HELLO 1
+#include "../pagertr/pagertr.h"
+#endif
 #include "../lib/testroot.h"
 /* mm's pool: at most one of the root's frames; the program's tree may have
  * half. A build for glibc's tests (tools/phase5/glibc-tests-run.sh) sets a
@@ -88,6 +103,7 @@ _Static_assert(GT_STACK_PAGES >= 1u && GT_STACK_PAGES <= 768u, "the stack must f
 #define GT_BADGE_CON   1u
 #define GT_BADGE_BOOT  2u
 #define GT_BADGE_NODE  4u /* GT_HELLO: the node hello is attached to */
+#define GT_BADGE_BOOT2 5u /* GT_PAGER: the client's bootstrap port */
 #define GT_BOOT_EXIT   0x4a4f0001u /* joist-ports.h's JOIST_BOOT_EXIT */
 #define GT_BOOT_PID    0x4a4f0002u /* and JOIST_BOOT_PID */
 #define GT_ARGS_VA     (MOD_VA + 2u * 0x200000ull)
@@ -155,9 +171,22 @@ static void clear(void)
 /* Where the program's own image has its program headers (the module is
  * mapped here at MOD_VA + 2 MiB by ld_image): the PT_LOAD that holds
  * them, so glibc finds its PT_TLS (static TLS) and the rest. */
+/* The module being laid out (GT_PAGER: 1, the translator, then 2, its
+ * client), and its descriptors: GT_FDS, the console's, and GT_PAGER's
+ * client two more, the file's (pagertr.h). */
+static uint64_t lay_mod = 1;
+static unsigned lay_nfds = GT_FDS;
+static const uint32_t lay_fd_more[2] = {
+#ifdef GT_PAGER
+    PTR_SLOT_RW, PTR_SLOT_RO
+#else
+    0, 0
+#endif
+};
+
 static void find_phdr(uint64_t *phdr, uint64_t *phdrsz)
 {
-    const uint8_t *img = (const uint8_t *)(uintptr_t)(MOD_VA + 0x200000ull);
+    const uint8_t *img = (const uint8_t *)(uintptr_t)(MOD_VA + lay_mod * 0x200000ull);
     uint64_t phoff = get(img + 32, 8);
     uint64_t phnum = get(img + 56, 2);
     for (uint64_t i = 0; i < phnum; i++) {
@@ -180,6 +209,26 @@ static uint64_t stdin_len; /* bytes of module 3, the program's stdin */
  * environment entry, "i BYTES" the length of the stdin in module 3. */
 static uint64_t put_args(uint64_t nmods, uint64_t *s, uint64_t *v)
 {
+#ifdef GT_PAGER
+    (void)nmods;
+    if (lay_mod == 1) {
+        v[0] = put_str(s, "pagertr");
+        v[1] = 0;
+        v[2] = 0;
+        return 1;
+    }
+    v[0] = put_str(s, "pagertest");
+#ifdef GT_PAGER_BENCH
+    v[1] = put_str(s, "bench");
+    v[2] = 0;
+    v[3] = 0;
+    return 2;
+#else
+    v[1] = 0;
+    v[2] = 0;
+    return 1;
+#endif
+#endif
     if (nmods < 3) {
 #ifdef GT_HELLO
         v[0] = put_str(s, "hello"); /* no arguments: it takes none to start */
@@ -258,6 +307,9 @@ static uint64_t lay_out(uint64_t task, uint64_t entry, uint64_t nmods)
     for (unsigned i = 0; i < GT_FDS; i++) {
         put32(128u + 4u * i, GT_SLOT_FD0 + i);
     }
+    for (unsigned i = GT_FDS; i < lay_nfds; i++) {
+        put32(128u + 4u * i, lay_fd_more[i - GT_FDS]);
+    }
     give_page(task, GT_ARRAYS_VA, J_MAP_W, page, 0, J_PAGE);
 
     for (unsigned i = 0; i < GT_STACK_PAGES; i++) {
@@ -280,7 +332,7 @@ static uint64_t lay_out(uint64_t task, uint64_t entry, uint64_t nmods)
     find_phdr(&phdr, &phdrsz);
     uint64_t v[HSD_WORDS] = {0};
     v[HSD_DTABLE] = dtable;
-    v[HSD_DTABLESIZE] = GT_FDS;
+    v[HSD_DTABLESIZE] = lay_nfds;
     v[HSD_PORTARRAY] = ports;
     v[HSD_PORTARRAYSIZE] = INIT_PORT_MAX;
     v[HSD_INTARRAY] = ints;
@@ -374,6 +426,23 @@ static uint64_t out_buf[J_MSG_WORDS];
 static uint64_t next_pid = 2; /* the pids the root gives (1 would be init's) */
 static int exited;
 static uint64_t exit_status;
+#ifdef GT_PAGER
+/* The client's exit status, and the translator's task (killed at the
+ * client's asking: 0 then). */
+static int client_exited;
+static uint64_t client_status;
+static uint64_t translator_task;
+static uint64_t translator_kill(void)
+{
+    if (translator_task == 0) {
+        return 1;
+    }
+    uint64_t e = j_task_destroy(translator_task);
+    translator_task = 0;
+    j_puts("pagertr: the translator killed at the client's asking\n");
+    return e;
+}
+#endif
 
 #ifdef GT_HELLO
 /* Where capabilities coming to the root land (a receive and a call's
@@ -433,6 +502,16 @@ static void serve_one(uint64_t ns)
     } else if (m.badge == GT_BADGE_BOOT && (uint32_t)m.r[0] == GT_BOOT_EXIT) {
         exited = 1;
         exit_status = m.r[1];
+#ifdef GT_PAGER
+    } else if (m.badge == GT_BADGE_BOOT2 && (uint32_t)m.r[0] == GT_BOOT_PID) {
+        rep.r[0] = (uint64_t)8u << 32;
+        rep.r[1] = next_pid++;
+    } else if (m.badge == GT_BADGE_BOOT2 && (uint32_t)m.r[0] == GT_BOOT_EXIT) {
+        client_exited = 1;
+        client_status = m.r[1];
+    } else if (m.badge == GT_BADGE_BOOT2 && m.r[0] == PTR_BOOT_KILL) {
+        rep.r[0] = translator_kill();
+#endif
     } else if ((m.badge == GT_BADGE_CON && io_server != 0)
 #ifdef GT_HELLO
                || (m.badge == GT_BADGE_BOOT && fsys_server != 0 &&
@@ -635,6 +714,7 @@ void joist_mig_window_free(void *p, size_t bytes)
 
 /* The Hurd's numbers (hurd/hurd_types.h, fcntl.h, errno.h on the Hurd). */
 #define HURD_O_READ          1u
+#define HURD_O_WRITE         2u
 #define HURD_SEEK_SET        0
 #define HURD_SEEK_CUR        1
 #define HURD_SEEK_END        2
@@ -706,7 +786,11 @@ int node_S_file_check_access(uint32_t file, int *allowed);
 int node_S_file_check_access(uint32_t file, int *allowed)
 {
     (void)file;
+#ifdef GT_PAGER
+    *allowed = (int)(HURD_O_READ | HURD_O_WRITE); /* the test translator's file is writable */
+#else
     *allowed = (int)HURD_O_READ;
+#endif
     return 0;
 }
 
@@ -888,7 +972,7 @@ static void client_thread(void)
 /* The main thread: hello's messages served while the client checks it;
  * then its serving thread stopped, the client's last call made into its
  * queue, and its task destroyed under it: that call must fail. */
-static void hello_run(uint64_t task, uint64_t thread)
+static __attribute__((unused)) void hello_run(uint64_t task, uint64_t thread) /* (not GT_PAGER's) */
 {
     for (unsigned i = 0; i < CLIENT_SLOTS; i++) {
         cslot[i] = slot_new();
@@ -929,6 +1013,163 @@ static void hello_run(uint64_t task, uint64_t thread)
     must(j_cap_delete(ct), "cap_delete (client)");
     must(j_cap_delete(csc), "cap_delete (client's context)");
 }
+
+#ifdef GT_PAGER
+/* ---- GT_PAGER: libpager's test translator and its client ---- */
+
+/* The translator's file, opened read-write and read-only by the root's
+ * client thread (fsys_getroot: the translator asks the root's node
+ * meanwhile, so the main thread serves). */
+static volatile uint32_t pr_file[2];
+static void pager_open_thread(void)
+{
+    must(j_ipc_buffer(cbuf), "ipc_buffer (client)");
+    static const int flags[2] = {(int)(HURD_O_READ | HURD_O_WRITE), (int)HURD_O_READ};
+    for (unsigned i = 0; i < 2u; i++) {
+        uint32_t uids[1] = {0};
+        uint32_t gids[1] = {0};
+        int retry = -1;
+        static char retry_name[1024];
+        uint32_t file = 0;
+        int e = hr_fsys_getroot((uint32_t)hello_control, 0, MACH_COPY_SEND, uids, 1, gids, 1, flags[i], &retry,
+                                retry_name, &file);
+        if (e != 0 || file == 0 || retry != HURD_FS_RETRY_NORMAL || retry_name[0] != 0) {
+            j_puts("pagertr: fsys_getroot: result ");
+            j_putu((uint64_t)(uint32_t)e);
+            j_puts("\n");
+            file = 0;
+        }
+        pr_file[i] = file;
+    }
+    phase = 1;
+    for (;;) {
+        sleep_ns(1000u * J_MS);
+    }
+}
+
+#ifndef GT_PAGER_WAIT_NS
+#define GT_PAGER_WAIT_NS (300u * 1000u * J_MS)
+#endif
+
+static void pager_run(struct worker *k, const struct j_counters *base)
+{
+    translator_task = k->task;
+    for (unsigned i = 0; i < CLIENT_SLOTS; i++) {
+        cslot[i] = slot_new();
+    }
+    uint64_t ct = slot_new();
+    uint64_t csc = slot_new();
+    must(j_thread_spawn(J_ROOT_SELF, ct, (uint64_t)(uintptr_t)pager_open_thread,
+                        (uint64_t)(uintptr_t)(client_stack + sizeof client_stack - 8u)),
+         "thread_spawn (opener)");
+    must(j_sc_create(csc, GT_PRIO, 10 * J_MS, 10 * J_MS), "sc_create (opener)");
+    must(j_sc_bind(csc, ct), "sc_bind (opener)");
+    uint64_t t0, now, ncpu;
+    must(j_clock(&t0, &ncpu), "clock");
+    while (phase != 1) {
+        must(j_clock(&now, &ncpu), "clock");
+        if (now - t0 >= GT_WAIT_NS) {
+            hello_where();
+            die("pagertr: the root's opens didn't end");
+        }
+        serve_one(J_MS);
+    }
+    check(pr_file[0] != 0 && pr_file[1] != 0, "pagertr: the file wasn't opened read-write and read-only");
+    j_puts("pagertr: fsys_getroot read-write and read-only ok\n");
+
+    /* The client: module 2, a glibc program as the translator is, with the
+     * file as its descriptors 3 and 4 and an exception handler's endpoint
+     * of its own. */
+    struct worker c;
+    c.task = slot_new();
+    c.thread = slot_new();
+    c.sc = slot_new();
+    uint64_t entry = ld_load_quota(2, c.task, GT_DONATION);
+    lay_mod = 2;
+    lay_nfds = GT_FDS + 2u;
+    uint64_t sp = lay_out(c.task, entry, 3);
+    uint64_t tmp = slot_new();
+    must(j_cap_mint(root_ep_c, tmp, J_R_SEND | J_R_GRANT, GT_BADGE_CON), "cap_mint (console)");
+    for (unsigned i = 0; i < GT_FDS; i++) {
+        must(j_cap_give(c.task, tmp, GT_SLOT_FD0 + i, J_R_SEND), "cap_give (console)");
+    }
+    must(j_cap_delete(tmp), "cap_delete (console)");
+    must(j_cap_mint(root_ep_c, tmp, J_R_SEND | J_R_GRANT, GT_BADGE_BOOT2), "cap_mint (bootstrap)");
+    must(j_cap_give(c.task, tmp, GT_SLOT_BOOT, J_R_SEND), "cap_give (bootstrap)");
+    must(j_cap_delete(tmp), "cap_delete (bootstrap)");
+    must(j_cap_give(c.task, pr_file[0], PTR_SLOT_RW, J_R_SEND), "cap_give (the file, read-write)");
+    must(j_cap_give(c.task, pr_file[1], PTR_SLOT_RO, J_R_SEND), "cap_give (the file, read-only)");
+    uint64_t exc = slot_new();
+    must(j_obj_create(J_ENDPOINT, exc), "obj_create (the client's exception handler)");
+    must(j_cap_give(c.task, exc, PTR_SLOT_EXC, J_R_ALL), "cap_give (exception endpoint)");
+    must(j_cap_give(c.task, exc, PTR_SLOT_EXCS, J_R_SEND), "cap_give (exception endpoint, send)");
+    must(j_task_set_fault(c.task, PTR_SLOT_EXCS), "task_set_fault (the client)");
+    must(j_cap_give(mm_task, c.task, MM_S_ROOT + 1u, J_R_ALL), "cap_give (the client, to mm)");
+    struct j_msg r = ask(MM_REQ_ADOPT, MM_S_ROOT + 1u);
+    check(r.r[0] == MM_OK, "mm's ADOPT of the client failed");
+    must(j_thread_spawn(c.task, c.thread, entry, sp), "thread_spawn (the client)");
+    must(j_cap_give(c.task, c.task, 1, J_R_ALL), "cap_give (the client's own)");
+    must(j_cap_give(c.task, c.thread, 2, J_R_ALL), "cap_give (its thread's)");
+    j_puts("pagertr: the client started\n");
+    worker_run(&c, GT_PRIO, 10 * J_MS, 10 * J_MS);
+
+    /* Both served until the client exits. */
+    must(j_clock(&t0, &ncpu), "clock");
+    struct j_thread_regs regs;
+    while (!client_exited) {
+        must(j_clock(&now, &ncpu), "clock");
+        if (now - t0 >= GT_PAGER_WAIT_NS) {
+            if (j_thread_read_regs(c.thread, &regs) == J_OK) {
+                j_puts("pagertr: TIMEOUT, the client's first thread at pc ");
+                j_putu(regs.pc);
+                j_puts("\n");
+            } else {
+                j_puts("pagertr: TIMEOUT, the client's first thread gone\n");
+            }
+            j_exit(1);
+        }
+        serve_one(10u * J_MS);
+    }
+    for (unsigned i = 0; i < 100u && j_thread_read_regs(c.thread, &regs) == J_OK; i++) {
+        serve_one(10u * J_MS);
+    }
+    j_puts("pagertr: the client's exit status ");
+    j_putu(client_status);
+    j_puts(", code ");
+    j_putu((client_status >> 8) & 0xffu);
+    j_puts("\n");
+    check(client_status == 0, "pagertr: the client's checks failed");
+
+    /* The teardown: the translator (if the client didn't have it killed),
+     * the client, the root's own threads and capabilities. */
+    if (translator_task != 0) {
+        (void)j_task_destroy(k->task);
+    }
+    (void)j_task_destroy(c.task);
+    must(j_thread_kill(ct), "thread_kill (opener)");
+    (void)j_cap_delete(ct);
+    (void)j_cap_delete(csc);
+    (void)j_cap_delete(c.thread);
+    (void)j_cap_delete(c.sc);
+    (void)j_cap_delete(c.task);
+    (void)j_cap_delete(k->thread);
+    (void)j_cap_delete(k->sc);
+    (void)j_cap_delete(k->task);
+    (void)j_cap_delete(exc);
+    (void)j_cap_delete(pr_file[0]);
+    (void)j_cap_delete(pr_file[1]);
+    int more = 1;
+    for (unsigned i = 0; more && i < 1000u; i++) {
+        must(j_continue(1000, &more), "continue");
+    }
+    expect_mm(0, HOST_POOL_PAGES, "mm didn't forget the translator and its client, or lost pages");
+    struct j_counters cn;
+    must(j_debug_counters(&cn), "debug_counters");
+    check(cn.spaces == base->spaces && cn.threads == base->threads, "pagertr: a space or a thread was left");
+    j_puts("glibcroot: all ok\n");
+    j_exit(0);
+}
+#endif
 #endif
 
 void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t nmods,
@@ -1001,7 +1242,11 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
         }
         j_puts("hello: fsys_startup ok\n");
         hello_thread = k.thread;
+#ifdef GT_PAGER
+        pager_run(&k, &base);
+#else
         hello_run(k.task, k.thread);
+#endif
     }
 #endif
 

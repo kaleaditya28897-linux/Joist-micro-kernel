@@ -17,8 +17,10 @@
    <https://www.gnu.org/licenses/>.  */
 
 /* The first reservation that ends past *ADDRESS.  What start-up mapped
-   isn't one (joist-mem.c).  No memory objects, no sharing: the maximum
-   protection is all, the inheritance Mach's default.  */
+   isn't one (joist-mem.c).  The maximum protection is all, the
+   inheritance Mach's default; a file's shared mapping (Phase 6 step 7) is
+   shared, and no object name or offset is kept (msync is Joist's own,
+   msync.c, and needs neither).  */
 
 #include "joist-mem.h"
 
@@ -30,9 +32,9 @@ __vm_region (mach_port_t target_task, vm_address_t *address,
 	     vm_offset_t *offset)
 {
   uint64_t a = *address, s;
-  uint32_t p;
+  uint32_t p, file = 0;
   kern_return_t r = JOIST_VM_CALL (target_task,
-				   __jv_vm_region (t, &a, &s, &p));
+				   __jv_vm_region (t, &a, &s, &p, &file));
   if (r != KERN_SUCCESS)
     return r;
   *address = a;
@@ -40,7 +42,7 @@ __vm_region (mach_port_t target_task, vm_address_t *address,
   *protection = p;
   *max_protection = VM_PROT_ALL;
   *inheritance = VM_INHERIT_DEFAULT;
-  *is_shared = 0;
+  *is_shared = (file & JV_FILE_SHARED) != 0;
   *object_name = MACH_PORT_NULL;
   *offset = 0;
   return KERN_SUCCESS;

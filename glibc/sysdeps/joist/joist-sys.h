@@ -59,6 +59,12 @@
 #define JOIST_MM_MAP_ANON	0x10001u
 #define JOIST_MM_UNMAP		0x10002u
 #define JOIST_MM_PROTECT	0x10003u
+/* Phase 6 step 7 (decision 0033): a file's pages mapped, the pager
+   capability in the message (the virtual page; the pages | permissions
+   << 32, JV_MM_SHARED among them; the file's first page); and msync's
+   write-back (the virtual page, the pages), answered when it is done.  */
+#define JOIST_MM_MAP_FILE	0x1000cu
+#define JOIST_MM_SYNC		0x1000du
 
 static inline uint64_t
 __joist_sys (uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,

@@ -1,6 +1,7 @@
 /* joist.c - libports on Joist (Phase 5 step 8; the owner's design of
    2026-11-12): ports found by badge, a request served, no-senders
-   collected by a thread a bucket, a server thread's RPC interrupted.
+   collected by a thread a bucket, a server thread's RPC interrupted; a
+   port's alias badge (Phase 6 step 7).
    Copyright (C) 2026 Aditya Kale.
 
    This file is part of Joist's libports, from the GNU Hurd's.
@@ -50,12 +51,27 @@ _ports_joist_badge_remove (struct port_info *pi)
   hurd_ihash_locp_remove (&badges, pi->joist_badge_entry);
 }
 
+/* Aliases (ports_joist_alias, Phase 6 step 7): a second badge for a port,
+   in a table of their own (an entry's place is a field of the port_info,
+   one a table).  Under _ports_htable_lock, as the table above.  */
+
+static struct hurd_ihash aliases
+  = HURD_IHASH_INITIALIZER (offsetof (struct port_info, joist_alias_entry));
+
+/* The port PAYLOAD names, its own badge or its alias's (no reference).  */
+static struct port_info *
+find_payload (uintptr_t payload)
+{
+  struct port_info *pi = hurd_ihash_find (&badges, payload);
+  return pi != NULL ? pi : hurd_ihash_find (&aliases, payload);
+}
+
 void *
 ports_lookup_payload (struct port_bucket *bucket, uintptr_t payload,
 		      struct port_class *class)
 {
   pthread_rwlock_rdlock (&_ports_htable_lock);
-  struct port_info *pi = hurd_ihash_find (&badges, payload);
+  struct port_info *pi = find_payload (payload);
   if (pi != NULL && bucket != NULL && pi->bucket != bucket)
     pi = NULL;
   if (pi != NULL && class != NULL && pi->class != class)
@@ -70,10 +86,108 @@ mach_port_t
 ports_payload_get_name (uintptr_t payload)
 {
   pthread_rwlock_rdlock (&_ports_htable_lock);
-  struct port_info *pi = hurd_ihash_find (&badges, payload);
-  mach_port_t name = pi != NULL ? pi->port_right : MACH_PORT_NULL;
+  struct port_info *pi = find_payload (payload);
+  mach_port_t name = pi == NULL ? MACH_PORT_NULL
+		     : payload == pi->joist_badge ? pi->port_right
+		     : pi->joist_alias_right;
   pthread_rwlock_unlock (&_ports_htable_lock);
   return name;
+}
+
+error_t
+ports_joist_alias (void *port, uintptr_t badge)
+{
+  struct port_info *pi = port;
+  mach_port_t right;
+  error_t err = mach_port_allocate (mach_task_self (),
+				    MACH_PORT_RIGHT_RECEIVE, &right);
+  if (err)
+    return err;
+  /* Its badge before any send right, and in the port's set: fixed from
+     its first send right on (0005).  */
+  err = mach_port_set_protected_payload (mach_task_self (), right, badge);
+  if (!err)
+    err = mach_port_move_member (mach_task_self (), right,
+				 pi->bucket->portset);
+  if (!err)
+    {
+      pthread_mutex_lock (&_ports_lock);
+      pthread_rwlock_wrlock (&_ports_htable_lock);
+      if (!MACH_PORT_VALID (pi->port_right)
+	  || MACH_PORT_VALID (pi->joist_alias_right)
+	  || find_payload (badge) != NULL)
+	err = EEXIST;
+      else
+	{
+	  pi->joist_alias_badge = badge;
+	  pi->joist_alias_mscount = 0;
+	  pi->joist_alias_senders = 0;
+	  err = hurd_ihash_add (&aliases, badge, pi);
+	  if (!err)
+	    pi->joist_alias_right = right;
+	}
+      pthread_rwlock_unlock (&_ports_htable_lock);
+      pthread_mutex_unlock (&_ports_lock);
+    }
+  if (err)
+    (void) mach_port_mod_refs (mach_task_self (), right,
+			       MACH_PORT_RIGHT_RECEIVE, -1);
+  return err;
+}
+
+mach_port_t
+ports_joist_alias_right (void *port)
+{
+  struct port_info *pi = port;
+  pthread_mutex_lock (&_ports_lock);
+  mach_port_t right = pi->joist_alias_right;
+  if (!MACH_PORT_VALID (pi->port_right) || !MACH_PORT_VALID (right))
+    right = MACH_PORT_NULL;
+  else
+    {
+      pi->joist_alias_mscount++;
+      if (!pi->joist_alias_senders)
+	{
+	  /* Its senders' reference, as ports_get_right's (no request for a
+	     notification: the bucket's no-senders comes by badge).  */
+	  pi->joist_alias_senders = 1;
+	  refcounts_ref (&pi->refcounts, NULL);
+	}
+    }
+  pthread_mutex_unlock (&_ports_lock);
+  return right;
+}
+
+mach_port_t
+_ports_joist_alias_remove (struct port_info *pi, int *senders)
+{
+  mach_port_t right = pi->joist_alias_right;
+  *senders = 0;
+  if (!MACH_PORT_VALID (right))
+    return MACH_PORT_NULL;
+  hurd_ihash_locp_remove (&aliases, pi->joist_alias_entry);
+  pi->joist_alias_right = MACH_PORT_NULL;
+  *senders = pi->joist_alias_senders;
+  pi->joist_alias_senders = 0;
+  return right;
+}
+
+/* The alias's last sender gone (the bucket's notifier, as ports_no_senders
+   for the port's own): its reference dropped, unless a send right was
+   made from it since the firing was taken.  */
+static void
+alias_no_senders (struct port_info *pi, mach_port_mscount_t mscount)
+{
+  int drop = 0;
+  pthread_mutex_lock (&_ports_lock);
+  if (pi->joist_alias_senders && mscount >= pi->joist_alias_mscount)
+    {
+      pi->joist_alias_senders = 0;
+      drop = 1;
+    }
+  pthread_mutex_unlock (&_ports_lock);
+  if (drop)
+    ports_port_deref (pi);
 }
 
 /* ---- one request ---- */
@@ -161,7 +275,10 @@ notifier (void *arg)
 	  struct port_info *pi = ports_lookup_payload (bucket, badge, NULL);
 	  if (pi != NULL)
 	    {
-	      ports_no_senders (pi, mscount);
+	      if (badge != pi->joist_badge)
+		alias_no_senders (pi, mscount);	/* (an alias's) */
+	      else
+		ports_no_senders (pi, mscount);
 	      ports_port_deref (pi);
 	    }
 	}

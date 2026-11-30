@@ -81,7 +81,9 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     # Phase 6 step 6: mm's file pages under stress (user/pageroot): mm, the
     # synthetic pager (user/pagerd) and mmclient's file roles.
     # mmclient's file roles only in this build (-DMMC_FILES: mmclient.c).
-    pageroot) kextra=""; root=pageroot; mods="mm pagerd mmclient"; tmo=600; uextra="-DMMC_FILES"; ubuild=build/pageroot ;;
+    # The root keeps every program image it loads (step 3's note): its pool
+    # doubled to 16 MiB for the clients and pagers of step 7's write_lock test.
+    pageroot) kextra="-DRUN_POOL_PAGES=1024u"; root=pageroot; mods="mm pagerd mmclient"; tmo=600; uextra="-DMMC_FILES"; ubuild=build/pageroot ;;
     # Phase 4's exit: fork trees through mm under stress (user/cowstress);
     # cow3, three rounds, for emulation and the checking kernel. Longer than
     # the usual time limit.
@@ -114,6 +116,18 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
         [ -n "${HELLO:-}" ] && [ -n "${GLIBCTEST:-}" ] ||
             { echo "selftest $full: SKIPPED (HELLO or GLIBCTEST unset: tools/phase5/hello.sh)"; return; }
         xmake="GLIBCTEST=$HELLO GLIBC_CONSOLE=$GLIBCTEST.console.o GLIBC_HELLO=$HELLO.helloroot.o" ;;
+    # Phase 6 step 8: libpager's test translator (user/pagertr; tools/phase6/
+    # pagertr.sh: PAGERTR names the directory of its pagertr.elf and
+    # pagertest.elf), attached by glibcroot (GT_PAGER) as hello is (its
+    # side of the protocols HELLO.helloroot.o), its client a second glibc
+    # program; the glibc runs' pool and mm. pagertr-bench: the client
+    # measures instead (the design's item 7).
+    pagertr|pagertr-bench) kextra="$gwin_k"; root=glibcroot; mods="mm glibctest pagertest"
+        uextra="-DGT_PAGER $gwin_u"; ubuild=build/pagertr; mmflags="$gmm"; tmo=600
+        [ "$n" = pagertr-bench ] && { uextra="$uextra -DGT_PAGER_BENCH"; ubuild=build/pagertr-bench; }
+        [ -n "${PAGERTR:-}" ] && [ -n "${HELLO:-}" ] && [ -n "${GLIBCTEST:-}" ] ||
+            { echo "selftest $full: SKIPPED (PAGERTR, HELLO or GLIBCTEST unset: tools/phase6/pagertr.sh)"; return; }
+        xmake="GLIBCTEST=$PAGERTR/pagertr.elf GLIBC_CONSOLE=$GLIBCTEST.console.o GLIBC_HELLO=$HELLO.helloroot.o PAGERTEST=$PAGERTR/pagertest.elf" ;;
     [0-9]*) kextra="-DJOIST_SELFTEST=$n"; root=hello ;;
     ubsan-[0-9]*) kextra="$ub -DJOIST_SELFTEST=${n#ubsan-}"; root=hello ;;
     ubsan-*) kextra="$ub"; root=${n#ubsan-} ;;
@@ -130,6 +144,10 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     # past a minute on it, 2026-11-26).
     case $full in chk-*pageroot)
         uextra="-DMMC_FILES -DPAGE_WAIT_ROUNDS=120000u"; ubuild=build/pageroot-chk; tmo=2400 ;;
+    esac
+    # ... and the test translator's client a longer wait there too.
+    case $full in chk-*pagertr)
+        uextra="$uextra -DGT_PAGER_WAIT_NS=1800000000000ull"; ubuild=build/pagertr-chk; tmo=2400 ;;
     esac
     n=$full
     case $cpu in *enable-kvm*)
@@ -345,7 +363,10 @@ done
 # the real kernel, its helpers calling synthetic pagers. Private and shared
 # mappings, several threads on the same and different pages, writes,
 # msync, checked at the pager and through a second mapping, a private
-# mapping's write reaching neither; an injected error, a file's end, the
+# mapping's write reaching neither; a pager whose reads of one file say
+# MM_PGR_WRITABLE (libpager's write_lock, Phase 6 step 7): its shared writes
+# with no PG_UNLOCK, another file's still asking, its pages evicted and read
+# again so; an injected error, a file's end, the
 # pager's PG_SIZE, PG_SYNC and PG_FLUSH; files larger than mm's pool read
 # and written at once, a slow pager among them (eviction); a pager whose
 # page-in faults on another of its own files through its own mapping
@@ -355,12 +376,12 @@ done
 # On 1, 2 and 4 CPUs, emulated and on the real CPU, and on the checking
 # kernel.
 run pageroot 1 "page: started, passive ok" "page: pagers started ok" "page: private read ok" \
-    "page: shared write and msync ok" "page: injected errors, a file's end, PG_SIZE, PG_SYNC and PG_FLUSH ok" \
+    "page: shared write and msync ok" "page: write_lock ok" "page: injected errors, a file's end, PG_SIZE, PG_SYNC and PG_FLUSH ok" \
     "page: eviction under load ok" "page: recursive pager ok" "page: hung pager ok" \
     "page: hung pager killed: its client's faults passed BUS_OBJERR ok" "page: killed pager ok" \
     "page: pager died mid-run ok" "page: all ok" "root task exited with code 0"
 for t in smp2-pageroot smp4-pageroot kvm-smp1-pageroot kvm-smp2-pageroot kvm-smp4-pageroot chk-kvm-smp2-pageroot; do
-    run $t 1 "page: eviction under load ok" "page: recursive pager ok" "page: hung pager ok" "page: killed pager ok" \
+    run $t 1 "page: write_lock ok" "page: eviction under load ok" "page: recursive pager ok" "page: hung pager ok" "page: killed pager ok" \
         "page: pager died mid-run ok" "page: all ok" "root task exited with code 0"
 done
 # Phase 4's exit (docs/phase4-plan.md, *Testing*): cowstress, fork trees
@@ -403,5 +424,25 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
     run ${cpus}trivfs 1 "hello: fsys_startup ok" "hello: fsys_getroot ok" "hello: io_read ok" \
         "hello: io_seek ok" "hello: io_stat ok" "hello: io_write refused ok" \
         "hello: killed mid-request ok" "glibcroot: all ok" "root task exited with code 0"
+done
+# Phase 6 step 8: libpager's test translator (user/pagertr) on libtrivfs,
+# libpager, libports and glibc, its client a second glibc program mapping
+# the file through mmap: private and shared, a second mapping, io_read
+# through the translator, msync, a shared write through the read-only
+# capability refused, past the end BUS_ADRERR, an injected error
+# BUS_OBJERR, pager_sync/return/flush, a truncation, the translator killed
+# mid-run (cached pages served, the rest BUS_OBJERR). 1, 2 and 4 CPUs,
+# emulated and under KVM, and the checking kernel.
+for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4- chk-kvm-smp2-; do
+    run ${cpus}pagertr 1 "pagertr: fsys_getroot read-write and read-only ok" \
+        "pagertest: shared writes seen by a second mapping at once ok" \
+        "pagertest: after msync the translator has them (pager_write_page) ok" \
+        "pagertest: mmap MAP_SHARED write of the read-only file: EACCES ok" \
+        "pagertest: past the file's end: BUS_ADRERR (its last page served) ok" \
+        "pagertest: pager_read_page's error: BUS_OBJERR ok" \
+        "pagertest: pages past the new end: BUS_ADRERR, though mm had them ok" \
+        "pagertest: pages mm has still served after the kill (a second mapping) ok" \
+        "pagertest: pages it hadn't: BUS_OBJERR ok" "pagertest: all ok" \
+        "pagertr: the client's exit status 0, code 0" "glibcroot: all ok" "root task exited with code 0"
 done
 exit $fail

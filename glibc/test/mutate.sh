@@ -51,7 +51,7 @@ open(p, 'w').write(s.replace(a, b))
 PY
     then
         echo "STALE    $name: text not found once" > "$d/res"
-    elif ! make -s -C "$d/glibc/test" CC="$CC" WARN=-w build/plain/test-gsync build/plain/test-vm > "$d/build.log" 2>&1; then
+    elif ! make -s -C "$d/glibc/test" CC="$CC" WARN=-w MM_DIR="$HERE/../servers/mm" build/plain/test-gsync build/plain/test-vm > "$d/build.log" 2>&1; then
         echo "STALE    $name: does not build" > "$d/res"
     elif GSYNC_WATCHDOG=20 timeout 120 "$d/glibc/test/build/plain/test-gsync" 10 8 > "$d/out" 2>&1 &&
         timeout 120 "$d/glibc/test/build/plain/test-vm" > "$d/out" 2>&1; then

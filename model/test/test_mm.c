@@ -1377,6 +1377,7 @@ static struct {
     unsigned server[SIM_FILES];
     int dead[2];
     int error;          /* the next call fails */
+    uint8_t writable[SIM_FILES]; /* its reads say MM_PGR_WRITABLE (libpager's write_lock false) */
     unsigned calls[MM_PG_EVICTED + 1u];
     uint32_t next_slot;
 } sim;
@@ -1485,6 +1486,7 @@ static void sim_call(const struct mm_job *j, struct mm_jobres *r)
             r->status = MM_PR_PAST_END;
         } else {
             memcpy(j->buf, sim.data[f][j->page], JOIST_PAGE_SIZE);
+            r->writable = sim.writable[f];
         }
         break;
     case MM_PG_WRITE:
@@ -1520,19 +1522,25 @@ static void drain(void)
     }
 }
 
-/* MAP_FILE through to its answer (the helpers drained). */
-static int mapf(uint32_t task, uint64_t va, uint64_t n, uint64_t fpage, unsigned perms, unsigned f)
+/* MAP_FILE through to its answer (the helpers drained); fwrite: the
+ * capability carries MM_PAGER_W. */
+static int mapf_w(uint32_t task, uint64_t va, uint64_t n, uint64_t fpage, unsigned perms, unsigned f, int fwrite)
 {
     uint64_t ident;
     uint32_t s = file_cap(f, &ident);
     uint32_t tok = next_token++;
-    int er = mm_map_file(&m, task, va, n, fpage, perms, 1, s, ident, f + 1u, tok);
+    int er = mm_map_file(&m, task, va, n, fpage, perms, fwrite, s, ident, f + 1u, tok);
     if (er != MM_PENDING) {
         return er;
     }
     drain();
     uint64_t v = 0;
     return answer_of(tok, &v) == MM_ANS_RESULT ? (int)v : -1;
+}
+
+static int mapf(uint32_t task, uint64_t va, uint64_t n, uint64_t fpage, unsigned perms, unsigned f)
+{
+    return mapf_w(task, va, n, fpage, perms, f, 1);
 }
 
 /* A fault through to its answer: MM_FAULT_RESUME or MM_FAULT_PASS (*code);
@@ -2210,7 +2218,7 @@ JT_TEST(mm_file_pg_sync_flush_and_return)
     drain();
     JT_CHECK(answer_of(82, &code) == MM_ANS_RESULT && code == MM_OK && sim.data[0][1][0] == 0xa1);
     JT_CHECK(answer_of(83, &code) == MM_ANS_RESUME && seen_in(D, 0x801)[0] == 0xa1); /* read again */
-    /* pager_return of page 2: the dirty page dropped, not written; D's copy kept. */
+    /* pager_flush of page 2: the dirty page dropped, not written; D's copy kept. */
     JT_REQUIRE(mm_pg_flush(&m, 0, 2, 1, 1, 84) == MM_OK); /* nothing to wait for */
     JT_CHECK(sim.data[0][2][0] == pattern(0, 2, 0) && cached(0, 2) < 0);
     JT_CHECK(seen_in(D, 0x802)[0] == 0xa2 && pte(0x402) == 0 && m.lost_dirty == 0);
@@ -2294,4 +2302,141 @@ JT_TEST(mm_file_map_refusals)
     JT_REQUIRE(mm_map_file(&m, t, 0x500, 2, 0, MM_SHARED, 0, s, ident, 1, 9) == MM_PENDING);
     drain();
     JT_CHECK(mm_protect(&m, t, 0x500, 2, MM_W) == MM_E_RANGE && clean());
+}
+
+/* ---- write_lock (Phase 6 step 7, item 5) ----
+ *
+ * A page whose PG_READ said MM_PGR_WRITABLE (libpager's write_lock false) is
+ * written through a MAP_SHARED mapping whose capability carries MM_PAGER_W
+ * at once: dirty and writable, no PG_UNLOCK. Anything else as before. The
+ * flag is the cached page's: lost with it and at a write-back. */
+
+JT_TEST(mm_file_writable_read_shared_write_needs_no_unlock)
+{
+    file_world();
+    more_tasks();
+    sim.writable[0] = 1; /* file 0's reads say so; file 1's (the same server) don't */
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    JT_REQUIRE(mapf(d, 0x800, 6, 0, MM_W | MM_SHARED, 0) == MM_OK); /* a second mapping */
+    JT_REQUIRE(mapf(t, 0x500, 6, 0, MM_W | MM_SHARED, 1) == MM_OK);
+    uint64_t code;
+    /* A write fault on a page not cached: read, then writable and dirty at once. */
+    JT_REQUIRE(fault_f(t, 0x401, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    int64_t p = cached(0, 1);
+    JT_CHECK(p >= 0 && m.pg[p].wok && m.pg[p].dirty && (pte(0x401) & JOIST_PTE_W) != 0);
+    JT_CHECK(sim.calls[MM_PG_READ] == 1 && sim.calls[MM_PG_UNLOCK] == 0);
+    seen(0x401)[3] = 0x77;
+    JT_REQUIRE(fault_f(d, 0x801, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_CHECK(seen_in(D, 0x801)[3] == 0x77 && (pte_in(D, 0x801) & JOIST_PTE_W) != 0); /* dirty: writable */
+    /* Read first (read-only, clean), written later: still no PG_UNLOCK. */
+    JT_REQUIRE(fault_f(t, 0x402, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    int64_t q = cached(0, 2);
+    JT_CHECK(q >= 0 && m.pg[q].wok && !m.pg[q].dirty && (pte(0x402) & JOIST_PTE_W) == 0);
+    JT_REQUIRE(fault_f(t, 0x402, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME);
+    JT_CHECK(m.pg[q].dirty && (pte(0x402) & JOIST_PTE_W) != 0 && sim.calls[MM_PG_UNLOCK] == 0);
+    seen(0x402)[5] = 0x55;
+    /* File 1, the same server, without the flag: PG_UNLOCK as before. */
+    JT_REQUIRE(fault_f(t, 0x501, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    JT_CHECK(sim.calls[MM_PG_UNLOCK] == 1 && !m.pg[cached(1, 1)].wok && m.pg[cached(1, 1)].dirty);
+    seen(0x501)[1] = 0x11;
+    /* msync: both of file 0's writes reach the pager (they were dirty). */
+    uint32_t tok = next_token++;
+    JT_REQUIRE(mm_sync(&m, t, 0x400, 6, tok) == MM_PENDING);
+    drain();
+    JT_CHECK(answer_of(tok, &code) == MM_ANS_RESULT && code == MM_OK && sim.calls[MM_PG_WRITE] == 2);
+    JT_CHECK(sim.data[0][1][3] == 0x77 && sim.data[0][2][5] == 0x55 && sim.data[1][1][1] == pattern(1, 1, 1));
+    /* Written back: clean, read-only in both, the flag gone; the next write
+     * asks PG_UNLOCK (its next read would decide again). */
+    JT_CHECK(!m.pg[p].dirty && !m.pg[p].wok && (pte(0x401) & JOIST_PTE_W) == 0 && (pte_in(D, 0x801) & JOIST_PTE_W) == 0);
+    JT_REQUIRE(fault_f(d, 0x801, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME);
+    JT_CHECK(sim.calls[MM_PG_UNLOCK] == 2 && m.pg[p].dirty && clean());
+}
+
+JT_TEST(mm_file_writable_read_not_for_private_nor_without_pager_w)
+{
+    file_world();
+    more_tasks();
+    sim.writable[0] = 1;
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, MM_W, 0) == MM_OK); /* MAP_PRIVATE, a writable capability */
+    JT_REQUIRE(mapf_w(d, 0x800, 6, 0, MM_SHARED, 0, 0) == MM_OK); /* MAP_SHARED, no MM_PAGER_W */
+    uint64_t code;
+    /* MAP_PRIVATE: a write copies (COW); the file never sees it. */
+    JT_REQUIRE(fault_f(d, 0x801, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    int64_t p = cached(0, 1);
+    JT_REQUIRE(p >= 0 && m.pg[p].wok);
+    JT_REQUIRE(fault_f(t, 0x401, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    JT_CHECK(seen(0x401) != seen_in(D, 0x801) && !m.pg[p].dirty && (pte_in(D, 0x801) & JOIST_PTE_W) == 0);
+    seen(0x401)[7] = 0xee;
+    JT_CHECK(seen_in(D, 0x801)[7] == pattern(0, 1, 7));
+    JT_REQUIRE(fault_f(t, 0x402, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME); /* not cached before */
+    seen(0x402)[7] = 0xef;
+    JT_CHECK(cached(0, 2) >= 0 && !m.pg[cached(0, 2)].dirty);
+    JT_CHECK(mm_sync(&m, t, 0x400, 6, next_token++) == MM_OK);
+    drain();
+    JT_CHECK(sim.calls[MM_PG_WRITE] == 0 && sim.calls[MM_PG_UNLOCK] == 0);
+    JT_CHECK(sim.data[0][1][7] == pattern(0, 1, 7) && sim.data[0][2][7] == pattern(0, 2, 7));
+    /* MAP_SHARED without MM_PAGER_W: not writable at all. */
+    JT_CHECK(fault_f(d, 0x801, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_PASS && code == MM_SEGV_ACCERR);
+    JT_CHECK(!m.pg[p].dirty && (pte_in(D, 0x801) & JOIST_PTE_W) == 0 && clean());
+    /* file_fault's own test of MM_PAGER_W: mm_map_file and mm_protect never
+     * make a writable MAP_SHARED region without it, so the record is made
+     * by hand here (W, no fwrite): the write asks PG_UNLOCK, as without the
+     * flag. */
+    int ri = -1;
+    for (unsigned i = 0; i < MM_REGIONS; i++) {
+        ri = m.task[d].reg[i].n != 0 && m.task[d].reg[i].va == 0x800 ? (int)i : ri;
+    }
+    JT_REQUIRE(ri >= 0 && m.task[d].reg[ri].shared && !m.task[d].reg[ri].fwrite);
+    m.task[d].reg[ri].perms = MM_W;
+    JT_REQUIRE(fault_f(d, 0x801, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME);
+    JT_CHECK(sim.calls[MM_PG_UNLOCK] == 1 && m.pg[p].dirty);
+}
+
+JT_TEST(mm_file_writable_lost_with_the_page)
+{
+    file_world();
+    more_tasks();
+    m.fresh = 1; /* (as the eviction test: the newest page read in left alone) */
+    sim.writable[0] = 1;
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    uint64_t code;
+    for (uint64_t i = 0; i < 3; i++) {
+        JT_REQUIRE(fault_f(t, 0x400 + i, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+        JT_REQUIRE(m.pg[cached(0, i)].wok);
+    }
+    /* Eviction: page 0, the oldest, goes; the server now says write_lock. */
+    m.low = POOL_PAGES - 2u;
+    mm_evict(&m);
+    JT_REQUIRE(m.evicted == 1 && cached(0, 0) < 0 && pte(0x400) == 0);
+    JT_CHECK(clean());
+    m.low = 2;
+    sim.writable[0] = 0;
+    JT_REQUIRE(fault_f(t, 0x400, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME); /* read again, then PG_UNLOCK */
+    JT_CHECK(sim.calls[MM_PG_READ] == 4 && sim.calls[MM_PG_UNLOCK] == 1 && !m.pg[cached(0, 0)].wok);
+    JT_CHECK(m.pg[cached(0, 0)].dirty);
+    /* (Resumed read-only, as any PG_UNLOCK of a page not mapped yet: the
+     * thread's next fault, present, makes it writable.) */
+    JT_REQUIRE(fault_f(t, 0x400, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME);
+    JT_CHECK((pte(0x400) & JOIST_PTE_W) != 0 && sim.calls[MM_PG_UNLOCK] == 1);
+    /* Page 1 kept its own (read with the flag, still cached): at once. */
+    JT_REQUIRE(fault_f(t, 0x401, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME);
+    JT_CHECK(sim.calls[MM_PG_UNLOCK] == 1 && m.pg[cached(0, 1)].dirty);
+    seen(0x401)[0] = 0x21;
+    /* A flush (PG_FLUSH: written, dropped): its next read decides. */
+    uint32_t f0 = mm_file_of(0);
+    JT_REQUIRE(mm_pg_flush(&m, f0, 1, 1, 0, 70) == MM_PENDING);
+    drain();
+    JT_CHECK(answer_of(70, &code) == MM_ANS_RESULT && code == MM_OK && sim.data[0][1][0] == 0x21 && cached(0, 1) < 0);
+    JT_REQUIRE(fault_f(t, 0x401, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    JT_CHECK(sim.calls[MM_PG_UNLOCK] == 2 && !m.pg[cached(0, 1)].wok && seen(0x401)[0] == 0x21);
+    /* PG_SIZE past page 2 (read with the flag) and back: lost too. */
+    JT_REQUIRE(m.pg[cached(0, 2)].wok);
+    JT_REQUIRE(mm_pg_size(&m, f0, 2u * JOIST_PAGE_SIZE) == MM_OK && cached(0, 2) < 0);
+    JT_REQUIRE(mm_pg_size(&m, f0, 6u * JOIST_PAGE_SIZE) == MM_OK);
+    JT_REQUIRE(fault_f(t, 0x402, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    JT_CHECK(sim.calls[MM_PG_UNLOCK] == 3 && !m.pg[cached(0, 2)].wok);
+    /* The flag again: a page reread with it is writable at once once more. */
+    sim.writable[0] = 1;
+    JT_REQUIRE(fault_f(t, 0x403, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    JT_CHECK(sim.calls[MM_PG_UNLOCK] == 3 && m.pg[cached(0, 3)].wok && m.pg[cached(0, 3)].dirty && clean());
 }

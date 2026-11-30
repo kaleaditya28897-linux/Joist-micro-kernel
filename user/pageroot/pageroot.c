@@ -14,6 +14,11 @@
  * fault mm passes on comes here and is resumed past the access with RAX =
  * FW_MARK | its code, so a client counts it and goes on.
  *
+ * Then libpager's write_lock (Phase 6 step 7, item 5): a pager whose reads
+ * of one file say MM_PGR_WRITABLE, shared writes by several threads with no
+ * PG_UNLOCK reaching that file while another file of it still asks, its
+ * pages evicted and read again with the flag.
+ *
  * Then the faults: a pager's injected error, a file's end, its size
  * changed by the pager (PG_SIZE), its sync and flush; a recursive pager
  * whose page-in faults on another of its own files through its own mapping
@@ -503,6 +508,84 @@ static void test_evict(void)
     j_puts("page: eviction under load ok\n");
 }
 
+/* File 1's writer beside file 0's: 16 pages, so the two files' 32 + 16
+ * written pages fit pagerd's store (STORE, 48) at the msyncs. */
+static void cfg_wl_small(struct work *w)
+{
+    MMC_W(w, FW_PAGES) = 16;
+    MMC_W(w, FW_ROUNDS) = 2;
+}
+
+static void cfg_wl(struct work *w)
+{
+    MMC_W(w, PGD_WRITABLE) = 1u; /* file 0's reads say MM_PGR_WRITABLE; file 1's don't */
+}
+
+/* libpager's write_lock (Phase 6 step 7, item 5), on a pager of its own (id
+ * 4): four threads write a shared mapping of file 0, read writable, and two
+ * one of file 1, not, at once; msync, each word checked at the pager and
+ * through a second mapping (mmclient's MMC_FSHARED). File 0 gets no
+ * PG_UNLOCK, file 1 one a page at least. Then readers of its two large
+ * files evict everything (the write-back cleared the flag of every cached
+ * page: a page left would ask PG_UNLOCK), and file 0 is written again: each
+ * page read again with the flag, still no PG_UNLOCK. */
+static void test_write_lock(void)
+{
+    struct pager W = pager_new(4, cfg_wl);
+    struct client s0 = client_new(MMC_FSHARED, &W, 0, 1, 4, cfg_shared);
+    struct client s1 = client_new(MMC_FSHARED, &W, 1, 1, 2, cfg_wl_small);
+    client_done(&s0, "a shared mapping of a file read writable failed");
+    client_done(&s1, "a shared mapping beside one read writable failed");
+    uint64_t wr = MMC_W(W.w, PGD_N_WREAD), u1 = MMC_W(W.w, PGD_N_UNLOCK_F + 1u);
+    if (MMC_W(W.w, PGD_N_UNLOCK_F + 0u) != 0 || u1 < 16u || wr < 32u || MMC_W(W.w, PGD_N_WRITE) < 32u + 16u) {
+        j_puts("page: write_lock: PG_UNLOCKs of file 0 ");
+        j_putu(MMC_W(W.w, PGD_N_UNLOCK_F + 0u));
+        j_puts(", of file 1 ");
+        j_putu(u1);
+        j_puts(", reads writable ");
+        j_putu(wr);
+        j_puts(", writes ");
+        j_putu(MMC_W(W.w, PGD_N_WRITE));
+        j_puts("\n");
+        check(0, "a page read writable asked PG_UNLOCK, or one read without it didn't");
+    }
+    client_end(&s0);
+    client_end(&s1);
+    uint64_t ev0 = file_status().r[1];
+    struct client r2 = client_new(MMC_FREAD, &W, 2, 0, 2, cfg_big);
+    struct client r3 = client_new(MMC_FREAD, &W, 3, 0, 2, cfg_big);
+    client_done(&r2, "a reader evicting the written file's pages failed");
+    client_done(&r3, "a reader evicting the written file's pages failed");
+    client_end(&r2);
+    client_end(&r3);
+    uint64_t ev = file_status().r[1] - ev0;
+    struct client s2 = client_new(MMC_FSHARED, &W, 0, 1, 4, cfg_shared);
+    client_done(&s2, "a shared mapping of a file read writable, after eviction, failed");
+    uint64_t wr2 = MMC_W(W.w, PGD_N_WREAD) - wr;
+    if (MMC_W(W.w, PGD_N_UNLOCK_F + 0u) != 0 || wr2 < 32u || ev < 32u) {
+        j_puts("page: write_lock after eviction: PG_UNLOCKs of file 0 ");
+        j_putu(MMC_W(W.w, PGD_N_UNLOCK_F + 0u));
+        j_puts(", reads writable again ");
+        j_putu(wr2);
+        j_puts(", evicted ");
+        j_putu(ev);
+        j_puts("\n");
+        check(0, "a page evicted and read again writable asked PG_UNLOCK, or wasn't read again");
+    }
+    client_end(&s2);
+    j_puts("page: write_lock ok: ");
+    j_putu(wr);
+    j_puts(" pages read writable, no PG_UNLOCK of that file, ");
+    j_putu(u1);
+    j_puts(" of the other; ");
+    j_putu(ev);
+    j_puts(" evicted, ");
+    j_putu(wr2);
+    j_puts(" read writable again\n");
+    pager_kill(&W);
+    mm_sound(2, "mm's records after the write_lock test are wrong");
+}
+
 static void cfg_rec(struct work *w)
 {
     MMC_W(w, PGD_REC_FILE) = 1u; /* file 0's reads ... */
@@ -728,6 +811,8 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     test_read();
     took();
     test_shared();
+    took();
+    test_write_lock();
     took();
     test_inject();
     took();

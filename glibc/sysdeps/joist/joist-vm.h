@@ -62,7 +62,14 @@ struct jv_res
   uint64_t page, pages;
   uint32_t prot;
   uint32_t held;		/* libc's own (__jv_hold): not the caller's */
+  uint32_t file;		/* JV_FILE (| JV_FILE_SHARED): a file's (vm_map of
+				   a memory object, Phase 6 step 7), else 0 */
 };
+/* A reservation's kind: a file mapped (mm's MM_REQ_MAP_FILE), and shared
+   (MAP_SHARED: msync writes it back) or private.  Kept by every cut of the
+   reservation.  */
+#define JV_FILE 1u
+#define JV_FILE_SHARED 2u
 
 struct jv_table
 {
@@ -129,6 +136,21 @@ extern int __jv_region (const struct jv_table *t, uint64_t page,
    alignment less one (vm_map's); PROT the protection.  */
 extern int __jv_allocate (struct jv_table *t, uint64_t *addr, uint64_t size,
 			  uint64_t mask, int anywhere, uint32_t prot);
+/* vm_map of a memory object (Phase 6 step 7; the design's item 3): as
+   __jv_allocate, the pages a file's from FILE_PAGE on, through the pager
+   capability OBJ (a name, given to mm in the message), private unless
+   SHARED.  A shared writable mapping mm refuses (the capability lacks
+   write: 0033's MM_PAGER_W) is JV_PROTECTION_FAILURE.  */
+extern int __jv_map_file (struct jv_table *t, uint64_t *addr, uint64_t size,
+			  uint64_t mask, int anywhere, uint32_t prot,
+			  int shared, uint64_t file_page, uint32_t obj);
+/* msync's plan, a range at a time: the first part of [*PAGE, END) that is
+   a shared file's reservation, in [*PAGE, *PAGE + *PAGES); JV_OK, or
+   JV_NO_SPACE if there is none; JV_INVALID_ADDRESS if [PAGE, END) has a
+   page no reservation holds (msync's ENOMEM).  The caller asks mm to
+   sync it, then goes on from its end.  */
+extern int __jv_sync_next (const struct jv_table *t, uint64_t *page,
+			   uint64_t end, uint64_t *pages);
 /* vm_deallocate: whatever is mapped in the pages of [ADDR, ADDR + SIZE).  */
 extern int __jv_deallocate (struct jv_table *t, uint64_t addr,
 			    uint64_t size);
@@ -136,9 +158,9 @@ extern int __jv_deallocate (struct jv_table *t, uint64_t addr,
 extern int __jv_vm_protect (struct jv_table *t, uint64_t addr, uint64_t size,
 			    uint32_t prot);
 /* vm_region: the first reservation that ends past *ADDR: its address,
-   size and protection.  */
+   size, protection and kind (jv_res's file).  */
 extern int __jv_vm_region (const struct jv_table *t, uint64_t *addr,
-			   uint64_t *size, uint32_t *prot);
+			   uint64_t *size, uint32_t *prot, uint32_t *file);
 
 /* The environment: mm's requests on this task (sysdeps/joist; a fake in
    the host tests).  0, or mm's result (MM_E_*: 1 a bad range, 2 no room, 3
@@ -151,6 +173,13 @@ extern int __jv_vm_region (const struct jv_table *t, uint64_t *addr,
 #define JV_MM_NONE 4u
 extern int __joist_vm_mm (int req, uint64_t page, uint64_t pages,
 			  uint32_t perms);
+/* mm's MM_REQ_MAP_FILE: PAGES at PAGE from FILE_PAGE of the file whose
+   pager capability is the name OBJ, PERMS (JV_MM_W, JV_MM_X) and shared
+   if SHARED.  0, or mm's result as above (5: the pager refused or is
+   dead).  */
+#define JV_MM_SHARED 8u
+extern int __joist_vm_mm_file (uint64_t page, uint64_t pages, uint32_t perms,
+			       uint64_t file_page, uint32_t obj);
 
 /* 0 if T is well formed (sorted, none empty or overlapping, all in the
    user half past page 0), else which rule it breaks.  */

@@ -11,9 +11,11 @@ ifeq ($(origin CC),default)
 CC := clang
 endif
 SRC_DIR  := ../sysdeps/joist
+# mm's protocol (test_vm.c checks glibc's request numbers against it).
+MM_DIR   ?= ../../servers/mm
 CSTD     := -std=c17
 WARN     := -Wall -Wextra -Werror -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wvla
-CPPFLAGS := -I$(SRC_DIR) -I. -D_GNU_SOURCE
+CPPFLAGS := -I$(SRC_DIR) -I. -I$(MM_DIR) -D_GNU_SOURCE
 OPT      ?= -O1 -g -fno-omit-frame-pointer
 BUILD    := build
 SEEDS    ?= 20
@@ -38,7 +40,7 @@ define variant
 $(BUILD)/$(1)/test-gsync: $(GSYNC) $(SRC_DIR)/joist-gsync.h notif_host.h
 	@mkdir -p $$(@D)
 	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(SAN_$(1)) $(GSYNC) -o $$@ -lpthread
-$(BUILD)/$(1)/test-vm: $(VM) $(SRC_DIR)/joist-vm.h
+$(BUILD)/$(1)/test-vm: $(VM) $(SRC_DIR)/joist-vm.h $(SRC_DIR)/joist-sys.h
 	@mkdir -p $$(@D)
 	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(VM_SMALL) $(SAN_$(1)) $(VM) -o $$@
 $(1): $(BUILD)/$(1)/test-gsync $(BUILD)/$(1)/test-vm
