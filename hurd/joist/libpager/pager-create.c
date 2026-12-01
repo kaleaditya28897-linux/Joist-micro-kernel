@@ -47,6 +47,7 @@ _pager_create (size_t size,
   p->copy_strategy = copy_strategy;
   p->notify_on_evict = notify_on_evict;
   p->mm = MACH_PORT_NULL;
+  p->mm_badge = 0;
   p->pagemap = 0;
   p->pagemapsize = 0;
 

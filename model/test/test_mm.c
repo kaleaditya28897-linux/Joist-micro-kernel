@@ -1379,8 +1379,15 @@ static struct {
     int error;          /* the next call fails */
     uint8_t writable[SIM_FILES]; /* its reads say MM_PGR_WRITABLE (libpager's write_lock false) */
     unsigned calls[MM_PG_EVICTED + 1u];
+    unsigned refused;   /* page requests on a badge other than a file's private one */
     uint32_t next_slot;
+    uint32_t next_pslot; /* the private capabilities PG_HELLO gives: from the top down */
+    int no_pcap;        /* PG_HELLO answers OK but gives none (a pager of before 0033's amendment) */
 } sim;
+/* A file's private badge (0033's amendment of 2026-11-29): never handed
+ * out but to mm, in PG_HELLO's reply; the generation its HELLOs count. */
+#define SIM_PRIV(f, gen) (0x1000u + (gen) * 0x10u + (f))
+static unsigned sim_pgen[SIM_FILES];
 struct ans {
     uint32_t token;
     unsigned kind;
@@ -1433,6 +1440,8 @@ static void file_world(void)
         }
     }
     sim.next_slot = FCAP;
+    sim.next_pslot = 2u * JOIST_CNODE_LEAF - 1u;
+    memset(sim_pgen, 0, sizeof sim_pgen);
     static const struct mm_pops pops = {.ctx = NULL, .answer = k_answer};
     mm_set_pops(&m, &pops);
     if (joist_cspace_grow(&k, root, 1) != JOIST_OK || joist_obj_create(&k, root, JOIST_OBJ_ENDPOINT, SRV0) != JOIST_OK ||
@@ -1447,7 +1456,7 @@ static uint32_t file_cap(unsigned f, uint64_t *ident)
 {
     uint32_t s = sim.next_slot++;
     struct joist_cap cp = {0};
-    if (s >= 2u * JOIST_CNODE_LEAF ||
+    if (s >= sim.next_pslot ||
         joist_cap_mint(&k, root, SRV0 + sim.server[f], s, JOIST_R_SEND, f + 1u) != JOIST_OK ||
         joist_cap_read(&k, root, s, &cp) != JOIST_OK) {
         jt_fail(__FILE__, __LINE__, "a file capability could not be made", 0);
@@ -1456,19 +1465,38 @@ static uint32_t file_cap(unsigned f, uint64_t *ident)
     return s;
 }
 
-/* The simulated server's side of a call. */
+/* The simulated server's side of a call. As libpager does (0033's
+ * amendment of 2026-11-29): PG_HELLO on a file's public badge gives mm a
+ * private capability of its own (a new badge, the file's earlier one
+ * forgotten); every other request is answered only on that private badge,
+ * and refused (counted) on any other. */
 static void sim_call(const struct mm_job *j, struct mm_jobres *r)
 {
     struct joist_cap cp = {0};
     *r = (struct mm_jobres){0};
-    if (joist_cap_read(&k, root, j->slot, &cp) != JOIST_OK || cp.badge == 0 || cp.badge > SIM_FILES) {
+    unsigned f = SIM_FILES;
+    int priv = 0;
+    if (joist_cap_read(&k, root, j->slot, &cp) == JOIST_OK && cp.badge >= 1u && cp.badge <= SIM_FILES) {
+        f = (unsigned)cp.badge - 1u;
+    }
+    for (unsigned g = 0; f == SIM_FILES && g < SIM_FILES; g++) {
+        if (cp.badge == SIM_PRIV(g, sim_pgen[g]) && sim_pgen[g] != 0) {
+            f = g;
+            priv = 1;
+        }
+    }
+    if (f == SIM_FILES) {
         r->status = MM_PR_DEAD; /* not a capability to a file: as a dead one */
         return;
     }
-    unsigned f = (unsigned)cp.badge - 1u;
     sim.calls[j->op]++;
     if (sim.dead[sim.server[f]]) {
         r->status = MM_PR_DEAD;
+        return;
+    }
+    if (j->op != MM_PG_HELLO && !priv) {
+        sim.refused++;
+        r->status = MM_PR_ERROR;
         return;
     }
     if (sim.error) {
@@ -1480,6 +1508,15 @@ static void sim_call(const struct mm_job *j, struct mm_jobres *r)
     switch (j->op) {
     case MM_PG_HELLO:
         r->size = sim.size[f];
+        if (!sim.no_pcap) {
+            uint32_t ps = sim.next_pslot--;
+            sim_pgen[f]++;
+            if (ps < sim.next_slot ||
+                joist_cap_mint(&k, root, SRV0 + sim.server[f], ps, JOIST_R_SEND, SIM_PRIV(f, sim_pgen[f])) != JOIST_OK) {
+                jt_fail(__FILE__, __LINE__, "a private capability could not be made", 0);
+            }
+            r->pcap = ps;
+        }
         break;
     case MM_PG_READ:
         if (j->page >= pages) {
@@ -1827,6 +1864,9 @@ static void finish(unsigned h)
 
 JT_TEST(mm_file_one_helper_a_file_a_hung_file_stalls_only_its_own)
 {
+    if (JOIST_MAX_BADGE_ACCTS < 6u) {
+        return; /* (the small build's badge accounts can't hold 3 files' capabilities and their private ones) */
+    }
     file_world();
     more_tasks();
     JT_REQUIRE(mapf(t, 0x400, 6, 0, 0, 0) == MM_OK); /* server A */
@@ -1957,6 +1997,9 @@ JT_TEST(mm_file_a_hostile_server_holds_at_most_three_helpers)
 
 JT_TEST(mm_file_oldest_eligible_work_first)
 {
+    if (JOIST_MAX_BADGE_ACCTS < 6u) {
+        return; /* (the small build's badge accounts can't hold 3 files' capabilities and their private ones) */
+    }
     file_world();
     more_tasks();
     JT_REQUIRE(mapf(t, 0x400, 6, 0, 0, 0) == MM_OK); /* A */
@@ -2439,4 +2482,170 @@ JT_TEST(mm_file_writable_lost_with_the_page)
     sim.writable[0] = 1;
     JT_REQUIRE(fault_f(t, 0x403, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
     JT_CHECK(sim.calls[MM_PG_UNLOCK] == 3 && m.pg[cached(0, 3)].wok && m.pg[cached(0, 3)].dirty && clean());
+}
+
+/* ---- only mm may page (0033's amendment of 2026-11-29) ----
+ *
+ * PG_HELLO's reply brings mm a private capability (the simulated server's
+ * SIM_PRIV badge); every later call goes on it, and the server refuses a
+ * page request on any other (sim.refused). */
+
+/* Whether mm's slot s holds a capability with badge b. */
+static int holds_badge(uint32_t s, uint64_t b)
+{
+    struct joist_cap cp = {0};
+    return joist_cap_read(&k, root, s, &cp) == JOIST_OK && cp.badge == b;
+}
+
+JT_TEST(mm_file_every_call_after_hello_on_the_private_capability)
+{
+    file_world();
+    more_tasks();
+    m.low = POOL_PAGES - 8u; /* eviction, and its PG_EVICTED notices, below */
+    m.fresh = 1;
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    uint32_t f = mm_file_of(0);
+    JT_REQUIRE(f < MM_FILES && m.file[f].ready);
+    /* The record: the private capability in a slot of its own, beside the
+     * one MAP_FILE brought (badge 1) and the one mm gave. */
+    JT_CHECK(m.file[f].pslot != 0 && m.file[f].pslot != m.file[f].slot && holds_badge(m.file[f].pslot, SIM_PRIV(0, 1)));
+    JT_CHECK(holds_badge(m.file[f].slot, 1u) && sim.calls[MM_PG_HELLO] == 1);
+    /* Every kind of call: a READ, an UNLOCK, a WRITE by msync, a flush's
+     * WRITE, eviction's write-back and its PG_EVICTED. */
+    uint64_t code;
+    JT_REQUIRE(fault_f(t, 0x400, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(t, 0x400, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME);
+    seen(0x400)[0] = 0x31;
+    uint32_t tok = next_token++;
+    JT_REQUIRE(mm_sync(&m, t, 0x400, 6, tok) == MM_PENDING);
+    struct mm_job j;
+    JT_REQUIRE(mm_helper_take(&m, 0, &j) == 1 && j.op == MM_PG_WRITE && j.slot == m.file[f].pslot);
+    struct mm_jobres r;
+    sim_call(&j, &r);
+    mm_helper_done(&m, 0, &r);
+    drain(); /* (the sync is answered at its helper's next take) */
+    JT_CHECK(answer_of(tok, &code) == MM_ANS_RESULT && code == MM_OK && sim.data[0][0][0] == 0x31);
+    JT_REQUIRE(fault_f(t, 0x401, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    seen(0x401)[0] = 0x32;
+    JT_REQUIRE(mm_pg_flush(&m, f, 1, 1, 0, 90) == MM_PENDING); /* pager_return: written back first */
+    drain();
+    JT_CHECK(sim.data[0][1][0] == 0x32 && cached(0, 1) < 0);
+    for (uint64_t i = 2; i < 6; i++) {
+        JT_REQUIRE(fault_f(t, 0x400 + i, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    }
+    JT_REQUIRE(mm_map_anon(&m, t, 0x600, 4, MM_W) == MM_OK);
+    for (uint64_t i = 0; i < 4; i++) {
+        JT_REQUIRE(fault_f(t, 0x600 + i, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    }
+    drain();
+    JT_CHECK(m.evicted > 0 && sim.calls[MM_PG_EVICTED] == m.evicted);
+    JT_CHECK(sim.calls[MM_PG_READ] >= 6 && sim.calls[MM_PG_UNLOCK] >= 2 && sim.calls[MM_PG_WRITE] == 2);
+    /* None refused: not one went on the public capability. */
+    JT_CHECK(sim.refused == 0 && sim.calls[MM_PG_HELLO] == 1 && clean());
+    /* A second file of the same server: its own private capability. */
+    JT_REQUIRE(mapf(d, 0x800, 2, 0, 0, 1) == MM_OK);
+    uint32_t g = mm_file_of(1);
+    JT_REQUIRE(fault_f(d, 0x800, MM_ACCESS_READ, &code) == MM_FAULT_RESUME && seen_in(D, 0x800)[2] == pattern(1, 0, 2));
+    JT_CHECK(g < MM_FILES && holds_badge(m.file[g].pslot, SIM_PRIV(1, 1)) && m.file[g].pslot != m.file[f].pslot);
+    JT_CHECK(sim.refused == 0 && clean());
+}
+
+JT_TEST(mm_file_hello_without_a_private_capability_fails_the_mapping)
+{
+    file_world();
+    sim.no_pcap = 1; /* a pager of before the amendment: OK and the size, no capability */
+    JT_CHECK(mapf(t, 0x400, 4, 0, 0, 0) == MM_E_PAGER);
+    JT_CHECK(sim.calls[MM_PG_HELLO] == 1 && mm_file_of(0) == MM_FILES); /* the record let go */
+    struct joist_cap cp;
+    JT_CHECK(joist_cap_read(&k, root, FCAP, &cp) == JOIST_E_EMPTY); /* with the capability MAP_FILE brought */
+    uint64_t code;
+    JT_CHECK(mm_fault_at(&m, t, 0x400, MM_ACCESS_READ, 1, &code) == MM_FAULT_PASS && code == MM_SEGV_MAPERR);
+    JT_CHECK(sim.calls[MM_PG_READ] == 0 && clean());
+    /* Two waiting on that PG_HELLO: both refused. */
+    more_tasks();
+    uint64_t ident;
+    uint32_t s1 = file_cap(0, &ident), t1 = next_token++;
+    uint32_t s2 = file_cap(0, &ident), t2 = next_token++;
+    JT_REQUIRE(mm_map_file(&m, t, 0x400, 2, 0, 0, 1, s1, ident, 1u, t1) == MM_PENDING);
+    JT_REQUIRE(mm_map_file(&m, d, 0x800, 2, 0, 0, 1, s2, ident, 1u, t2) == MM_PENDING);
+    drain();
+    uint64_t v1 = 0, v2 = 0;
+    JT_CHECK(answer_of(t1, &v1) == MM_ANS_RESULT && v1 == MM_E_PAGER);
+    JT_CHECK(answer_of(t2, &v2) == MM_ANS_RESULT && v2 == MM_E_PAGER && mm_file_of(0) == MM_FILES && clean());
+    /* The same pager giving one now: mapped. */
+    sim.no_pcap = 0;
+    JT_REQUIRE(mapf(t, 0x400, 4, 0, 0, 0) == MM_OK);
+    JT_CHECK(fault_f(t, 0x401, MM_ACCESS_READ, &code) == MM_FAULT_RESUME && seen(0x401)[1] == pattern(0, 1, 1));
+    JT_CHECK(sim.refused == 0 && clean());
+}
+
+JT_TEST(mm_file_private_capability_dropped_with_the_file)
+{
+    file_world();
+    JT_REQUIRE(mapf(t, 0x400, 4, 0, 0, 0) == MM_OK);
+    uint32_t f = mm_file_of(0);
+    JT_REQUIRE(f < MM_FILES);
+    uint32_t ps = m.file[f].pslot, pub = m.file[f].slot;
+    uint64_t code;
+    JT_REQUIRE(fault_f(t, 0x400, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    /* Its server dies; with no mapping left the record goes, and every
+     * capability of it with the record. */
+    sim.dead[0] = 1;
+    mm_server_gone(&m, m.file[f].ident);
+    JT_REQUIRE(mm_unmap(&m, t, 0x400, 4) == MM_OK);
+    struct joist_cap cp;
+    JT_CHECK(!m.file[f].live && joist_cap_read(&k, root, ps, &cp) == JOIST_E_EMPTY);
+    JT_CHECK(joist_cap_read(&k, root, pub, &cp) == JOIST_E_EMPTY && clean());
+    /* A file of the other server, mapped again after the record went: a
+     * new PG_HELLO, a new private capability. */
+    JT_REQUIRE(mapf(t, 0x500, 2, 0, 0, 2) == MM_OK);
+    uint32_t g = mm_file_of(2);
+    JT_REQUIRE(g < MM_FILES && holds_badge(m.file[g].pslot, SIM_PRIV(2, 1)));
+    JT_REQUIRE(fault_f(t, 0x500, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    sim.dead[1] = 1;
+    mm_server_gone(&m, m.file[g].ident);
+    ps = m.file[g].pslot;
+    JT_REQUIRE(mm_unmap(&m, t, 0x500, 2) == MM_OK);
+    JT_CHECK(joist_cap_read(&k, root, ps, &cp) == JOIST_E_EMPTY && sim.refused == 0 && clean());
+}
+
+/* Found by the refinement test's small build (2026-11-30, seed 39): an
+ * msync over pages a PG_FLUSH that writes back first (pager_return) has
+ * marked, dirty and their write-back still to come, must wait for those
+ * writes: it was answered at once, before the data reached the file. */
+JT_TEST(mm_file_msync_waits_for_a_flushs_write_back)
+{
+    file_world();
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    uint64_t code;
+    for (uint64_t i = 0; i < 3; i++) {
+        JT_REQUIRE(fault_f(t, 0x400 + i, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+        seen(0x400 + i)[0] = (uint8_t)(0xc0 + i);
+    }
+    uint32_t f = mm_file_of(0);
+    /* The msync of pages 1-2 first: its write of page 1 in a helper's hands. */
+    uint32_t tok = next_token++;
+    JT_REQUIRE(mm_sync(&m, t, 0x401, 2, tok) == MM_PENDING);
+    struct mm_job j0;
+    JT_REQUIRE(mm_helper_take(&m, 0, &j0) == 1 && j0.op == MM_PG_WRITE && j0.page == 1);
+    /* Then pager_return of pages 0-2 (written back first): page 2 is the
+     * flush's to write now. */
+    JT_REQUIRE(mm_pg_flush(&m, f, 0, 3, 0, 90) == MM_PENDING);
+    struct mm_jobres r;
+    sim_call(&j0, &r);
+    mm_helper_done(&m, 0, &r);
+    uint64_t v = 0;
+    JT_CHECK(answer_of(tok, &v) == 0 || sim.data[0][2][0] == 0xc2); /* not done before page 2 is */
+    struct mm_job j1;
+    for (unsigned h = 1; h < MM_HELPERS && answer_of(tok, &v) == 0; h++) {
+        if (mm_helper_take(&m, h, &j1) == 1) {
+            JT_CHECK(answer_of(tok, &v) == 0 || sim.data[0][2][0] == 0xc2);
+            sim_call(&j1, &r);
+            mm_helper_done(&m, h, &r);
+        }
+    }
+    drain();
+    JT_CHECK(answer_of(tok, &v) == MM_ANS_RESULT && v == MM_OK);
+    JT_CHECK(answer_of(90, &v) == MM_ANS_RESULT && v == MM_OK);
+    JT_CHECK(sim.data[0][0][0] == 0xc0 && sim.data[0][1][0] == 0xc1 && sim.data[0][2][0] == 0xc2 && clean());
 }

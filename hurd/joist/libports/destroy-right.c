@@ -20,7 +20,7 @@
 
 /* Joist's copy (Phase 5 step 8): the port leaves the table of live ports
    by badge too (joist.c), so a request still coming with its badge finds
-   nothing; and (Phase 6 step 7) its alias with it, the alias's senders'
+   nothing; and (Phase 6 step 7) its aliases with it, each alias's senders'
    reference deferred as the port's own is.  */
 
 #include "ports.h"
@@ -38,7 +38,9 @@ ports_destroy_right (void *portstruct)
   struct port_info *pi = portstruct;
   mach_port_t port_right;
   int defer = 0, alias_defer = 0;
-  mach_port_t alias = MACH_PORT_NULL;
+  mach_port_t alias[PORTS_JOIST_ALIASES];
+  for (int i = 0; i < PORTS_JOIST_ALIASES; i++)
+    alias[i] = MACH_PORT_NULL;
   error_t err;
 
   pthread_mutex_lock (&_ports_lock);
@@ -72,17 +74,18 @@ ports_destroy_right (void *portstruct)
       hurd_ihash_locp_remove (&_ports_htable, pi->ports_htable_entry);
       hurd_ihash_locp_remove (&pi->bucket->htable, pi->hentry);
       _ports_joist_badge_remove (pi);
-      alias = _ports_joist_alias_remove (pi, &alias_defer);
+      alias_defer = _ports_joist_alias_remove (pi, alias);
       pthread_rwlock_unlock (&_ports_htable_lock);
     }
   pthread_mutex_unlock (&_ports_lock);
 
-  if (MACH_PORT_VALID (alias))
-    {
-      err = mach_port_mod_refs (mach_task_self (), alias,
-                                MACH_PORT_RIGHT_RECEIVE, -1);
-      assert_perror_backtrace (err);
-    }
+  for (int i = 0; i < PORTS_JOIST_ALIASES; i++)
+    if (MACH_PORT_VALID (alias[i]))
+      {
+        err = mach_port_mod_refs (mach_task_self (), alias[i],
+                                  MACH_PORT_RIGHT_RECEIVE, -1);
+        assert_perror_backtrace (err);
+      }
 
   if (MACH_PORT_VALID (port_right))
     {
@@ -93,7 +96,7 @@ ports_destroy_right (void *portstruct)
 
   if (defer)
     _ports_port_deref_deferred (pi);
-  if (alias_defer)
+  while (alias_defer-- > 0)
     _ports_port_deref_deferred (pi);
 
   return 0;

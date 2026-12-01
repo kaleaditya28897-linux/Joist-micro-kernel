@@ -268,6 +268,13 @@ static struct client client_new(uint64_t role, struct pager *g, uint64_t f, int 
     struct j_msg r = ask(MM_REQ_ADOPT, at);
     check(r.r[0] == MM_OK, "mm's ADOPT of a client failed");
     tree_unlimited(r.r[1]);
+    if (MMC_W(k->w, FW_FORGE) != 0) {
+        /* A capability to mm with this task's own badge, as its MM_SLOT's but
+         * with GRANT, for the PG_HELLO it forges (0033's amendment). */
+        must(j_cap_mint(mm_ep, tmp_slot, J_R_SEND | J_R_GRANT, r.r[1]), "cap_mint (a task's capability to mm)");
+        must(j_cap_give(k->task, tmp_slot, FW_MMTASK_SLOT, J_R_SEND | J_R_GRANT), "cap_give (a task's capability to mm)");
+        must(j_cap_delete(tmp_slot), "cap_delete (a task's capability to mm)");
+    }
     must(j_cap_mint(pass_ep, tmp_slot, J_R_SEND | J_R_GRANT, at), "cap_mint (exception handler)");
     must(j_cap_give(k->task, tmp_slot, PASS_SLOT, J_R_SEND), "cap_give (exception handler)");
     must(j_cap_delete(tmp_slot), "cap_delete (exception handler)");
@@ -384,16 +391,54 @@ static struct pager A, B;
 static void cfg_read4(struct work *w)
 {
     MMC_W(w, FW_ROUNDS) = 2;
+    MMC_W(w, FW_FORGE) = 1;
 }
 
-/* Four threads read one private mapping, each from its own place, twice. */
+/* Only mm may page (0033's amendment of 2026-11-29): the client's own
+ * PG_READ and PG_WRITE through its pager capability (read-only or
+ * writable) refused, the page unchanged at the pager; its PG_HELLO with a
+ * capability to mm badged for its task, and with its pager capability,
+ * refused too, mm's capabilities kept (the role that follows reads the
+ * file through mm). */
+static void forge_check(struct client *c, uint64_t refused0, uint64_t hrefused0, const char *what)
+{
+    struct work *w = c->k.w;
+    if (w->arg != 0 || MMC_W(A.w, PGD_N_REFUSED) - refused0 != 2u || MMC_W(A.w, PGD_N_HREFUSED) - hrefused0 != 2u) {
+        j_puts("page: ");
+        j_puts(what);
+        j_puts(": step ");
+        j_putu(w->arg);
+        j_puts(", read ");
+        j_putu(MMC_W(w, FW_FORGE_READ));
+        j_puts(", write ");
+        j_putu(MMC_W(w, FW_FORGE_WRITE));
+        j_puts(", hello (task's) ");
+        j_putu(MMC_W(w, FW_FORGE_HELLO_TASK));
+        j_puts(", hello (pager's) ");
+        j_putu(MMC_W(w, FW_FORGE_HELLO_PAGER));
+        j_puts(", refused ");
+        j_putu(MMC_W(A.w, PGD_N_REFUSED) - refused0);
+        j_puts(" + ");
+        j_putu(MMC_W(A.w, PGD_N_HREFUSED) - hrefused0);
+        j_puts("\n");
+        check(0, what);
+    }
+}
+
+/* Four threads read one private mapping, each from its own place, twice;
+ * first, thread 0's forged requests through the read-only capability. */
 static void test_read(void)
 {
+    uint64_t refused = MMC_W(A.w, PGD_N_REFUSED), hrefused = MMC_W(A.w, PGD_N_HREFUSED);
     struct client c = client_new(MMC_FREAD, &A, 0, 0, 4, cfg_read4);
+    int done = client_wait(&c, PAGE_WAIT_ROUNDS);
+    check(done, "a private read didn't finish");
+    forge_check(&c, refused, hrefused, "a client's own requests to the pager (read-only capability) weren't refused");
     client_done(&c, "a private read failed");
     check(MMC_W(c.k.w, FW_OK) == 4u * 2u * FPAGES * 3u, "a private read didn't read every word");
     client_end(&c);
     mm_sound(2, "mm's records after a private read are wrong");
+    j_puts("page: a client's PG_READ, PG_WRITE and PG_HELLO refused (read-only capability) ok\n");
     j_puts("page: private read ok\n");
 }
 
@@ -403,13 +448,23 @@ static void cfg_shared(struct work *w)
     MMC_W(w, FW_PAGES) = 32;
 }
 
+static void cfg_shared_forge(struct work *w)
+{
+    cfg_shared(w);
+    MMC_W(w, FW_FORGE) = 1;
+}
+
 /* Four threads write one shared mapping, each its own word of every page
  * and all of them one word; msync; at the pager, through a second mapping;
  * and a private mapping's write reaches neither. */
 static void test_shared(void)
 {
     uint64_t writes = MMC_W(A.w, PGD_N_WRITE);
-    struct client c = client_new(MMC_FSHARED, &A, 1, 1, 4, cfg_shared);
+    uint64_t refused = MMC_W(A.w, PGD_N_REFUSED), hrefused = MMC_W(A.w, PGD_N_HREFUSED);
+    struct client c = client_new(MMC_FSHARED, &A, 1, 1, 4, cfg_shared_forge);
+    check(client_wait(&c, PAGE_WAIT_ROUNDS), "a shared mapping's client didn't finish");
+    forge_check(&c, refused, hrefused, "a client's own requests to the pager (writable capability) weren't refused");
+    j_puts("page: a client's PG_READ, PG_WRITE and PG_HELLO refused (writable capability) ok\n");
     client_done(&c, "a shared mapping's writes didn't reach the pager");
     check(MMC_W(A.w, PGD_N_WRITE) - writes >= 32u, "msync wrote fewer pages than were written");
     check(MMC_W(A.w, PGD_N_UNLOCK) >= 32u, "a shared page was written without PG_UNLOCK");

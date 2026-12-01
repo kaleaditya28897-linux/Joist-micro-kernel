@@ -261,8 +261,16 @@ struct fobj {
      * by a PG_UNLOCK, or read with MM_PGR_WRITABLE. A PG_UNLOCK of a page
      * read writable, or a write-back of a locked one, is wrong. */
     uint8_t wl[FPAGES];
+    /* Its private badge (0033's amendment of 2026-11-29): minted at each
+     * PG_HELLO, the earlier one forgotten, given to mm alone; every other
+     * request is answered only on it. 0: none yet. */
+    uint64_t pbadge;
+    uint8_t hello_nomem;  /* its last PG_HELLO could make none (the small build's 4 badge accounts): every
+                           * MAP waiting on it is refused, until a PG_HELLO makes one */
 };
 enum { WL_LOCKED = 0, WL_UNLOCKED, WL_WRITABLE };
+#define PRIV_BADGE0 0x1000u /* private badges: PRIV_BADGE0 + a count, never reused */
+static uint64_t priv_seq;
 static struct fobj fo[NOBJ];
 /* The server's own requests (PG_SYNC, PG_FLUSH) waiting, one a file object. */
 static struct waitrec sw[NOBJ];
@@ -356,6 +364,7 @@ static int setup(void)
     memset(&srv, 0, sizeof srv);
     memset(fo, 0, sizeof fo);
     memset(sw, 0, sizeof sw);
+    priv_seq = 0;
     naq = 0;
     token_seq = 0;
     sim_wrong[0] = '\0';
@@ -515,13 +524,24 @@ static void r_answer(void *ctx, uint32_t token, unsigned kind, uint64_t value)
 
 /* The simulated server's side of a call; errors injected now and then.
  * sim_wrong: what it saw that it must never (a write not carrying V). */
-static int obj_of_cap(uint32_t slot, uint32_t *o)
+static int obj_of_cap_priv(uint32_t slot, uint32_t *o, int *priv)
 {
     struct joist_cap c = {0};
-    if (joist_cap_read(&k, root, slot, &c) != JOIST_OK || c.badge == 0 || c.badge > NF) {
+    *priv = 0;
+    if (joist_cap_read(&k, root, slot, &c) != JOIST_OK || c.badge == 0) {
         return 0;
     }
     uint64_t id = joist_cap_ident(&k, &c);
+    if (c.badge > NF) {
+        for (uint32_t i = 0; i < NOBJ; i++) {
+            if (fo[i].made && fo[i].pbadge == c.badge && fo[i].ident == id) {
+                *o = i;
+                *priv = 1;
+                return 1;
+            }
+        }
+        return 0;
+    }
     unsigned f = (unsigned)c.badge - 1u;
     for (unsigned i = 0; i < NINC; i++) {
         if (fo[f * NINC + i].made && fo[f * NINC + i].ident == id) {
@@ -532,19 +552,52 @@ static int obj_of_cap(uint32_t slot, uint32_t *o)
     return 0;
 }
 
+static int obj_of_cap(uint32_t slot, uint32_t *o)
+{
+    int priv;
+    return obj_of_cap_priv(slot, o, &priv);
+}
+
+static uint32_t cap_slot(void);
+
 static void sim_call(const struct mm_job *j, struct mm_jobres *r)
 {
     *r = (struct mm_jobres){0};
     uint32_t o = 0;
-    if (!obj_of_cap(j->slot, &o) || obj_dead(o)) {
+    int priv = 0;
+    if (!obj_of_cap_priv(j->slot, &o, &priv) || obj_dead(o)) {
         r->status = MM_PR_DEAD;
         return;
     }
     unsigned f = o / NINC;
-    switch (j->op) {
-    case MM_PG_HELLO:
-        r->size = srv.pages[f] * JOIST_PAGE_SIZE;
+    if (j->op != MM_PG_HELLO && !priv) {
+        /* As libpager refuses it; and mm must never make it (0033's amendment). */
+        if (sim_wrong[0] == '\0') {
+            (void)snprintf(sim_wrong, sizeof sim_wrong, "call %u on file %u's public capability, after PG_HELLO",
+                           j->op, f);
+        }
+        r->status = MM_PR_ERROR;
         return;
+    }
+    switch (j->op) {
+    case MM_PG_HELLO: {
+        r->size = srv.pages[f] * JOIST_PAGE_SIZE;
+        uint32_t ps = cap_slot();
+        uint32_t ep = EPSLOT + file_server(f) * NINC + o % NINC;
+        uint64_t b = PRIV_BADGE0 + ++priv_seq;
+        joist_err me = ps == 0 ? JOIST_E_NOMEM : joist_cap_mint(&k, root, ep, ps, JOIST_R_SEND, b);
+        if (me == JOIST_E_NOMEM) {
+            fo[o].hello_nomem = 1; /* none made: mm must fail the mappings waiting on it */
+            return;
+        }
+        if (me != JOIST_OK && sim_wrong[0] == '\0') {
+            (void)snprintf(sim_wrong, sizeof sim_wrong, "file %u's private capability: %s", f, joist_err_name(me));
+        }
+        fo[o].pbadge = b; /* the earlier one forgotten */
+        fo[o].hello_nomem = 0;
+        r->pcap = ps;
+        return;
+    }
     case MM_PG_READ:
         if (pick(24) == 0) {
             fo[o].errs++;
@@ -849,6 +902,8 @@ static int process_answers(void)
             if (v == MM_OK && !clash) {
                 map_apply(owner, &done);
                 cov.fmaps_waited++;
+            } else if (v == MM_E_PAGER && !obj_dead(done.obj) && fo[done.obj].hello_nomem) {
+                /* its PG_HELLO's reply brought no private capability */
             } else if (!(v == MM_E_PAGER && obj_dead(done.obj)) && !(v == MM_E_STATE && clash) && v != MM_E_NOMEM) {
                 WRONG("task %u's MAP_FILE answered %llu (clash %d)", owner, (unsigned long long)v, clash);
             }
@@ -1909,8 +1964,10 @@ JT_TEST(mm_refines_the_abstract_machine)
     JT_CHECK(cov.freads > 1500 && cov.fshared_writes > 400 && cov.fprivate_writes > 150 && cov.fsyncs > 50);
     JT_CHECK(cov.pgsyncs > 300 && cov.pgflushes > 300 && cov.fsizes > 80 && cov.fdeaths > 30 && cov.frestarts > 20);
     JT_CHECK(cov.fobjerr > 200 && cov.fadrerr > 300 && cov.fgone > 50 && cov.ftakes > 1000 && cov.fheld > 300);
-    JT_CHECK(cov.fsame_server > 100); /* the helper rule: two at once on server 0's two files */
-    JT_CHECK(cov.fwrites_back > 60 && cov_evicted > 150 && cov_lost > 5);
+    /* (The small build's 4 badge accounts hold two files' capabilities at once since each file has
+     * a private one too, 0033's amendment of 2026-11-29: there, 49 and 145 in a run, so lower floors.) */
+    JT_CHECK(cov.fsame_server > (JOIST_MAX_BADGE_ACCTS < 8u ? 30u : 100u)); /* the helper rule: two at once on server 0's two files */
+    JT_CHECK(cov.fwrites_back > 60 && cov_evicted > (JOIST_MAX_BADGE_ACCTS < 8u ? 100u : 150u) && cov_lost > 5);
     JT_CHECK(cov.fwl_reads > FWL_READS && cov.fwl_unlocks0 > FWL_UNLOCKS && cov.fwl_unlocks1 > FWL_UNLOCKS &&
              cov.fwl_at_once > FWL_AT_ONCE);
     JT_CHECK(cov.trefused > 50 && cov.tclones_refused > 20);

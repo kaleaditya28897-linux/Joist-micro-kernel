@@ -1279,6 +1279,51 @@ static void fw_wait_all(struct work *w)
     }
 }
 
+/* FW_FORGE (0033's amendment of 2026-11-29): the pager's requests sent by
+ * this task itself, not mm, each of which the pager must refuse: 0, or 80 +
+ * the first that wasn't. An anonymous page of its own as the IPC buffer
+ * (PG_WRITE's page goes in it), let go after. */
+static uint64_t fw_call(uint64_t slot, struct j_msg *m)
+{
+    uint64_t e = j_call(slot, m, J_FOREVER);
+    return e != J_OK ? 0x100u + e : m->r[0];
+}
+
+static uint64_t fw_forge(struct work *w)
+{
+    uint64_t va = MMC_W(w, FW_VA) + 0x3000000ull, p = MMC_W(w, FW_FPAGE) + FW_FORGE_PAGE;
+    if (req(MM_REQ_MAP_ANON, va / J_PAGE, 1, MM_W) != MM_OK) {
+        return 79;
+    }
+    volatile uint64_t *b = (volatile uint64_t *)(uintptr_t)va;
+    for (unsigned i = 0; i < J_PAGE / 8u; i++) {
+        b[i] = 0xf0f0f0f000000000ull | i; /* (faults it in) */
+    }
+    (void)j_ipc_buffer((void *)(uintptr_t)va);
+    MMC_W(w, FW_FORGE_BEFORE) = fw_peek(p, 3);
+    struct j_msg m = {.r = {MM_PG_REQ(MM_PG_READ), p, 0, 0}};
+    MMC_W(w, FW_FORGE_READ) = fw_call(FW_CAP_SLOT, &m);
+    m = (struct j_msg){.r = {MM_PG_REQ(MM_PG_WRITE), p, ~0ull, 0}, .caps = J_WORDS_SET(J_MSG_WORDS)};
+    MMC_W(w, FW_FORGE_WRITE) = fw_call(FW_CAP_SLOT, &m);
+    MMC_W(w, FW_FORGE_AFTER) = fw_peek(p, 3);
+    m = (struct j_msg){.r = {MM_PG_REQ(MM_PG_HELLO), 0, 0, 0}, .caps = J_CAPS1(FW_MMTASK_SLOT, J_R_SEND)};
+    MMC_W(w, FW_FORGE_HELLO_TASK) = fw_call(FW_CAP_SLOT, &m);
+    m = (struct j_msg){.r = {MM_PG_REQ(MM_PG_HELLO), 0, 0, 0}, .caps = J_CAPS1(FW_CAP_SLOT, J_R_SEND)};
+    MMC_W(w, FW_FORGE_HELLO_PAGER) = fw_call(FW_CAP_SLOT, &m);
+    (void)j_ipc_buffer(0);
+    (void)req(MM_REQ_UNMAP, va / J_PAGE, 1, 0);
+    static const unsigned res[4] = {FW_FORGE_READ, FW_FORGE_WRITE, FW_FORGE_HELLO_TASK, FW_FORGE_HELLO_PAGER};
+    for (unsigned i = 0; i < 4; i++) {
+        if (MMC_W(w, res[i]) != MM_PGR_ERROR) {
+            return 80u + i;
+        }
+    }
+    return MMC_W(w, FW_FORGE_BEFORE) == MMC_W(w, FW_FORGE_AFTER) &&
+                   MMC_W(w, FW_FORGE_BEFORE) == PGD_VAL(MMC_W(w, FW_SID), MMC_W(w, FW_FILE), p, 3u)
+               ? 0
+               : 84;
+}
+
 static uint64_t fw_read(struct work *w, unsigned me)
 {
     uint64_t va = MMC_W(w, FW_VA), n = MMC_W(w, FW_PAGES), fp = MMC_W(w, FW_FPAGE);
@@ -1589,11 +1634,12 @@ void _start(void)
     case MMC_FREAD:
     case MMC_FSHARED: {
         unsigned me = fw_me();
+        uint64_t forged = me == 0 && MMC_W(w, FW_FORGE) != 0 ? fw_forge(w) : 0; /* (the others wait for GO) */
         uint64_t r = w->role == MMC_FREAD ? fw_read(w, me) : fw_shared(w, me);
         if (me != 0) {
             j_exit(0); /* thread 0 says how it went */
         }
-        w->arg = r;
+        w->arg = forged != 0 ? forged : r;
         break;
     }
     case MMC_FPROBE:
