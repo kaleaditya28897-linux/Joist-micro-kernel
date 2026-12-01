@@ -154,6 +154,21 @@ static __attribute__((unused)) void expect_mm(uint64_t tasks, uint64_t free, con
     }
 }
 
+/* The same, given up to `rounds` waits of `ns` to come true: what mm does
+ * at a death (its watcher's notice, 2026-12-01) comes a little after it. */
+static __attribute__((unused)) void expect_mm_soon(uint64_t tasks, uint64_t free, const char *what,
+                                                   unsigned rounds, uint64_t ns)
+{
+    for (unsigned i = 0; i < rounds; i++) {
+        struct j_msg r = ask(MM_REQ_STATUS, 0);
+        if (r.r[0] == MM_OK && r.r[3] == 0 && r.r[1] == tasks && (free == ANY_FREE || r.r[2] == free)) {
+            return;
+        }
+        sleep_ns(ns);
+    }
+    expect_mm(tasks, free, what);
+}
+
 #define NRECS 32u
 static struct rec {
     uint64_t task, thread, sc;     /* the root's capabilities (thread and sc: a child's) */

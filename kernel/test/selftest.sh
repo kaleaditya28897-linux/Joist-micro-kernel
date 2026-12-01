@@ -373,7 +373,9 @@ done
 # page-in faults on another of its own files through its own mapping
 # (ext2fs's shape) finishing; a hung pager while the other's files are
 # served, then killed (its client's faults SIGBUS/BUS_OBJERR); a pager
-# killed mid-run (cached pages still served); one dying by itself mid-run.
+# killed mid-run (cached pages still served); one dying by itself mid-run;
+# one killed while mm has nothing else to do, its death still reaching mm
+# (its watcher, 0033's amendment of 2026-12-01).
 # Only mm may page (0033's amendment of 2026-11-29): a client's own
 # PG_READ and PG_WRITE through its pager capability, read-only and
 # writable, refused, the page unchanged; its PG_HELLO with a capability to
@@ -386,12 +388,12 @@ run pageroot 1 "page: started, passive ok" "page: pagers started ok" \
     "page: shared write and msync ok" "page: write_lock ok" "page: injected errors, a file's end, PG_SIZE, PG_SYNC and PG_FLUSH ok" \
     "page: eviction under load ok" "page: recursive pager ok" "page: hung pager ok" \
     "page: hung pager killed: its client's faults passed BUS_OBJERR ok" "page: killed pager ok" \
-    "page: pager died mid-run ok" "page: all ok" "root task exited with code 0"
+    "page: pager died mid-run ok" "page: quiet death ok" "page: all ok" "root task exited with code 0"
 for t in smp2-pageroot smp4-pageroot kvm-smp1-pageroot kvm-smp2-pageroot kvm-smp4-pageroot chk-kvm-smp2-pageroot; do
     run $t 1 "page: a client's PG_READ, PG_WRITE and PG_HELLO refused (read-only capability) ok" \
         "page: a client's PG_READ, PG_WRITE and PG_HELLO refused (writable capability) ok" \
         "page: write_lock ok" "page: eviction under load ok" "page: recursive pager ok" "page: hung pager ok" "page: killed pager ok" \
-        "page: pager died mid-run ok" "page: all ok" "root task exited with code 0"
+        "page: pager died mid-run ok" "page: quiet death ok" "page: all ok" "root task exited with code 0"
 done
 # Phase 4's exit (docs/phase4-plan.md, *Testing*): cowstress, fork trees
 # 4-6 deep through mm, two writers a task on the same pages, tasks killed

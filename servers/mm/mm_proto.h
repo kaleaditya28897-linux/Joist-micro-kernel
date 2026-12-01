@@ -136,6 +136,14 @@ enum {
  * WRITE). With nothing to do its reply waits (reply_save) until there is. */
 #define MM_REQ_HELPER (MM_REQ_BASE + 0x300u)
 #define MM_HELPER_BADGE(h) (0x7ffe0000ull + (h))
+/* mm's watcher (2026-12-01): a thread of mm's own on a context like a
+ * helper's, waiting on the dead-name notification (MM_S_DEADN); when it
+ * fires, it calls mm's endpoint with its badge, r[0] MM_REQ_DEATHS and
+ * r[1] the notification's bits (a bit a server), and waits again. So a
+ * server's death reaches mm's records at once, however quiet mm is: the
+ * main thread can read the notification only while it holds no reply. */
+#define MM_REQ_DEATHS (MM_REQ_BASE + 0x301u)
+#define MM_WATCHER_BADGE (0x7ffe0000ull + 0x80u)
 #define MM_IS_HELPER_BADGE(b) ((b) >= 0x7ffe0000ull && (b) < 0x7ffe0000ull + 0x100u)
 #define MM_FALLBACK_PRIO 200u /* mm's fallback context's priority (0025), and its helpers' */
 #define MM_HELPER_BUDGET 2000000ull  /* ns: 2 ms in 10 (the owner, 2026-11-24) */
@@ -197,7 +205,9 @@ enum {
                         * one), then one a helper */
     MM_S_HELPER = 720, /* helper h's thread (+ h), context (+ 4 + h), capability to mm's
                         * endpoint (+ 8 + h), PG_HELLO's capability for a pager (+ 12 + h)
-                        * and where a PG_HELLO reply's capability lands (+ 16 + h) */
+                        * and where a PG_HELLO reply's capability lands (+ 16 + h); the
+                        * watcher's thread (+ 20), context (+ 21) and capability to mm's
+                        * endpoint (+ 22) */
     MM_S_FILE = 768,   /* the seventh leaf: pager capabilities, one a file mm has (the one
                         * MAP_FILE brought: PG_HELLO, its identity, its dead-name notice) */
     MM_S_PFILE = 896   /* the eighth leaf: file f's private capability, PG_HELLO's reply's,
@@ -205,10 +215,10 @@ enum {
                         * of 2026-11-29, "only mm may page"); deleted with the file */
 };
 /* What these cost mm's quota: reply objects, the helpers' threads and
- * contexts, four leaves and the dead-name notification. The root's
- * donation to mm grows by it (mmhost.h's HOST_MM_DONATION). */
+ * contexts, the watcher's, four leaves and the dead-name notification.
+ * The root's donation to mm grows by it (mmhost.h's HOST_MM_DONATION). */
 #define MM_REPLIES (MM_WORK + MM_HELPERS)
-#define MM_HELPER_QUOTA (MM_REPLIES + 2u * MM_HELPERS + 4u + 1u)
+#define MM_HELPER_QUOTA (MM_REPLIES + 2u * MM_HELPERS + 2u + 4u + 1u)
 
 #define MM_POOL_VA 0x10000000ull  /* where mm maps its pool in its own space (its first
                                    * gigabyte, where the loader lent it tables) */

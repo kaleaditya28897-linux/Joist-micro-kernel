@@ -794,6 +794,58 @@ static void test_died(void)
     mm_sound(0, "mm's records after a pager died mid-run are wrong");
 }
 
+static void cfg_quiet(struct work *w)
+{
+    MMC_W(w, FW_ROUNDS) = 1;
+}
+
+/* A pager killed while mm has nothing else to do (2026-12-01): its file
+ * cached, no client left, then the pager killed, and from then on only
+ * STATUS and FILE_STATUS, which mm answers at once. Its watcher brings
+ * the dead-name notice in all the same: the death counted and the cached
+ * pages freed within QUIET_ROUNDS short waits. (Before the watcher, mm
+ * read deaths only while it held no reply, so here never: the translator
+ * bench's teardown found it, 128 pages kept.) */
+#define QUIET_ROUNDS 200u /* 1 s of SHORT_NS */
+static void test_quiet_death(void)
+{
+    struct pager Q = pager_new(5, 0);
+    uint64_t free0 = ask(MM_REQ_STATUS, 0).r[2];
+    uint64_t d0 = file_status().r[3] & 0xffffffffu;
+    struct client c = client_new(MMC_FREAD, &Q, 0, 0, 1, cfg_quiet);
+    client_done(&c, "the quiet pager's client failed");
+    client_end(&c);
+    sweep();
+    uint64_t cached = free0 - ask(MM_REQ_STATUS, 0).r[2];
+    check(cached > 0 && cached <= free0, "the quiet pager's file wasn't cached");
+    pager_kill(&Q);
+    sweep();
+    uint64_t fr = 0, d = 0;
+    unsigned i = 0;
+    for (; i < QUIET_ROUNDS; i++) {
+        fr = ask(MM_REQ_STATUS, 0).r[2];
+        d = file_status().r[3] & 0xffffffffu;
+        if (fr >= free0 && d == d0 + 1u) {
+            break;
+        }
+        sleep_ns(SHORT_NS);
+    }
+    j_puts("page: quiet death: ");
+    j_putu(cached);
+    j_puts(" pages cached; after the kill, free ");
+    j_putu(fr);
+    j_puts(" of ");
+    j_putu(free0);
+    j_puts(", dead-name notices ");
+    j_putu(d - d0);
+    j_puts(", in ");
+    j_putu(i);
+    j_puts(" waits\n");
+    check(fr >= free0 && d == d0 + 1u, "a pager killed while mm was quiet left its file and cached pages in mm");
+    mm_sound(0, "mm's records after a quiet pager's death are wrong");
+    j_puts("page: quiet death ok\n");
+}
+
 #ifdef PAGEROOT_BENCH
 /* The costs (MMC_FBENCH), in TSC cycles, and the TSC's rate against the
  * kernel's clock. */
@@ -880,6 +932,8 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     test_killed();
     took();
     test_died();
+    took();
+    test_quiet_death();
     took();
     struct j_msg st = file_status();
     struct j_msg ms = ask(MM_REQ_STATUS, 0);

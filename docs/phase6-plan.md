@@ -1242,3 +1242,27 @@ the choices inside them are the implementation's, so *(changeable)*.
 - **Seen on the way, not changed:** `schedroot`'s `test_donation` leaves
   its workers running, so a test after it must not need the CPU below
   priority 60 (`test_sooner` runs before it).
+
+### A dead server's cache kept while `mm` was quiet (2026-12-01)
+
+- **Found** at the translator bench's teardown: every bench boot since
+  step 7 (all ten of step 7's, unnoticed: its script counted lines) ended
+  "mm didn't forget the translator and its client, or lost pages", with
+  no tasks left but 128 pages held. A dump of `mm`'s records (a scratch
+  build) showed the translator's file live and not dead, its 128 cached
+  pages charged to `mm`. `mm`'s main thread read the dead-name
+  notification only while it held no reply (the kernel's Wait refuses
+  otherwise), so only after a request it couldn't answer at once. After
+  the teardown only `STATUS` came, answered at once, and the death was
+  never read. The normal `pagertr` test passed because its client went on
+  faulting after the translator was killed.
+- **Fixed** by 0033's amendment of 2026-12-01 (the owner chose it): a
+  watcher thread of `mm`'s own waits on the notification and brings its
+  bits to the main thread as a message (`MM_REQ_DEATHS`). Two quota units,
+  nothing on the fault path. Tests that read `mm`'s status right after a
+  death now give it a moment (`expect_mm_soon`).
+- **Tested:** pageroot's `test_quiet_death` (a pager's file cached, its
+  client gone, the pager killed, then only status requests): the death
+  counted and the 64 pages freed before the first wait. A `mm` that
+  ignores the watcher's bits fails it (192 of 256 pages free, no death
+  after 200 waits). The translator bench ends "glibcroot: all ok".
