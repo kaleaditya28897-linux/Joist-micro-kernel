@@ -21,6 +21,43 @@
 #include <mmlib.h>
 #include <joist_mig.h>
 
+/* Joist's cap_read (call 24, docs/abi.md): 0 with the capability's type
+   and rights (type | rights << 8), badge and, for an endpoint, its
+   identity; else the kernel's error.  */
+static uint64_t
+cap_read (uint64_t slot, uint64_t *type_rights, uint64_t *badge,
+	  uint64_t *ident)
+{
+  register uint64_t r10 __asm__ ("r10") = 0;
+  register uint64_t r8 __asm__ ("r8") = 0;
+  register uint64_t r9 __asm__ ("r9") = 0;
+  uint64_t rax = 24, rdi = slot, rsi = 0, rdx = 0;
+  __asm__ volatile ("syscall"
+		    : "+a" (rax), "+D" (rdi), "+S" (rsi), "+d" (rdx),
+		      "+r" (r10), "+r" (r8), "+r" (r9)
+		    :
+		    : "rcx", "r11", "r12", "r13", "r14", "r15", "memory");
+  *type_rights = rdx;
+  *badge = r8;
+  *ident = r10;
+  return rax;
+}
+
+#define CAP_ENDPOINT 1u		/* (cap_read's type: an endpoint) */
+#define CAP_R_SEND 1u
+
+int
+_pager_joist_is_mm_file (mach_port_t name)
+{
+  uint64_t tr, badge, ident, mtr, mbadge, mident;
+  if (cap_read (name, &tr, &badge, &ident) != 0
+      || cap_read (MM_SLOT, &mtr, &mbadge, &mident) != 0)
+    return 0;
+  return (tr & 0xffu) == CAP_ENDPOINT && (tr >> 8 & CAP_R_SEND) != 0
+	 && (mtr & 0xffu) == CAP_ENDPOINT && mident != 0
+	 && ident == mident && MM_IS_FILE_BADGE (badge);
+}
+
 void
 _pager_joist_pages (vm_address_t offset, vm_size_t size, uint64_t *page,
 		    uint64_t *n)

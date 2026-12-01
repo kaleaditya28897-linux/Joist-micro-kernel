@@ -22,11 +22,14 @@
    0033's (servers/mm/mm_proto.h): r[1] the file page, r[2] (PG_WRITE) the
    size mm knew, a page in the IPC buffer (PG_WRITE's request, PG_READ's
    reply), PG_HELLO's capability to mm in the message; its answer's r[0]
-   one of MM_PGR_*.  Anything else is MIG's (libports' interrupt and
-   notify servers).  Each request is one synchronous Call answered once,
-   so nothing here waits on another request: there is no queue, and no
-   order to keep between requests to one object (mm has at most one
-   helper busy a file).  */
+   one of MM_PGR_*.  Only mm may page (0033's amendment of 2026-11-29):
+   PG_HELLO is answered only with mm's capability for a file, and gives mm
+   a private badge; the page requests are served on that badge alone.
+   Anything else is MIG's (libports' interrupt and notify servers).
+   Each request is one synchronous Call answered once, so nothing here
+   waits on another request: there is no queue, and no order to keep
+   between requests to one object (mm has at most one helper busy a
+   file).  */
 
 #include <errno.h>
 #include <string.h>
@@ -48,27 +51,73 @@ extent_of (struct pager *p)
   return size;
 }
 
-/* PG_HELLO: mm's capability kept (one a pager: a later PG_HELLO, mm's for
-   the file again after it forgot it, replaces it), the size answered.  */
+/* The private badges PG_HELLO gives (0033's amendment of 2026-11-29):
+   bits 63 and 62 and a count, never reused (a badge on a send right
+   outlives its alias, so an old one must never come back).  Apart from
+   ports' own badges (serials), the writable aliases (a serial with bit
+   63) and glibc's counter badges ([1 << 62, 1 << 63)).  */
+#define PRIVATE_BADGE (3ull << 62)
+static uintptr_t last_private;
+
+/* PG_HELLO, checked (0033's amendment): answered only if the capability it
+   brings is mm's for a file (_pager_joist_is_mm_file), else refused with
+   nothing changed (the capability dropped with the failed request).  Then
+   a private badge is minted, an alias of the port, and returned to mm as
+   the reply's capability; mm's capability and the badge replace those of
+   an earlier PG_HELLO (mm's for the file again after it forgot it), the
+   old alias destroyed.  The size answered.  */
 static void
 pg_hello (struct pager *p, struct joist_mig_msg *in,
 	  struct joist_mig_msg *out)
 {
-  if (in->ncaps != 1 || !MACH_PORT_VALID (in->cap[0]))
+  if (in->ncaps != 1 || !MACH_PORT_VALID (in->cap[0])
+      || !_pager_joist_is_mm_file (in->cap[0]))
+    {
+      out->r[0] = MM_PGR_ERROR;
+      return;
+    }
+  uintptr_t badge = PRIVATE_BADGE
+		    | __atomic_add_fetch (&last_private, 1, __ATOMIC_RELAXED);
+  mach_port_t right = MACH_PORT_NULL;
+  if (ports_joist_alias (p, badge) == 0)
+    {
+      right = ports_joist_alias_right (p, badge);
+      if (!MACH_PORT_VALID (right))
+	ports_joist_alias_destroy (p, badge);
+    }
+  if (!MACH_PORT_VALID (right))
     {
       out->r[0] = MM_PGR_ERROR;
       return;
     }
   mach_port_t old;
+  uintptr_t old_badge;
   pthread_mutex_lock (&p->interlock);
   old = p->mm;
+  old_badge = p->mm_badge;
   p->mm = in->cap[0];
+  p->mm_badge = badge;
   pthread_mutex_unlock (&p->interlock);
   in->ncaps = 0;		/* (kept: not the request's to drop) */
+  if (old_badge != 0)
+    ports_joist_alias_destroy (p, old_badge);
   if (MACH_PORT_VALID (old))
     mach_port_deallocate (mach_task_self (), old);
   out->r[0] = MM_PGR_OK;
   out->r[1] = extent_of (p);
+  out->cap[0] = right;
+  out->disp[0] = MACH_MSG_TYPE_MAKE_SEND;
+  out->ncaps = 1;
+}
+
+/* Whether a request with BADGE came by P's private badge, mm's alone.  */
+static int
+from_mm (struct pager *p, uint64_t badge)
+{
+  pthread_mutex_lock (&p->interlock);
+  int ok = p->mm_badge != 0 && badge == p->mm_badge;
+  pthread_mutex_unlock (&p->interlock);
+  return ok;
 }
 
 /* PG_READ: pager_read_page's page, copied into the reply, its buffer
@@ -150,6 +199,11 @@ pg_request (struct pager *p, struct joist_mig_msg *in,
   out->len = 0;
   out->ncaps = 0;
   if (p->pager_state != NORMAL)
+    return 1;
+  /* Only mm may page (0033's amendment): a page request by any other
+     badge (either public capability, io_map's) refused, PG_EVICTED
+     ignored.  */
+  if (op != MM_PG_HELLO && !from_mm (p, in->badge))
     return 1;
   switch (op)
     {

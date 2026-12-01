@@ -57,6 +57,7 @@ static void s_drain(void)
         struct mm_jobres r = {0};
         if (j.op == MM_PG_HELLO) {
             r.size = 1024u * 4096u;
+            r.pcap = 9999u; /* its private capability (s_del deletes nothing) */
         } else if (j.op == MM_PG_READ) {
             memset(j.buf, (int)(j.page & 0xffu), 4096);
         }

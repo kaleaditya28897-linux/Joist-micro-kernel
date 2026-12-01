@@ -1103,3 +1103,105 @@ Item 5 of step 7's design (accepted 2026-11-27), built in `mm`, `pagerd` and
   (`RUN_POOL_PAGES=1024u` in `selftest.sh`, as glibc's tests set it). Then `make -C kernel check`
   on joist-dev2, with GLIBCTEST, HELLO and PAGERTR from step 7's rebuild:
   see the commit.
+
+
+### Step 7, follow-up: only `mm` may page (0033's amendment of 2026-11-29), and Joist's own `mmap.c` (2026-11-30, by a P53 hand-off, `/srv/joist/handoff/p6-pgauth`)
+
+0033's amendment and the owner's answer to step 7's question 2, built;
+the choices inside them are the implementation's, so *(changeable)*.
+
+- **`mmlib`, host first:** a file's record keeps the pager's private
+  capability (`mm_file.pslot`), brought by `PG_HELLO`'s reply
+  (`mm_jobres.pcap`). A HELLO answered OK without one is the pager's
+  error: the mapping, and every MAP waiting on that HELLO, fail
+  `MM_E_PAGER`. Every later call (READ, UNLOCK, WRITE, EVICTED) is made on
+  it (`pager_slot`); HELLO and the dead-name registration keep the
+  capability MAP_FILE brought. Deleted with the file. `mm_check`: ready
+  exactly when it has one. The simulated servers (unit, refinement, scan)
+  mint a private badge at HELLO and answer page requests only on it; the
+  refinement test counts a call on a public badge as something mm must
+  never do. Host tests: every kind of call on the private capability, none
+  refused; a HELLO without one failing the mapping; the capability dropped
+  with the file. Mutations: `mmf-public-capability-after-hello` (0033's),
+  `mmf-hello-without-private-capability-accepted`,
+  `mmf-private-capability-kept-with-the-file-gone`, all caught.
+- **`mm.c`:** the private capability in a leaf of its own, `MM_S_PFILE`
+  (896), at `MM_S_PFILE + f`. A second range of `MM_S_FILE` would leave
+  no slot for a duplicate in transit with 64 files live. One more quota
+  unit (`MM_HELPER_QUOTA`'s leaves 3 -> 4, so `HOST_MM_DONATION` + 1). Each
+  helper offers a receive slot of its own (`MM_S_HELPER + 16 + h`, emptied
+  before each call). At a HELLO's outcome the main loop keeps what landed
+  there only if it is a send capability to the same endpoint as the file's
+  (cap_read's identity).
+- **libports:** a port has up to `PORTS_JOIST_ALIASES` = 3 aliases (the
+  writable one, mm's private one, the next while it replaces the last),
+  in one table by badge; `ports_joist_alias_right (port, badge)`; new
+  `ports_joist_alias_destroy (port, badge)` (its badge then finds nothing:
+  EOPNOTSUPP; its senders' reference deferred as a destroyed port's).
+  `ports_joist_alias`: EEXIST, ENOSPC. libports' test: several aliases, a
+  fourth ENOSPC, one destroyed with a right to it held, the port cleaned
+  once. Seeds 1-7 on 1, 2 and 4 CPUs: 21 of 21.
+- **libpager:** `PG_HELLO` checked: the capability it brings must have
+  the identity of the task's own capability to mm (`MM_SLOT`, cap_read)
+  and a file badge; else `MM_PGR_ERROR`, nothing changed. Then a private
+  badge (`3 << 62 |` a count, never reused: Joist can't revoke a badge on
+  a send capability) is minted with `ports_joist_alias` and returned as
+  the reply's capability; mm's capability and the badge replace an
+  earlier HELLO's, the old alias destroyed. Page requests are served on
+  that badge only (`MM_PGR_ERROR` otherwise, EVICTED ignored).
+- **`pagerd`:** the same (`PGD_PRIV(f, gen)`, `PGD_N_REFUSED`,
+  `PGD_N_HREFUSED`). **`pageroot`:** no new image or pager. `mmclient`'s
+  `MMC_FREAD`/`MMC_FSHARED` gain `FW_FORGE`: before the role, thread 0
+  sends a `PG_READ`, a `PG_WRITE`, a `PG_HELLO` with a capability to mm
+  badged for its own task (minted by the root with GRANT: a task's own
+  `MM_SLOT` has SEND alone) and one with its pager capability, all
+  refused, the page unchanged at the pager. The role after it needs mm's
+  private capability intact. On in `test_read` (read-only capability) and
+  `test_shared` (writable).
+- **glibc:** Joist's own `sysdeps/joist/mmap.c`, the Hurd's (FSF
+  copyright, LGPL) with one change: `PROT_READ|PROT_WRITE` with both of
+  io_map's objects valid maps the writable one for `MAP_SHARED` and the
+  read-only one for `MAP_PRIVATE`, the other deallocated. Rebuilt in
+  `~/joist-p5s10/wg` (`make-pgauth.log`, `install-pgauth.log`); the Hurd
+  libraries, GLIBCTEST, HELLO, the translator and its client in
+  `~/joist-p5s10/pgauth-bins` (joist-dev2: `~/joist-p5s7/p6-pgauth/bins`).
+- **`pagertest`:** read-write mappings of the file opened read-write map:
+  shared (written, seen by io_read, after msync by the translator), private
+  (never reaching it). The client's own `PG_READ`/`PG_WRITE` through the
+  read-only and through the writable capability refused, the file
+  unchanged (step 7's finding, flipped); a forged `PG_HELLO` refused (with
+  a task's capability to mm, with a pager capability), mm's capability
+  kept.
+- **Mutations by selftest** (each shown by one run of the mutant, not in
+  `mutations.txt`): pagerd not checking the badge, pagerd not checking
+  PG_HELLO's capability: caught by `pageroot` (`kvm-smp1-pageroot`);
+  libpager not checking the badge, libpager not checking PG_HELLO's
+  capability: caught by `pagertest` (`kvm-smp1-pagertr`).
+- **Found and fixed, an old `mmlib` bug** (the refinement test's small
+  build, seed 39, reached it once the private badges changed its course):
+  an msync (or `PG_SYNC`) over a page a `pager_return` flush had marked,
+  dirty, its write-back still to come, was answered OK before the data
+  was the file's. A sync now waits for such a page. Host test
+  `mm_file_msync_waits_for_a_flushs_write_back`, mutation
+  `mmf-sync-ignores-a-flushs-write-back`: caught. The small build's 4
+  badge accounts hold two files now, so two of its refinement coverage
+  floors are lower there (calls beside another on one server 30, pages
+  evicted 100), and two unit tests that need 6 accounts return at once
+  there.
+- **Runs:** `make -C model check` 363 tests in each of six builds; `make -C model mutate`
+  449 of 449; `make -C kernel test` 61, `mutate` 64 of 64; `make -C glibc/test check`, `mutate`
+  51 of 51; libports' test seeds 1-7 on 1, 2 and 4 CPUs, 21 of 21; `make -C kernel check` on
+  joist-dev2 with GLIBCTEST, HELLO and PAGERTR from this rebuild: exit 0, 117 selftests (pageroot's
+  and pagertr's seven each among them), 35 artifacts reproducible.
+- **Not in this step:** a revocable badge (a kernel question);
+  the kernel's 64 badge accounts, now two a file mapped (the owner's
+  question 1 of this hand-off).
+- **The owner's answers (2026-12-01):**
+  - *Two badge accounts a file mapped:* accepted; the kernel's 64
+    accounts stay open for Phase 8 (the answer of 2026-11-27).
+  - *Old private badges never reused, since Joist can't revoke a badge
+    (0005); `PG_HELLO` answered on any badge of the file, its capability
+    check being what guards it; the forged `PG_HELLO` tested with a
+    capability stronger than any task holds; a reply that can't be
+    delivered keeping its reference until the next `PG_HELLO`, as
+    upstream does:* accepted as built.

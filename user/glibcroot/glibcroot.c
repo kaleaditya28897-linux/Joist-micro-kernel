@@ -1107,6 +1107,9 @@ static void pager_run(struct worker *k, const struct j_counters *base)
     must(j_cap_give(mm_task, c.task, MM_S_ROOT + 1u, J_R_ALL), "cap_give (the client, to mm)");
     struct j_msg r = ask(MM_REQ_ADOPT, MM_S_ROOT + 1u);
     check(r.r[0] == MM_OK, "mm's ADOPT of the client failed");
+    must(j_cap_mint(mm_ep, tmp, J_R_SEND | J_R_GRANT, r.r[1]), "cap_mint (a task's capability to mm)");
+    must(j_cap_give(c.task, tmp, PTR_SLOT_MMTASK, J_R_SEND | J_R_GRANT), "cap_give (a task's capability to mm)");
+    must(j_cap_delete(tmp), "cap_delete (a task's capability to mm)");
     must(j_thread_spawn(c.task, c.thread, entry, sp), "thread_spawn (the client)");
     must(j_cap_give(c.task, c.task, 1, J_R_ALL), "cap_give (the client's own)");
     must(j_cap_give(c.task, c.thread, 2, J_R_ALL), "cap_give (its thread's)");

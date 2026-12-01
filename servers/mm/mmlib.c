@@ -1758,6 +1758,14 @@ static int file_used(const struct mm *m, uint32_t f, int pages)
     return 0;
 }
 
+/* The capability every call on file f after its PG_HELLO is made on: the
+ * private one PG_HELLO's reply brought (0033's amendment of 2026-11-29:
+ * the server answers page requests on no other). */
+static uint32_t pager_slot(const struct mm *m, uint32_t f)
+{
+    return m->file[f].pslot;
+}
+
 /* File f's record gone: its capabilities deleted. */
 static void file_release(struct mm *m, uint32_t f)
 {
@@ -1769,6 +1777,9 @@ static void file_release(struct mm *m, uint32_t f)
     (void)m->k.del(m->k.ctx, m->file[f].slot);
     if (m->file[f].mmcap != 0) {
         (void)m->k.del(m->k.ctx, m->file[f].mmcap);
+    }
+    if (m->file[f].pslot != 0) {
+        (void)m->k.del(m->k.ctx, m->file[f].pslot);
     }
     memset(&m->file[f], 0, sizeof m->file[f]);
 }
@@ -2310,10 +2321,10 @@ static int work_step(struct mm *m, uint32_t i, unsigned h, struct mm_job *job)
                 return 0;
             }
             p = (uint32_t)q;
-            *job = (struct mm_job){.op = MM_PG_READ, .file = f, .slot = m->file[f].slot, .page = fp,
+            *job = (struct mm_job){.op = MM_PG_READ, .file = f, .slot = pager_slot(m, f), .page = fp,
                                    .buf = bytes(m, p)};
         } else {
-            *job = (struct mm_job){.op = MM_PG_UNLOCK, .file = f, .slot = m->file[f].slot,
+            *job = (struct mm_job){.op = MM_PG_UNLOCK, .file = f, .slot = pager_slot(m, f),
                                    .page = m->pg[p].fpage};
         }
         *hp = (struct mm_helper){.busy = 1, .work = i + 1u, .job = *job, .pg = p + 1u};
@@ -2359,6 +2370,12 @@ static int work_step(struct mm *m, uint32_t i, unsigned h, struct mm_job *job)
             if (flush ? g->state == MM_PS_FLUSH_WRITING : g->state == MM_PS_WRITING) {
                 return 2; /* its write in another's hands (the server's helper: not reached) */
             }
+            if (!flush && (g->state == MM_PS_FLUSH_WRITING || (g->state == MM_PS_FLUSHING && g->dirty))) {
+                /* A flush's write-back of it (pager_return) to come or in hand: an msync
+                 * answers only once its data is the file's (found 2026-11-30); a page
+                 * pager_flush drops unwritten is then gone, as the server asked. */
+                return 2;
+            }
             if (flush && g->state == MM_PS_FLUSHING && (w->ret || m->file[f].dead)) {
                 m->lost_dirty += m->file[f].dead && g->dirty;
                 cache_drop(m, p); /* pager_flush: dropped, not written */
@@ -2379,7 +2396,7 @@ static int work_step(struct mm *m, uint32_t i, unsigned h, struct mm_job *job)
             uint32_t p = (uint32_t)next;
             write_start(m, p, flush ? MM_PS_FLUSH_WRITING : MM_PS_WRITING);
             w->at = m->pg[p].fpage - w->page + 1u;
-            *job = (struct mm_job){.op = MM_PG_WRITE, .file = f, .slot = m->file[f].slot,
+            *job = (struct mm_job){.op = MM_PG_WRITE, .file = f, .slot = pager_slot(m, f),
                                    .page = m->pg[p].fpage, .buf = bytes(m, p)};
             *hp = (struct mm_helper){.busy = 1, .work = i + 1u, .job = *job, .pg = p + 1u};
             w->busy = (uint8_t)(h + 1u);
@@ -2454,7 +2471,7 @@ int mm_helper_take(struct mm *m, unsigned h, struct mm_job *job)
         uint32_t p = (uint32_t)best;
         uint32_t f = m->pg[p].file - 1u;
         write_start(m, p, MM_PS_WRITING);
-        *job = (struct mm_job){.op = MM_PG_WRITE, .file = f, .slot = m->file[f].slot, .page = m->pg[p].fpage,
+        *job = (struct mm_job){.op = MM_PG_WRITE, .file = f, .slot = pager_slot(m, f), .page = m->pg[p].fpage,
                                .buf = bytes(m, p)};
         m->helper[h] = (struct mm_helper){.busy = 1, .job = *job, .pg = p + 1u};
         return 1;
@@ -2467,7 +2484,7 @@ int mm_helper_take(struct mm *m, unsigned h, struct mm_job *job)
             continue;
         }
         uint32_t f = n->file - 1u;
-        *job = (struct mm_job){.op = MM_PG_EVICTED, .file = f, .slot = m->file[f].slot, .page = n->page};
+        *job = (struct mm_job){.op = MM_PG_EVICTED, .file = f, .slot = pager_slot(m, f), .page = n->page};
         m->helper[h] = (struct mm_helper){.busy = 1, .job = *job};
         m->note[i] = (struct mm_note){0};
         return 1;
@@ -2508,10 +2525,16 @@ void mm_helper_done(struct mm *m, unsigned h, const struct mm_jobres *res)
     int st = res->status;
     switch (hp.job.op) {
     case MM_PG_HELLO:
+        if (st == MM_PR_OK && res->pcap == 0) {
+            st = MM_PR_ERROR; /* no private capability: every pager must give one (0033's amendment) */
+        }
         if (st == MM_PR_OK) {
             fl->ready = 1;
             fl->size = res->size;
             fl->mmcap = res->mmcap;
+            fl->pslot = res->pcap;
+        } else if (res->pcap != 0) {
+            (void)m->k.del(m->k.ctx, res->pcap);
         }
         if (w->gone) {
             work_free(m, wi); /* answered into nothing when its task went: no region made */
@@ -2636,10 +2659,13 @@ static unsigned check_files(const struct mm *m, char *msg, unsigned msglen, unsi
     for (uint32_t f = 0; f < MM_FILES; f++) {
         const struct mm_file *a = &m->file[f];
         if (!a->live) {
-            if (a->ready || a->dead || a->slot != 0 || a->ident != 0 || a->mmcap != 0) {
+            if (a->ready || a->dead || a->slot != 0 || a->ident != 0 || a->mmcap != 0 || a->pslot != 0) {
                 FAULT("mm: free file record %u carries state", f);
             }
             continue;
+        }
+        if ((a->ready != 0) != (a->pslot != 0) || (a->pslot != 0 && (a->pslot == a->slot || a->pslot == a->mmcap))) {
+            FAULT("mm: file %u %s a private capability of its own", f, a->ready ? "ready without" : "not ready with");
         }
         for (uint32_t g = f + 1u; g < MM_FILES; g++) {
             if (m->file[g].live && m->file[g].ident == a->ident && m->file[g].badge == a->badge) {

@@ -78,5 +78,9 @@ struct ptr_stats {
 #define PTR_SLOT_EXC  9u
 #define PTR_SLOT_EXCS 12u
 #define PTR_SLOT_EXCT 13u /* where a faulting thread's capability lands */
+/* A capability to mm with the client's own task badge, SEND | GRANT (mm
+ * gives a task its own with SEND alone): for a forged PG_HELLO, which the
+ * translator must refuse (0033's amendment of 2026-11-29). */
+#define PTR_SLOT_MMTASK 14u
 
 #endif

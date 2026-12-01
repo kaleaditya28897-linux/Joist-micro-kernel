@@ -22,11 +22,12 @@
    (MACH_MSG_TYPE_MAKE_SEND) from the name returned.  */
 
 #include "priv.h"
+#include <mm_proto.h>
 
 /* Return the port (receive right) corresponding to a pager.  It is
    essential that a new send right be created from this port.  */
 mach_port_t
 pager_get_port (struct pager *p)
 {
-  return ports_joist_alias_right (p);
+  return ports_joist_alias_right (p, p->port.joist_badge | MM_PAGER_W);
 }

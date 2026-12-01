@@ -77,8 +77,8 @@ static uint64_t pending[MM_MAX_TASKS];
 /* ---- files and helpers (0033; Phase 6 step 6) ---- */
 
 _Static_assert(MM_S_REPLY % 128u == 0 && MM_S_REPLY + MM_REPLIES <= MM_S_HELPER &&
-                   MM_S_HELPER + 4u * MM_HELPERS <= MM_S_FILE && MM_S_FILE % 128u == 0 &&
-                   MM_FILES < 128u && MM_HELPERS <= 4u,
+                   MM_S_HELPER + 5u * MM_HELPERS <= MM_S_FILE && MM_S_FILE % 128u == 0 &&
+                   MM_S_PFILE == MM_S_FILE + 128u && MM_FILES < 128u && MM_HELPERS <= 4u,
                "mm's slots for its files and helpers");
 _Static_assert(MM_SEGV_MAPERR == J_SEGV_MAPERR && MM_SEGV_ACCERR == J_SEGV_ACCERR &&
                    MM_BUS_ADRERR == J_BUS_ADRERR && MM_BUS_OBJERR == J_BUS_OBJERR,
@@ -87,6 +87,8 @@ _Static_assert(MM_SEGV_MAPERR == J_SEGV_MAPERR && MM_SEGV_ACCERR == J_SEGV_ACCER
 #define H_SC(h)     (MM_S_HELPER + 4u + (h))
 #define H_EP(h)     (MM_S_HELPER + 8u + (h))
 #define H_HELLO(h)  (MM_S_HELPER + 12u + (h))
+#define H_PCAP(h)   (MM_S_HELPER + 16u + (h)) /* the helper's receive slot: a PG_HELLO reply's capability */
+#define F_PCAP(f)   (MM_S_PFILE + (f))
 #define H_ROBJ(h)   (MM_S_REPLY + MM_WORK + (h))
 #define TOK_ROBJ(t) (MM_S_REPLY + (t) - 1u)
 #define HELPER_STACK 16384u
@@ -96,6 +98,7 @@ static uint8_t hbuf[MM_HELPERS][J_PAGE] __attribute__((aligned(4096)));
 static uint8_t hbusy[MM_HELPERS];   /* a call handed out, its outcome not yet in */
 static uint8_t hop[MM_HELPERS];     /* ... which call */
 static uint8_t hparked[MM_HELPERS]; /* its reply saved in H_ROBJ(h): nothing to do */
+static uint32_t hfile[MM_HELPERS];  /* ... on which file */
 static uint64_t fgen[MM_FILES];     /* PG_HELLOs handed out at each file index (MM_FILE_BADGE) */
 /* The tokens: reply objects for faults and requests that wait, free or in
  * use (a saved reply mmlib will answer). */
@@ -410,6 +413,7 @@ static const struct mm_pops pops = {.ctx = 0, .answer = p_answer};
 static void helper_main(unsigned h)
 {
     (void)j_ipc_buffer(hbuf[h]);
+    (void)j_recv_slots(H_PCAP(h), J_SLOT_NONE, 1); /* a PG_HELLO reply's private capability */
     struct j_msg m = {.r = {MM_REQ_HELPER, 0, 0, 0}};
     for (;;) {
         if (j_call(H_EP(h), &m, J_FOREVER) != J_OK) {
@@ -430,11 +434,15 @@ static void helper_main(unsigned h)
         if (paged) {
             (void)j_ipc_buffer((void *)(uintptr_t)arg); /* the pool page itself (call 72) */
         }
+        (void)j_cap_delete(H_PCAP(h)); /* (empty: what lands there is this call's reply's) */
         STAMP(TS_HPG0);
         uint64_t e = j_call(slot, &p, J_FOREVER);
         STAMP(TS_HPG1);
         if (paged) {
             (void)j_ipc_buffer(hbuf[h]);
+        }
+        if (op != MM_PG_HELLO) {
+            (void)j_cap_delete(H_PCAP(h)); /* a capability no other reply should bring */
         }
         int st = e == J_E_PEER || e == J_E_GONE ? MM_PR_DEAD
                  : e != J_OK                     ? MM_PR_ERROR
@@ -488,6 +496,7 @@ static int helper_job(unsigned h, struct j_msg *out)
         *out = (struct j_msg){.r = {j.op | (uint64_t)j.slot << 8, j.page, arg, M.file[j.file].size}};
         hbusy[h] = 1;
         hop[h] = (uint8_t)j.op;
+        hfile[h] = j.file;
         return 1;
     }
     return 0;
@@ -512,6 +521,27 @@ static void dispatch(void)
     }
 }
 
+/* A PG_HELLO reply's capability, in helper h's receive slot: file f's
+ * private capability (0033's amendment of 2026-11-29) if it is a send
+ * capability to the same endpoint as the file's public one, moved to the
+ * file's own slot (F_PCAP), which is returned; else deleted, and 0 (the
+ * mapping then fails). */
+static uint32_t pcap_take(unsigned h, uint32_t f)
+{
+    struct j_regs c = {.rax = J_SYS_CAP_READ, .rdi = H_PCAP(h)};
+    j_syscall(&c);
+    uint32_t got = 0;
+    if (c.rax == J_OK && (c.rdx & 0xffu) == J_ENDPOINT && (c.rdx >> 8 & J_R_SEND) != 0 && c.r10 != 0 &&
+        f < MM_FILES && c.r10 == M.file[f].ident) {
+        (void)j_cap_delete(F_PCAP(f)); /* (empty: deleted with the file's last record) */
+        if (j_cap_derive(H_PCAP(h), F_PCAP(f), J_R_SEND) == J_OK) {
+            got = F_PCAP(f);
+        }
+    }
+    (void)j_cap_delete(H_PCAP(h));
+    return got;
+}
+
 /* A helper's call: its outcome taken, its next call given (1: reply now),
  * or its reply saved (0). */
 static int helper_msg(unsigned h, const struct j_msg *in, struct j_msg *out)
@@ -528,6 +558,7 @@ static int helper_msg(unsigned h, const struct j_msg *in, struct j_msg *out)
         }
         if (hop[h] == MM_PG_HELLO) {
             (void)j_cap_delete(H_HELLO(h)); /* the server has its own (mm keeps none) */
+            r.pcap = pcap_take(h, hfile[h]);
         }
         hbusy[h] = 0;
         mm_helper_done(&M, h, &r);
@@ -687,7 +718,7 @@ static int pager_msg(uint64_t b, const struct j_msg *in, struct j_msg *out)
 static uint64_t helpers_start(void)
 {
     if (j_cspace_grow(MM_S_REPLY / 128u) != J_OK || j_cspace_grow(MM_S_REPLY / 128u + 1u) != J_OK ||
-        j_cspace_grow(MM_S_FILE / 128u) != J_OK) {
+        j_cspace_grow(MM_S_FILE / 128u) != J_OK || j_cspace_grow(MM_S_PFILE / 128u) != J_OK) {
         return MM_E_NOMEM;
     }
     for (uint32_t i = 0; i < MM_REPLIES; i++) {

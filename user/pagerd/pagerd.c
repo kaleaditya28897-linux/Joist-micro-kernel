@@ -9,6 +9,12 @@
  * its own requests to mm), PG_READ (the page in the IPC buffer: what was
  * written to it, else PGD_VAL of (id, file, page, word)), PG_WRITE (the page
  * kept), PG_UNLOCK and PG_EVICTED (counted; PG_UNLOCK each file's too).
+ * Only mm may page (0033's amendment of 2026-11-29): a PG_HELLO is answered
+ * only if the capability it brings is mm's for a file (its endpoint
+ * identity that of this task's capability to mm, a file badge), and its
+ * reply gives mm a private badge of the file's (PGD_PRIV, a new one each
+ * time, the earlier one forgotten); the page requests are served on that
+ * badge alone, refused on the public ones (PGD_N_REFUSED, PGD_N_HREFUSED).
  * A file whose bit is set in PGD_WRITABLE has its reads answered with
  * MM_PGR_WRITABLE (libpager's write_lock false: Phase 6 step 7), so mm
  * asks it no PG_UNLOCK before a MAP_SHARED write. Anyone holding a file's
@@ -50,6 +56,9 @@ static struct {
     uint64_t w[WORDS];
 } store[STORE] __attribute__((aligned(4096)));
 static volatile uint32_t lock;
+static uint64_t pbadge[PGD_FILES]; /* each file's private badge now (0: none yet); locked */
+static uint64_t pgen[PGD_FILES];   /* its PG_HELLOs so far; locked */
+static uint8_t ptmp_held[PGD_THREADS + 1u]; /* thread i's PGD_PTMP holds one, sent in its reply */
 
 static void take(void)
 {
@@ -103,11 +112,32 @@ static void hold_reply(unsigned i)
     (void)j_reply_save(PGD_ROBJ + i);
 }
 
+/* Whether the capability in slot is one a PG_HELLO may bring: mm's for a
+ * file (0033's amendment): a send capability to the endpoint this task's
+ * own capability to mm names, with a file badge (a task's has its task's). */
+static int mm_file_cap(uint64_t slot)
+{
+    struct j_regs c = {.rax = J_SYS_CAP_READ, .rdi = slot};
+    j_syscall(&c);
+    uint64_t mine = j_endpoint_ident(MM_SLOT);
+    return c.rax == J_OK && (c.rdx & 0xffu) == J_ENDPOINT && (c.rdx >> 8 & J_R_SEND) != 0 && mine != 0 &&
+           c.r10 == mine && MM_IS_FILE_BADGE(c.r8);
+}
+
+/* Whether a request with badge b came by file f's private badge, mm's. */
+static int by_mm(unsigned f, uint64_t b)
+{
+    take();
+    int ok = pbadge[f] != 0 && b == pbadge[f];
+    give();
+    return ok;
+}
+
 /* One request, served by thread i: 1 to reply with *m now, 0 if it was
  * answered already (through the reply object). */
 static int serve(unsigned i, struct j_msg *m)
 {
-    uint64_t b = m->badge & ~MM_PAGER_W;
+    uint64_t b = PGD_IS_PRIV(m->badge) ? m->badge & 0xffu : m->badge & ~MM_PAGER_W;
     unsigned f = (unsigned)b - 1u;
     uint64_t n = __atomic_add_fetch(&MMC_W(W, PGD_N_REQ), 1u, __ATOMIC_RELAXED);
     if (CFG(PGD_DIE_AFTER) != 0 && n >= CFG(PGD_DIE_AFTER)) {
@@ -133,16 +163,41 @@ static int serve(unsigned i, struct j_msg *m)
         *m = (struct j_msg){.r = {MM_PGR_OK, v}};
         return 1;
     }
+    if (r0 != MM_PG_REQ(MM_PG_HELLO) && !by_mm(f, m->badge)) {
+        /* Only mm may page: not on a public badge, nor an earlier private one. */
+        count(PGD_N_REFUSED);
+        *m = (struct j_msg){.r = {MM_PGR_ERROR}};
+        return 1;
+    }
     switch (MM_PG_OP(r0)) {
     case MM_PG_HELLO: {
         count(PGD_N_HELLO);
         uint64_t rx = PGD_RX + i;
-        if (J_CAPS_COUNT(m->caps) == 1 && J_CAPS_SLOT(m->caps, 0) == rx) {
-            (void)j_cap_delete(PGD_MMCAP + f);
-            (void)j_cap_derive(rx, PGD_MMCAP + f, J_R_SEND);
+        int got = J_CAPS_COUNT(m->caps) == 1 && J_CAPS_SLOT(m->caps, 0) == rx;
+        if (!got || !mm_file_cap(rx)) {
+            count(PGD_N_HREFUSED); /* refused: the capability mm gave earlier kept */
             (void)j_cap_delete(rx);
+            *m = (struct j_msg){.r = {MM_PGR_ERROR}};
+            return 1;
         }
-        *m = (struct j_msg){.r = {MM_PGR_OK, size}};
+        take();
+        uint64_t nb = PGD_PRIV(f, pgen[f] + 1u);
+        give();
+        (void)j_cap_delete(PGD_PTMP + i);
+        if (j_cap_mint(PGD_EP_SLOT, PGD_PTMP + i, J_R_SEND | J_R_GRANT, nb) != J_OK) {
+            (void)j_cap_delete(rx);
+            *m = (struct j_msg){.r = {MM_PGR_ERROR}};
+            return 1;
+        }
+        (void)j_cap_delete(PGD_MMCAP + f);
+        (void)j_cap_derive(rx, PGD_MMCAP + f, J_R_SEND);
+        (void)j_cap_delete(rx);
+        take();
+        pgen[f]++;
+        pbadge[f] = nb; /* the earlier private badge forgotten from now */
+        give();
+        ptmp_held[i] = 1;
+        *m = (struct j_msg){.r = {MM_PGR_OK, size}, .caps = J_CAPS1(PGD_PTMP + i, J_R_SEND)};
         return 1;
     }
     case MM_PG_READ: {
@@ -240,6 +295,10 @@ static void server(unsigned i)
     for (;;) {
         if (e == J_OK && serve(i, &m)) {
             e = j_reply_recv(PGD_EP_SLOT, &m, J_FOREVER);
+            if (ptmp_held[i]) {
+                (void)j_cap_delete(PGD_PTMP + i); /* sent: mm's copy is the one that counts */
+                ptmp_held[i] = 0;
+            }
         } else {
             m = (struct j_msg){0};
             e = j_recv(PGD_EP_SLOT, &m, J_FOREVER);

@@ -148,7 +148,19 @@ enum {
  * 2026-11-23). PG_HELLO brings a capability to mm (MM_FILE_BADGE). A page
  * goes in the IPC buffer, all 512 words: PG_WRITE's request, PG_READ's
  * reply. The reply's r[0]: MM_PGR_*; PG_HELLO's r[1] the file's size in
- * bytes. */
+ * bytes.
+ *
+ * Only mm may page (0033's amendment of 2026-11-29). A server answers
+ * PG_HELLO only if the capability it brings names mm's endpoint (cap_read's
+ * identity, against the server's own capability to mm in MM_SLOT) with a
+ * file badge (MM_IS_FILE_BADGE: a task's capability to mm has its task's).
+ * Its reply then brings, as its capability, a private one of its own: a
+ * badge of the pager's port never handed out to anyone else. A reply
+ * without one fails the mapping. mm makes PG_READ, PG_WRITE, PG_UNLOCK and
+ * PG_EVICTED on that capability alone, and the server refuses them on any
+ * other (MM_PGR_ERROR; PG_EVICTED ignored). A later checked PG_HELLO
+ * replaces both the capability to mm and the private badge, the old badge
+ * destroyed. */
 #define MM_PG_REQ(op) (MM_REQ_BASE + 0x400u + (op)) /* op: mmlib's MM_PG_HELLO ... MM_PG_EVICTED */
 #define MM_PG_OP(r0)  ((r0) - (MM_REQ_BASE + 0x400u))
 enum { MM_PGR_OK = 0, MM_PGR_PAST_END = 1, MM_PGR_ERROR = 2 };
@@ -184,14 +196,19 @@ enum {
                         * (MM_WORK: a waiting fault's or request's, its token the index plus
                         * one), then one a helper */
     MM_S_HELPER = 720, /* helper h's thread (+ h), context (+ 4 + h), capability to mm's
-                        * endpoint (+ 8 + h) and PG_HELLO's capability for a pager (+ 12 + h) */
-    MM_S_FILE = 768    /* the seventh leaf: pager capabilities, one a file mm has */
+                        * endpoint (+ 8 + h), PG_HELLO's capability for a pager (+ 12 + h)
+                        * and where a PG_HELLO reply's capability lands (+ 16 + h) */
+    MM_S_FILE = 768,   /* the seventh leaf: pager capabilities, one a file mm has (the one
+                        * MAP_FILE brought: PG_HELLO, its identity, its dead-name notice) */
+    MM_S_PFILE = 896   /* the eighth leaf: file f's private capability, PG_HELLO's reply's,
+                        * at MM_S_PFILE + f, every later call made on it (0033's amendment
+                        * of 2026-11-29, "only mm may page"); deleted with the file */
 };
 /* What these cost mm's quota: reply objects, the helpers' threads and
- * contexts, three leaves and the dead-name notification. The root's
+ * contexts, four leaves and the dead-name notification. The root's
  * donation to mm grows by it (mmhost.h's HOST_MM_DONATION). */
 #define MM_REPLIES (MM_WORK + MM_HELPERS)
-#define MM_HELPER_QUOTA (MM_REPLIES + 2u * MM_HELPERS + 3u + 1u)
+#define MM_HELPER_QUOTA (MM_REPLIES + 2u * MM_HELPERS + 4u + 1u)
 
 #define MM_POOL_VA 0x10000000ull  /* where mm maps its pool in its own space (its first
                                    * gigabyte, where the loader lent it tables) */

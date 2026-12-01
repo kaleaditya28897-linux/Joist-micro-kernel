@@ -480,6 +480,10 @@ mmf-writable-for-map-private @@ ../servers/mm/mmlib.c @@     if (!r->shared) { @
 mmf-writable-kept-with-the-page-dropped @@ ../servers/mm/mmlib.c @@     g->wok = 0; /* lost with the page: its next PG_READ decides again */ @@     (void)0;
 mmf-writable-kept-across-write-back @@ ../servers/mm/mmlib.c @@     g->wok = 0; /* a write-back cleans it: the next write asks PG_UNLOCK (step 7, item 5) */ @@     (void)0;
 mmf-writable-not-dirty @@ ../servers/mm/mmlib.c @@         m->pg[p].dirty = 1; /* writable at once: dirty from now (as after a PG_UNLOCK) */ @@         (void)0;
+mmf-public-capability-after-hello @@ ../servers/mm/mmlib.c @@     return m->file[f].pslot; @@     return m->file[f].slot;
+mmf-hello-without-private-capability-accepted @@ ../servers/mm/mmlib.c @@     if (st == MM_PR_OK && res->pcap == 0) { @@     if (0) {
+mmf-private-capability-kept-with-the-file-gone @@ ../servers/mm/mmlib.c @@         (void)m->k.del(m->k.ctx, m->file[f].pslot); @@         (void)0;
+mmf-sync-ignores-a-flushs-write-back @@ ../servers/mm/mmlib.c @@             if (!flush && (g->state == MM_PS_FLUSH_WRITING || (g->state == MM_PS_FLUSHING && g->dirty))) { @@             if (0) {
 # The owner's answers of 2026-11-24 (Phase 6): a queue kind out of range is
 # a violation; call sequences are 64 bits, and cutting one to 32 anywhere
 # lets a stale reply answer a later call or loses a real one.

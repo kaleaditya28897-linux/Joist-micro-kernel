@@ -26,6 +26,7 @@
 #include <assert-backtrace.h>
 #include <hurd/ihash.h>
 #include "ports.h"
+#include <string.h>
 
 /* Create and return in RESULT a new port in CLASS and BUCKET; SIZE
    bytes will be allocated to hold the port structure and whatever
@@ -68,10 +69,9 @@ _ports_create_port_internal (struct port_class *class,
   pi->current_rpcs = 0;
   pi->bucket = bucket;
   /* Joist: no alias yet (ports_joist_alias).  */
-  pi->joist_alias_right = MACH_PORT_NULL;
-  pi->joist_alias_badge = 0;
-  pi->joist_alias_mscount = 0;
-  pi->joist_alias_senders = 0;
+  memset (pi->joist_alias, 0, sizeof pi->joist_alias);
+  for (int i = 0; i < PORTS_JOIST_ALIASES; i++)
+    pi->joist_alias[i].right = MACH_PORT_NULL;
   
   pthread_mutex_lock (&_ports_lock);
   

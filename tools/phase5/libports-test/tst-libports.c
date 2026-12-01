@@ -239,13 +239,56 @@ S_lpt_alias (lpt_obj_t o, int id, mach_port_t *obj)
   if (p == NULL)
     return ENOENT;
   error_t err = 0;
-  if (!MACH_PORT_VALID (p->pi.joist_alias_right))
-    err = ports_joist_alias (p, p->pi.joist_badge | 1ull << 63);
+  uintptr_t ab = p->pi.joist_badge | 1ull << 63;
+  if (!MACH_PORT_VALID (ports_payload_get_name (ab)))
+    err = ports_joist_alias (p, ab);
   if (!err)
     {
-      *obj = ports_joist_alias_right (p);
+      *obj = ports_joist_alias_right (p, ab);
       err = MACH_PORT_VALID (*obj) ? 0 : EINVAL;
     }
+  ports_port_deref (p);
+  return err;
+}
+
+/* Alias N's badge of the port with badge B (0033's amendment: libpager's
+   private badges are of this range, bits 63 and 62).  */
+#define LPT_ALIAS_N(b, n) (3ull << 62 | (uint64_t) (b) << 8 | (uint64_t) (n))
+
+kern_return_t
+S_lpt_alias_n (lpt_obj_t o, int id, int n, mach_port_t *obj)
+{
+  if (o == NULL)
+    return EOPNOTSUPP;
+  if (id < 0 || id >= IDS || n < 1 || n > 255)
+    return EINVAL;
+  struct lpt_obj *p = find (id);
+  if (p == NULL)
+    return ENOENT;
+  error_t err = 0;
+  uintptr_t b = LPT_ALIAS_N (p->pi.joist_badge, n);
+  if (!MACH_PORT_VALID (ports_payload_get_name (b)))
+    err = ports_joist_alias (p, b);
+  if (!err)
+    {
+      *obj = ports_joist_alias_right (p, b);
+      err = MACH_PORT_VALID (*obj) ? 0 : EINVAL;
+    }
+  ports_port_deref (p);
+  return err;
+}
+
+kern_return_t
+S_lpt_unalias (lpt_obj_t o, int id, int n)
+{
+  if (o == NULL)
+    return EOPNOTSUPP;
+  if (id < 0 || id >= IDS || n < 1 || n > 255)
+    return EINVAL;
+  struct lpt_obj *p = find (id);
+  if (p == NULL)
+    return ENOENT;
+  error_t err = ports_joist_alias_destroy (p, LPT_ALIAS_N (p->pi.joist_badge, n));
   ports_port_deref (p);
   return err;
 }
@@ -552,8 +595,8 @@ part_alias (void)
   if (o == NULL)
     return;
   uintptr_t ab = o->pi.joist_badge | 1ull << 63;
-  /* One alias a port; a badge taken (an alias's, a port's own) refused.  */
-  CHECK (ports_joist_alias (o, ab + 1) == EEXIST);
+  /* A badge taken (an alias's, a port's own) refused.  */
+  CHECK (ports_joist_alias (o, ab) == EEXIST);
   /* (211 in b1, the one-thread loop, as part_destroyed's: a destroyed
      port's last reference is dropped once every thread of its bucket has
      passed a quiescent point, and b2's idle threads pass one only as
@@ -572,7 +615,8 @@ part_alias (void)
   CHECK (x == o);
   if (x != NULL)
     ports_port_deref (x);
-  CHECK (ports_payload_get_name (ab) == o->pi.joist_alias_right);
+  CHECK (ports_payload_get_name (ab) == o->pi.joist_alias[0].right
+	 && MACH_PORT_VALID (o->pi.joist_alias[0].right));
   CHECK (lpt_add (a, 3, 4, &c) == 0 && c == 7);
   CHECK (lpt_add (a2, 30, 40, &c) == 0 && c == 70);
   ports_port_deref (o);
@@ -588,6 +632,44 @@ part_alias (void)
   CHECK (WAIT_FOR (all_cleaned (210, 211), 5000));
   x = ports_lookup_payload (NULL, ab, NULL);
   CHECK (x == NULL);
+  /* (0033's amendment of 2026-11-29) Several aliases a port, one destroyed
+     alone: on 211, in b1, whose one thread passes the quiescent points a
+     destroyed alias's senders' deferred reference needs.  Three at once,
+     a fourth ENOSPC; each served as the port; one destroyed with a send
+     right to it held: its calls EOPNOTSUPP, its badge found nowhere, a
+     second destroy ENOENT, the others still served; its place taken
+     again; the port's references kept right (not cleaned while its own
+     right is held, cleaned once below).  */
+  mach_port_t q1 = MACH_PORT_NULL, q2 = MACH_PORT_NULL, q3 = MACH_PORT_NULL;
+  mach_port_t q4 = MACH_PORT_NULL;
+  CHECK (lpt_alias_n (s1, 211, 1, &q1) == 0 && MACH_PORT_VALID (q1));
+  CHECK (lpt_alias_n (s1, 211, 2, &q2) == 0 && MACH_PORT_VALID (q2));
+  CHECK (lpt_alias_n (s1, 211, 3, &q3) == 0 && MACH_PORT_VALID (q3));
+  CHECK (lpt_alias_n (s1, 211, 4, &q4) == ENOSPC);
+  CHECK (lpt_add (q1, 2, 3, &c) == 0 && c == 5);
+  CHECK (lpt_add (q2, 20, 30, &c) == 0 && c == 50);
+  CHECK (lpt_unalias (s1, 211, 2) == 0);
+  kern_return_t r2 = lpt_add (q2, 2, 3, &c);
+  CHECK (r2 == EOPNOTSUPP);
+  CHECK (lpt_unalias (s1, 211, 2) == ENOENT);
+  uintptr_t b211 = o2 != NULL ? o2->pi.joist_badge : 0;
+  x = ports_lookup_payload (NULL, LPT_ALIAS_N (b211, 2), NULL);
+  CHECK (x == NULL);
+  CHECK (lpt_add (q1, 3, 4, &c) == 0 && c == 7);
+  CHECK (lpt_add (q3, 1, 1, &c) == 0 && c == 2);
+  CHECK (lpt_alias_n (s1, 211, 4, &q4) == 0 && MACH_PORT_VALID (q4));
+  CHECK (lpt_add (q4, 4, 4, &c) == 0 && c == 8);
+  mach_port_deallocate (mach_task_self (), q2);
+  CHECK (lpt_unalias (s1, 211, 1) == 0 && lpt_unalias (s1, 211, 3) == 0
+	 && lpt_unalias (s1, 211, 4) == 0);
+  mach_port_deallocate (mach_task_self (), q1);
+  mach_port_deallocate (mach_task_self (), q3);
+  mach_port_deallocate (mach_task_self (), q4);
+  for (int i = 0; i < 4; i++)
+    CHECK (lpt_add (s1, i, 1, &c) == 0 && c == i + 1);	/* (b1's quiescent points) */
+  sleep_ms (200);
+  CHECK (cleaned[211] == 0);
+  printf ("alias: several a port, one destroyed alone (its call %d, a fourth's %d)\n", r2, ENOSPC);
   /* Destroyed with its alias held: the alias's calls answered EOPNOTSUPP,
      the alias gone, cleaned once both kinds of right went.  */
   mach_port_t b = MACH_PORT_NULL;

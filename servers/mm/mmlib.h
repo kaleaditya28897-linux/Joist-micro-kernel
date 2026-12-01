@@ -244,16 +244,20 @@ enum { MM_PS_CACHED = 0, MM_PS_LOADING = 1, MM_PS_WRITING = 2, MM_PS_FLUSHING = 
 /* A file (0033): mm's capability to its pager (slot), which endpoint that
  * names (cap_read's identity: the server) and its badge (the file there);
  * its size; the capability to mm's endpoint it gave the server at PG_HELLO
- * (badged with the index plus one); dead once the server is. */
+ * (badged with the index plus one); the pager's private capability that
+ * PG_HELLO's reply brought (0033's amendment of 2026-11-29, "only mm may
+ * page": a badge the server never hands out), on which every later call is
+ * made; dead once the server is. */
 struct mm_file {
     uint8_t live;
-    uint8_t ready;  /* PG_HELLO answered */
+    uint8_t ready;  /* PG_HELLO answered, with a private capability */
     uint8_t dead;
-    uint32_t slot;
+    uint32_t slot;  /* the capability MAP_FILE brought: PG_HELLO, and the server's death */
     uint64_t ident;
     uint64_t badge;
     uint64_t size;  /* bytes */
     uint32_t mmcap; /* mm's slot of the capability it gave (0: none yet) */
+    uint32_t pslot; /* mm's slot of the private capability (0 exactly while not ready) */
 };
 
 /* An entry of the work queue: a thread's (a fault, MAP_FILE's PG_HELLO, a
@@ -282,21 +286,25 @@ enum { MM_PG_HELLO = 1, MM_PG_READ, MM_PG_WRITE, MM_PG_UNLOCK, MM_PG_EVICTED };
 struct mm_job {
     unsigned op;
     uint32_t file;  /* the file's index */
-    uint32_t slot;  /* mm's capability to its pager */
+    uint32_t slot;  /* mm's capability to its pager: HELLO, the one MAP_FILE brought; every
+                     * other call, the private one HELLO's reply brought */
     uint64_t badge; /* HELLO: the badge of the capability to mm to give it */
     uint64_t page;  /* READ, WRITE, UNLOCK, EVICTED */
     uint8_t *buf;   /* READ: where the page goes (a pool page); WRITE: the page */
 };
 /* Its outcome: OK, the page past the file's end (READ), the pager's error,
- * or the pager gone (E_PEER, E_GONE). HELLO: the size, and mm's slot of the
- * capability it gave. READ: writable, the reply's MM_PGR_WRITABLE (mm_proto.h;
- * libpager's write_lock false): the page may be written through a MAP_SHARED
- * mapping allowed to write without a PG_UNLOCK. */
+ * or the pager gone (E_PEER, E_GONE). HELLO: the size, mm's slot of the
+ * capability it gave, and mm's slot of the private capability the reply
+ * brought (pcap; 0: none came, and an OK without one fails the mapping:
+ * 0033's amendment of 2026-11-29). READ: writable, the reply's
+ * MM_PGR_WRITABLE (mm_proto.h; libpager's write_lock false): the page may be
+ * written through a MAP_SHARED mapping allowed to write without a PG_UNLOCK. */
 enum { MM_PR_OK = 0, MM_PR_PAST_END, MM_PR_ERROR, MM_PR_DEAD };
 struct mm_jobres {
     int status;
     uint64_t size;
     uint32_t mmcap;
+    uint32_t pcap;
     uint8_t writable;
 };
 struct mm_helper {

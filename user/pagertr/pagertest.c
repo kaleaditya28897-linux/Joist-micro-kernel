@@ -8,8 +8,13 @@
  * object: mm's MM_REQ_MAP_FILE), MAP_PRIVATE and MAP_SHARED, reads,
  * writes and msyncs, and checks what a second mapping, io_read through
  * the translator (pager_memcpy: mm's pages), and the translator's own copy
- * (io_read of PTR_RAW) see; a shared write through the read-only
- * capability refused (EACCES from mmap; mm's refusal through vm_map); a
+ * (io_read of PTR_RAW) see; read-write mappings of the file opened
+ * read-write (Joist's own mmap.c: shared through the writable object,
+ * private through the read-only one); a shared write through the read-only
+ * capability refused (EACCES from mmap; mm's refusal through vm_map); its
+ * own PG_READ and PG_WRITE through either pager capability, and a forged
+ * PG_HELLO, refused by libpager, the file unchanged (0033's amendment of
+ * 2026-11-29: only mm may page); a
  * page past the end (BUS_ADRERR); an injected pager_read_page error
  * (BUS_OBJERR); a truncation (file_set_size: pager_joist_set_size, the
  * pages past it then BUS_ADRERR); the translator's pager_sync,
@@ -249,20 +254,38 @@ static void checks(void)
         check(munmap(mp, 8 * PG) == 0, "munmap of a private file mapping");
     }
 
-    /* The Hurd's mmap, unchanged: a read-write mapping needs io_map's two
-     * objects to be one (findings: Question 2). */
-    errno = 0;
-    char *bad = mmap(0, PG, PROT_READ | PROT_WRITE, MAP_SHARED, FD_RW, 0);
-    int e1 = errno;
-    errno = 0;
-    char *bad2 = mmap(0, PG, PROT_READ | PROT_WRITE, MAP_PRIVATE, FD_RW, 0);
-    int e2 = errno;
-    check(bad == MAP_FAILED && e1 == EACCES && bad2 == MAP_FAILED && e2 == EACCES,
-          "read-write mmap of the file opened read-write is EACCES with the Hurd's mmap unchanged (two objects)");
+    /* Read-write mappings of the file opened read-write (Joist's own
+     * mmap.c, the owner's answer to step 7's question 2): MAP_SHARED
+     * through the writable object, written, synced, seen by the
+     * translator; MAP_PRIVATE through the read-only one, written, never
+     * reaching it. */
+    char *srw = mmap(0, 4 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, FD_RW, (off_t)(60 * PG));
+    check(srw != MAP_FAILED, "mmap MAP_SHARED PROT_READ|PROT_WRITE of the read-write file");
+    if (srw != MAP_FAILED) {
+        int r_ok = word(srw, 1, 4) == PTR_VAL(61, 4);
+        *wp(srw, 1, 4) = 0x6161;
+        *wp(srw, 3, 5) = 0x6363;
+        check(r_ok && word(srw, 1, 4) == 0x6161 && io_word(61, 4) == 0x6161 && raw_word(61, 4) == PTR_VAL(61, 4),
+              "a shared read-write mapping reads, and its writes are seen by io_read at once");
+        check(msync(srw, 4 * PG, MS_SYNC) == 0 && raw_word(61, 4) == 0x6161 && raw_word(63, 5) == 0x6363 &&
+                  raw_word(62, 4) == PTR_VAL(62, 4),
+              "msync: the translator has them");
+        check(munmap(srw, 4 * PG) == 0, "munmap of the shared read-write mapping");
+    }
+    char *prw = mmap(0, 4 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE, FD_RW, (off_t)(70 * PG));
+    check(prw != MAP_FAILED, "mmap MAP_PRIVATE PROT_READ|PROT_WRITE of the read-write file");
+    if (prw != MAP_FAILED) {
+        *wp(prw, 1, 4) = 0x7171;
+        check(word(prw, 1, 4) == 0x7171 && word(prw, 2, 4) == PTR_VAL(72, 4) && io_word(71, 4) == PTR_VAL(71, 4),
+              "a private read-write mapping's write stays the task's");
+        check(msync(prw, 4 * PG, MS_SYNC) == 0 && raw_word(71, 4) == PTR_VAL(71, 4) && io_word(71, 4) == PTR_VAL(71, 4),
+              "msync of it: nothing reaches the translator");
+        check(munmap(prw, 4 * PG) == 0 && raw_word(71, 4) == PTR_VAL(71, 4), "munmap of it: still nothing");
+    }
 
     /* A shared write through the read-only capability: refused. */
     errno = 0;
-    bad = mmap(0, PG, PROT_READ | PROT_WRITE, MAP_SHARED, FD_RO, 0);
+    char *bad = mmap(0, PG, PROT_READ | PROT_WRITE, MAP_SHARED, FD_RO, 0);
     check(bad == MAP_FAILED && errno == EACCES, "mmap MAP_SHARED write of the read-only file: EACCES");
     mach_port_t rd = MACH_PORT_NULL, wr = MACH_PORT_NULL;
     error_t err = io_map(getdport(FD_RO), &rd, &wr);
@@ -394,26 +417,58 @@ static void checks(void)
           "pager_flush: pages dropped, a dirty one unwritten (upstream's meaning: Question 1)");
     check(ctl(PTR_CTL_OFFER, 0) == 0 && stats().offer_errno == EOPNOTSUPP, "pager_offer_page: EOPNOTSUPP");
 
-    /* Not a check: what 0033 doesn't stop (findings, Question 3). The
-     * pager capability io_map gives a client is the one mm calls with, and
-     * its requests carry nothing that says mm sent them: a client may send
-     * PG_WRITE itself, through the read-only capability. */
+    /* Only mm may page (0033's amendment of 2026-11-29; step 7's question
+     * 3 found the hole). This client's own PG_READ and PG_WRITE through
+     * either pager capability io_map gives it, read-only and writable:
+     * refused, the translator's page unchanged. And a PG_HELLO it forges,
+     * with a capability to mm badged for its task and with a pager
+     * capability: refused, mm's capability kept (a page mm hasn't read is
+     * served after, and the tests below need the translator's calls to
+     * mm). */
     rd = wr = MACH_PORT_NULL;
-    if (io_map(getdport(FD_RO), &rd, &wr) == 0 && MACH_PORT_VALID(rd)) {
-        for (unsigned w = 0; w < PTR_WORDS; w++) {
-            one_page[w] = 0x4141414141414141ull;
+    err = io_map(getdport(FD_RW), &rd, &wr);
+    check(err == 0 && MACH_PORT_VALID(rd) && MACH_PORT_VALID(wr), "io_map for the client's own requests");
+    if (err == 0 && MACH_PORT_VALID(rd) && MACH_PORT_VALID(wr)) {
+        const mach_port_t caps[2] = {rd, wr};
+        static const char *const which[2] = {"read-only", "writable"};
+        uint64_t r50 = raw_word(50, 7);
+        for (unsigned c = 0; c < 2; c++) {
+            for (unsigned w = 0; w < PTR_WORDS; w++) {
+                one_page[w] = 0x4141414141414141ull + c;
+            }
+            struct j_msg fr = {.r = {MM_PG_REQ(MM_PG_READ), 50, 0}};
+            int er = one_call(caps[c], &fr);
+            for (unsigned w = 0; w < PTR_WORDS; w++) {
+                one_page[w] = 0x4141414141414141ull + c;
+            }
+            struct j_msg fm = {.r = {MM_PG_REQ(MM_PG_WRITE), 50, PTR_SIZE}, .caps = J_WORDS_SET(PTR_WORDS)};
+            int ew = one_call(caps[c], &fm);
+            char what[160];
+            (void)snprintf(what, sizeof what,
+                           "a PG_READ and a PG_WRITE this client sent through the %s capability refused, the "
+                           "file unchanged",
+                           which[c]);
+            check(er == 0 && fr.r[0] == MM_PGR_ERROR && one_page[7] == 0x4141414141414141ull + c && ew == 0 &&
+                      fm.r[0] == MM_PGR_ERROR && raw_word(50, 7) == r50 && r50 == PTR_VAL(50, 7) &&
+                      io_word(50, 7) == PTR_VAL(50, 7),
+                  what);
         }
-        struct j_msg fm = {.r = {MM_PG_REQ(MM_PG_WRITE), 50, PTR_SIZE}, .caps = J_WORDS_SET(PTR_WORDS)};
-        int fe = one_call(rd, &fm);
-        uint64_t got = raw_word(50, 7);
-        char line[220];
-        (void)snprintf(line, sizeof line,
-                       "pagertest: note: a PG_WRITE this client sent through the read-only capability: call %d, "
-                       "answer %llu; the translator's page 50 now %s\n",
-                       fe, (unsigned long long)fm.r[0],
-                       got == 0x4141414141414141ull ? "holds what it wrote (0033 has no check)" : "unchanged");
-        say(line);
+        uint64_t h0 = stats().reads;
+        struct j_msg fh = {.r = {MM_PG_REQ(MM_PG_HELLO)}, .caps = J_CAPS1(PTR_SLOT_MMTASK, J_R_SEND)};
+        int eh = one_call(rd, &fh);
+        struct j_msg fh2 = {.r = {MM_PG_REQ(MM_PG_HELLO)}, .caps = J_CAPS1(wr, J_R_SEND)};
+        int eh2 = one_call(wr, &fh2);
+        check(eh == 0 && fh.r[0] == MM_PGR_ERROR && eh2 == 0 && fh2.r[0] == MM_PGR_ERROR,
+              "a forged PG_HELLO refused (a capability to mm badged for a task; a pager capability)");
+        uint64_t vh = ptr_load(m2 + 90 * PG + 8);
+        check(!PASSED(vh) && vh == PTR_VAL(90, 1) && stats().reads > h0,
+              "mm's own capability to the translator kept: a page it hadn't read served after");
+    }
+    if (MACH_PORT_VALID(rd)) {
         (void)mach_port_deallocate(mach_task_self(), rd);
+    }
+    if (MACH_PORT_VALID(wr)) {
+        (void)mach_port_deallocate(mach_task_self(), wr);
     }
 
     /* A truncation: file_set_size, the translator's pager_joist_set_size. */

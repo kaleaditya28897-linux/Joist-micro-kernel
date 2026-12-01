@@ -373,15 +373,23 @@ done
 # (ext2fs's shape) finishing; a hung pager while the other's files are
 # served, then killed (its client's faults SIGBUS/BUS_OBJERR); a pager
 # killed mid-run (cached pages still served); one dying by itself mid-run.
+# Only mm may page (0033's amendment of 2026-11-29): a client's own
+# PG_READ and PG_WRITE through its pager capability, read-only and
+# writable, refused, the page unchanged; its PG_HELLO with a capability to
+# mm badged for its task refused, mm's own kept.
 # On 1, 2 and 4 CPUs, emulated and on the real CPU, and on the checking
 # kernel.
-run pageroot 1 "page: started, passive ok" "page: pagers started ok" "page: private read ok" \
+run pageroot 1 "page: started, passive ok" "page: pagers started ok" \
+    "page: a client's PG_READ, PG_WRITE and PG_HELLO refused (read-only capability) ok" "page: private read ok" \
+    "page: a client's PG_READ, PG_WRITE and PG_HELLO refused (writable capability) ok" \
     "page: shared write and msync ok" "page: write_lock ok" "page: injected errors, a file's end, PG_SIZE, PG_SYNC and PG_FLUSH ok" \
     "page: eviction under load ok" "page: recursive pager ok" "page: hung pager ok" \
     "page: hung pager killed: its client's faults passed BUS_OBJERR ok" "page: killed pager ok" \
     "page: pager died mid-run ok" "page: all ok" "root task exited with code 0"
 for t in smp2-pageroot smp4-pageroot kvm-smp1-pageroot kvm-smp2-pageroot kvm-smp4-pageroot chk-kvm-smp2-pageroot; do
-    run $t 1 "page: write_lock ok" "page: eviction under load ok" "page: recursive pager ok" "page: hung pager ok" "page: killed pager ok" \
+    run $t 1 "page: a client's PG_READ, PG_WRITE and PG_HELLO refused (read-only capability) ok" \
+        "page: a client's PG_READ, PG_WRITE and PG_HELLO refused (writable capability) ok" \
+        "page: write_lock ok" "page: eviction under load ok" "page: recursive pager ok" "page: hung pager ok" "page: killed pager ok" \
         "page: pager died mid-run ok" "page: all ok" "root task exited with code 0"
 done
 # Phase 4's exit (docs/phase4-plan.md, *Testing*): cowstress, fork trees
@@ -431,13 +439,22 @@ done
 # through the translator, msync, a shared write through the read-only
 # capability refused, past the end BUS_ADRERR, an injected error
 # BUS_OBJERR, pager_sync/return/flush, a truncation, the translator killed
-# mid-run (cached pages served, the rest BUS_OBJERR). 1, 2 and 4 CPUs,
+# mid-run (cached pages served, the rest BUS_OBJERR); read-write mappings,
+# shared and private, of the file opened read-write (Joist's mmap.c); the
+# client's own PG_READ and PG_WRITE through either capability and a forged
+# PG_HELLO refused, the file unchanged (0033's amendment of 2026-11-29). 1, 2 and 4 CPUs,
 # emulated and under KVM, and the checking kernel.
 for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4- chk-kvm-smp2-; do
     run ${cpus}pagertr 1 "pagertr: fsys_getroot read-write and read-only ok" \
         "pagertest: shared writes seen by a second mapping at once ok" \
         "pagertest: after msync the translator has them (pager_write_page) ok" \
         "pagertest: mmap MAP_SHARED write of the read-only file: EACCES ok" \
+        "pagertest: msync: the translator has them ok" \
+        "pagertest: msync of it: nothing reaches the translator ok" \
+        "pagertest: a PG_READ and a PG_WRITE this client sent through the read-only capability refused, the file unchanged ok" \
+        "pagertest: a PG_READ and a PG_WRITE this client sent through the writable capability refused, the file unchanged ok" \
+        "pagertest: a forged PG_HELLO refused (a capability to mm badged for a task; a pager capability) ok" \
+        "pagertest: mm's own capability to the translator kept: a page it hadn't read served after ok" \
         "pagertest: past the file's end: BUS_ADRERR (its last page served) ok" \
         "pagertest: pager_read_page's error: BUS_OBJERR ok" \
         "pagertest: pages past the new end: BUS_ADRERR, though mm had them ok" \

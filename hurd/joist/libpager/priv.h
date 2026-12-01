@@ -18,8 +18,9 @@
 /* Joist's copy (Phase 6 step 7; docs/phase6-plan.md, step 7's design,
    accepted 2026-11-27): libpager on decision 0033's paging protocol.  A
    pager is a libports port whose requests come from mm's helpers (PG_*,
-   demuxer.c); its calls to mm (sync, flush, return, a size) go on the
-   capability mm gave it at PG_HELLO (joist.c).  The asynchronous memory
+   demuxer.c), the page requests on a private badge only mm holds (0033's
+   amendment of 2026-11-29); its calls to mm (sync, flush, return, a size)
+   go on the capability mm gave it at PG_HELLO (joist.c).  The asynchronous memory
    object protocol's state (lock and attribute requests, the control and
    name ports, the init and terminate handshake) is gone with it; what is
    left is the user's info, the attributes (kept, without effect), the
@@ -57,6 +58,11 @@ struct pager
   /* Joist: the capability to mm PG_HELLO brought (MACH_PORT_NULL before:
      nothing is cached, so sync, flush and a size have nothing to do).  */
   mach_port_t mm;
+  /* Joist (0033's amendment of 2026-11-29, "only mm may page"): the
+     private badge PG_HELLO's reply gave mm, an alias of this port
+     (ports_joist_alias) never handed out to anyone else; page requests
+     are served on it alone.  0: none yet.  */
+  uintptr_t mm_badge;
 
   short *pagemap;
   vm_size_t pagemapsize;	/* number of elements in PAGEMAP */
@@ -95,6 +101,13 @@ void _pager_mark_object_error (struct pager *, vm_address_t,
 void _pager_free_structure (struct pager *);
 void _pager_clean (void *arg);
 void _pager_real_dropweak (void *arg);
+
+/* Joist (joist.c): whether NAME is a capability a PG_HELLO may bring (0033's
+   amendment of 2026-11-29): a send capability to mm's own endpoint (its
+   identity, cap_read's, that of this task's capability to mm, MM_SLOT)
+   with a file badge (MM_IS_FILE_BADGE).  A task's capability to mm names
+   the same endpoint, but with its task's badge.  */
+int _pager_joist_is_mm_file (mach_port_t name);
 
 /* Joist (joist.c): a request to mm on P's capability (MM_REQ_PG_*), its
    three arguments; mm's answer (MM_OK, an MM_E_*), or -1 if the call

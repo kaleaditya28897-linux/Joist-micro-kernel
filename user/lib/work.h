@@ -107,13 +107,24 @@ enum { FB_MEDIAN, FB_MIN, FB_P10, FB_P90, FB_MAX, FB_STATS };
 /* The file roles' words (MMC_W). The root sets the first ones. */
 #define FW_CAP_SLOT 20u /* the pager capability, from the root (and a second: + 1) */
 #define FW_NOBODY_SLOT 22u /* (the client's own) an endpoint to sleep on */
+#define FW_MMTASK_SLOT 23u /* FW_FORGE: a capability to mm with this task's badge, SEND | GRANT */
 enum {
     FW_VA = 16, FW_VA2, FW_VA3, FW_PAGES, FW_FPAGE, FW_THREADS, FW_ROUNDS, FW_SID, FW_FILE, FW_PRE,
     FW_WAIT,
+    FW_FORGE,      /* MMC_FREAD, MMC_FSHARED: first, thread 0 sends the pager's requests itself
+                    * (0033's amendment of 2026-11-29: only mm may page): a PG_READ and a
+                    * PG_WRITE of page FW_FORGE_PAGE through its pager capability, a PG_HELLO
+                    * with FW_MMTASK_SLOT's capability and one with its pager capability; each
+                    * must be refused (MM_PGR_ERROR), the page unchanged at the pager; then the
+                    * role, which needs mm's own capability to the pager intact */
     /* Results. */
     FW_OK = 32, FW_BAD, FW_PASSED, FW_DONE, FW_GO, FW_STEP, FW_FIRST_BAD, FW_FIRST_VAL, FW_SYNCS,
+    FW_FORGE_READ, FW_FORGE_WRITE, FW_FORGE_HELLO_TASK, FW_FORGE_HELLO_PAGER, /* the replies' r[0] (or
+                    * 0x100 + the kernel's error) */
+    FW_FORGE_BEFORE, FW_FORGE_AFTER, /* the page's word 3 at the pager, before and after */
     FW_RES = 64 /* ... FW_RES + FW_PAGES */
 };
+#define FW_FORGE_PAGE 2u
 #define FW_MARK 0xee00000000000000ull /* RAX of an access the root resumed past: | the code */
 #define FW_IS_MARK(v) (((v) >> 56) == 0xeeu)
 #define FW_STACK_STEP 0x6000ull /* thread i's stack top: CHILD_LO - i * this (4 pages each) */
@@ -136,6 +147,13 @@ enum {
 #define PGD_RX 16u            /* + thread: where a thread's received capability lands */
 #define PGD_ROBJ 24u          /* + thread: a reply object (a delay, a hang) */
 #define PGD_MMCAP 32u         /* + file: the capability to mm its PG_HELLO brought */
+#define PGD_PTMP 40u          /* + thread: a private capability on its way to mm (PG_HELLO's reply) */
+/* A file's private badge (0033's amendment of 2026-11-29): minted at each
+ * checked PG_HELLO (gen counts them), given to mm alone, the earlier one
+ * forgotten; PG_READ, PG_WRITE, PG_UNLOCK and PG_EVICTED are served on it
+ * only. Apart from the public badges (f + 1, | MM_PAGER_W). */
+#define PGD_PRIV(f, gen) (1ull << 40 | (uint64_t)(gen) << 8 | (uint64_t)((f) + 1u))
+#define PGD_IS_PRIV(b) ((b) >> 40 == 1u)
 #define PGD_REC_VA 0x50000000ull /* recursive mode: its own mapping of PGD_REC_SRC */
 #define PGD_VAL(s, f, p, w) \
     ((uint64_t)((s) + 1u) << 56 | (uint64_t)((f) + 1u) << 48 | (uint64_t)(p) << 16 | (uint64_t)(w))
@@ -158,7 +176,10 @@ enum {
     PGD_CMD_SEQ = 40, PGD_CMD_ACK, PGD_CMD_OP, PGD_CMD_F, PGD_CMD_A, PGD_CMD_B, PGD_CMD_C, PGD_CMD_RES,
     PGD_REC_MAPPED,           /* recursive mode: 1 once its mapping is made, 2 + error if not */
     PGD_N_WREAD,              /* PG_READs answered MM_PGR_WRITABLE */
-    PGD_N_UNLOCK_F            /* ... + PGD_FILES: each file's PG_UNLOCKs */
+    PGD_N_UNLOCK_F,           /* ... + PGD_FILES: each file's PG_UNLOCKs */
+    PGD_N_REFUSED = PGD_N_UNLOCK_F + PGD_FILES, /* page requests refused: not on a file's
+                                                 * private badge (0033's amendment) */
+    PGD_N_HREFUSED            /* PG_HELLOs refused: no capability to mm for a file */
 };
 /* MMC_PASSED's accesses (in MMC_W: where the load and the store that fault
  * are, for the handler to check the pc), and the RAX each is resumed with. */
