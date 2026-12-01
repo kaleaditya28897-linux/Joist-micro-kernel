@@ -202,6 +202,18 @@ served by libpager. Five requests from `mm`, three from the server.
   cached pages stay mapped and served; dirty pages can't be written back
   and are dropped at unmap or eviction, the loss counted. Phase 9's client
   recovery may re-attach a file to a restarted server.
+- **Amended (the owner, 2026-12-01): `mm` reads the deaths with a
+  watcher.** A thread of `mm`'s own, on a context like a helper's, waits
+  on the dead-name notification and brings its bits to the main thread as
+  a message (`MM_REQ_DEATHS`, badge `MM_WATCHER_BADGE`). Until then the main
+  thread read the notification itself, which the kernel allows only while
+  it holds no reply. A death that came while `mm` answered everything at
+  once, or had nothing more to do, waited for a request it couldn't answer
+  at once, and the file's cached pages were kept: 128 pages after the
+  translator bench's teardown. The watcher costs two quota units (its
+  thread and context) and nothing on the fault path. Tested: pageroot's
+  quiet death, a pager killed with only status requests after it; a `mm`
+  that ignores the watcher's bits fails it.
 
 ### Codes (the owner's answer of 2026-11-21)
 

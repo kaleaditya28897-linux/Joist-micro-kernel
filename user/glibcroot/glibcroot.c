@@ -1165,7 +1165,9 @@ static void pager_run(struct worker *k, const struct j_counters *base)
     for (unsigned i = 0; more && i < 1000u; i++) {
         must(j_continue(1000, &more), "continue");
     }
-    expect_mm(0, HOST_POOL_PAGES, "mm didn't forget the translator and its client, or lost pages");
+    /* (A little after: the translator's death reaches mm by its watcher.) */
+    expect_mm_soon(0, HOST_POOL_PAGES, "mm didn't forget the translator and its client, or lost pages", 200u,
+                   5u * J_MS);
     struct j_counters cn;
     must(j_debug_counters(&cn), "debug_counters");
     check(cn.spaces == base->spaces && cn.threads == base->threads, "pagertr: a space or a thread was left");

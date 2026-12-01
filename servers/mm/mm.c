@@ -42,9 +42,13 @@
  * there is. A page's data never goes through this loop: the helper points
  * its IPC buffer at the pool page (call 72) for its PG_READ or PG_WRITE.
  * A server's death comes as a dead-name notice (call 65) on a notification
- * of mm's (a bit a server), read here whenever this thread holds no reply
- * (the kernel's Wait refuses while it does), or as a helper's call ending
- * E_PEER or E_GONE (mmlib's MM_PR_DEAD); either is mm_server_gone. */
+ * of mm's (a bit a server), which the watcher, a thread of mm's own, waits
+ * on and brings to this loop as a message (MM_REQ_DEATHS), or as a
+ * helper's call ending E_PEER or E_GONE (mmlib's MM_PR_DEAD); either is
+ * mm_server_gone. (Until 2026-12-01 this thread read the notification
+ * itself, which it may only while it holds no reply: a death that came
+ * while mm answered at once, or with nothing more to do, waited for a
+ * request mm could not answer at once, its file's cached pages kept.) */
 #include "../../user/lib/joist.h"
 #include "mm_proto.h"
 #include "mmlib.h"
@@ -77,7 +81,7 @@ static uint64_t pending[MM_MAX_TASKS];
 /* ---- files and helpers (0033; Phase 6 step 6) ---- */
 
 _Static_assert(MM_S_REPLY % 128u == 0 && MM_S_REPLY + MM_REPLIES <= MM_S_HELPER &&
-                   MM_S_HELPER + 5u * MM_HELPERS <= MM_S_FILE && MM_S_FILE % 128u == 0 &&
+                   MM_S_HELPER + 5u * MM_HELPERS + 3u <= MM_S_FILE && MM_S_FILE % 128u == 0 &&
                    MM_S_PFILE == MM_S_FILE + 128u && MM_FILES < 128u && MM_HELPERS <= 4u,
                "mm's slots for its files and helpers");
 _Static_assert(MM_SEGV_MAPERR == J_SEGV_MAPERR && MM_SEGV_ACCERR == J_SEGV_ACCERR &&
@@ -88,12 +92,16 @@ _Static_assert(MM_SEGV_MAPERR == J_SEGV_MAPERR && MM_SEGV_ACCERR == J_SEGV_ACCER
 #define H_EP(h)     (MM_S_HELPER + 8u + (h))
 #define H_HELLO(h)  (MM_S_HELPER + 12u + (h))
 #define H_PCAP(h)   (MM_S_HELPER + 16u + (h)) /* the helper's receive slot: a PG_HELLO reply's capability */
+#define W_THREAD    (MM_S_HELPER + 20u) /* the watcher's (MM_WATCHER_BADGE) */
+#define W_SC        (MM_S_HELPER + 21u)
+#define W_EP        (MM_S_HELPER + 22u)
 #define F_PCAP(f)   (MM_S_PFILE + (f))
 #define H_ROBJ(h)   (MM_S_REPLY + MM_WORK + (h))
 #define TOK_ROBJ(t) (MM_S_REPLY + (t) - 1u)
 #define HELPER_STACK 16384u
 
 static uint8_t hstack[MM_HELPERS][HELPER_STACK] __attribute__((aligned(16)));
+static uint8_t wstack[HELPER_STACK] __attribute__((aligned(16)));
 static uint8_t hbuf[MM_HELPERS][J_PAGE] __attribute__((aligned(4096)));
 static uint8_t hbusy[MM_HELPERS];   /* a call handed out, its outcome not yet in */
 static uint8_t hop[MM_HELPERS];     /* ... which call */
@@ -474,6 +482,21 @@ static void helper3(void)
 }
 static void (*const helper_entry[4])(void) = {helper0, helper1, helper2, helper3};
 
+/* The watcher's life (MM_REQ_DEATHS): the dead-name notification waited
+ * on, its bits brought to the main thread, which marks the servers' files
+ * dead while answering. It reads nothing of mm's records. */
+static void watcher(void)
+{
+    for (;;) {
+        uint64_t bits = 0;
+        if (j_wait(MM_S_DEADN, J_FOREVER, &bits) != J_OK || bits == 0) {
+            continue;
+        }
+        struct j_msg m = {.r = {MM_REQ_DEATHS, bits, 0, 0}};
+        (void)j_call(W_EP, &m, J_FOREVER);
+    }
+}
+
 /* Helper h's next call, from mmlib, in a reply to it: 1, or 0 if it has
  * none. A PG_HELLO's capability to mm (a file badge) is minted here; if it
  * can't be (no badge account left), the call fails at once. */
@@ -576,14 +599,10 @@ static int helper_msg(unsigned h, const struct j_msg *in, struct j_msg *out)
     return 0;
 }
 
-/* Dead-name notices come in, each server's files marked dead (needs no
- * reply in hand). */
-static void deaths(void)
+/* Dead-name notices, the bits the watcher brought: each server's files
+ * marked dead. */
+static void deaths(uint64_t bits)
 {
-    uint64_t bits = 0;
-    if (j_wait(MM_S_DEADN, 0, &bits) != J_OK) {
-        return;
-    }
     for (unsigned i = 0; i < SERVERS; i++) {
         if ((bits >> i & 1u) != 0 && srv[i].used) {
             srv[i].used = 0;
@@ -713,8 +732,9 @@ static int pager_msg(uint64_t b, const struct j_msg *in, struct j_msg *out)
 }
 
 /* At MM_REQ_INIT: the leaves, the reply objects, the dead-name
- * notification, and the helpers, each running (it calls in at once and
- * waits there until there is work). */
+ * notification, the helpers, each running (it calls in at once and waits
+ * there until there is work), and the watcher (it waits on the
+ * notification). */
 static uint64_t helpers_start(void)
 {
     if (j_cspace_grow(MM_S_REPLY / 128u) != J_OK || j_cspace_grow(MM_S_REPLY / 128u + 1u) != J_OK ||
@@ -738,6 +758,13 @@ static uint64_t helpers_start(void)
             j_sc_bind(H_SC(h), H_THREAD(h)) != J_OK) {
             return MM_E_NOMEM;
         }
+    }
+    uint64_t wsp = (uint64_t)(uintptr_t)(wstack + HELPER_STACK - 8u);
+    if (j_cap_mint(MM_S_EP, W_EP, J_R_SEND, MM_WATCHER_BADGE) != J_OK ||
+        j_thread_spawn(MM_S_SELF, W_THREAD, (uint64_t)(uintptr_t)watcher, wsp) != J_OK ||
+        j_sc_create(W_SC, MM_FALLBACK_PRIO, MM_HELPER_BUDGET, MM_HELPER_PERIOD) != J_OK ||
+        j_sc_bind(W_SC, W_THREAD) != J_OK) {
+        return MM_E_NOMEM;
     }
     return MM_OK;
 }
@@ -1050,6 +1077,13 @@ static int handle(const struct j_msg *in, struct j_msg *out)
         STAMP(TS_HIN);
         return helper_msg((unsigned)(b - MM_HELPER_BADGE(0)), in, out);
     }
+    if (b == MM_WATCHER_BADGE && ready) {
+        if (r0 == MM_REQ_DEATHS) {
+            deaths(in->r[1]);
+        }
+        out->r[0] = MM_OK;
+        return 1;
+    }
     if (MM_IS_FILE_BADGE(b)) {
         return pager_msg(b, in, out);
     }
@@ -1257,9 +1291,6 @@ void _start(void)
             int now = handle(&m, &out);
             rx_clear(&m);
             if (ready) {
-                if (!now) {
-                    deaths(); /* (no reply in hand: the kernel's Wait allows it) */
-                }
                 dispatch();
             }
             if (now) {
