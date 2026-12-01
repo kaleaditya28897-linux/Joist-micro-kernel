@@ -25,7 +25,7 @@ permanent; a superseded decision keeps its number and gains a
 | 0014 | Mach features outside §6: futexes, yield, queue limits | accepted | Phase 3 (yield), Phase 7 (futexes) |
 | 0015 | Boot protocol: Limine | accepted | Phase 2 |
 | 0016 | Kernel concurrency: one lock, interrupts off, preemption points | accepted | Phase 3 |
-| 0017 | The kernel lock revisited: one lock kept, the timer written outside it | accepted | Phase 3 |
+| 0017 | The kernel lock revisited: one lock kept, the timer written outside it | accepted; amended 2026-12-01 (the timer moved only to a sooner moment) | Phase 3 |
 | 0018 | One CPU woken for each thread, in a fixed order | accepted | Phase 3 |
 | 0019 | The contended line is a worst case, reported, not held to the stability test | accepted | Phase 3 |
 | 0020 | Page-sized mappings: part of a frame, the page tables as the record | accepted | Phase 4 |

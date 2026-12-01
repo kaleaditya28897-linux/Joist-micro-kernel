@@ -197,6 +197,51 @@ static void test_clock(uint64_t ncpus)
     j_puts("\n");
 }
 
+/* 6b. The timer is moved sooner while a thread runs (0017's amendment of
+ * 2026-12-01: the timer only ever moves to a sooner moment, so it must move
+ * to one). A spinner below the root holds the CPU on 10 ms in every 10;
+ * the root sleeps 1 ms at a time. Nothing idles, so only an exit that
+ * moves the timer sooner, to the root's timeout, wakes it on time: a
+ * kernel that kept the later setting would wake it at the spinner's
+ * budget end, up to 10 ms on. The median over SOONER_N sleeps, against a
+ * bound wide enough for an emulator (SOONER_MAX_NS). */
+#define SOONER_N      32u
+#ifndef SOONER_MAX_NS
+#define SOONER_MAX_NS (4u * J_MS)
+#endif
+static void test_sooner(void)
+{
+    struct worker low = worker_new(WORK_SPIN, 0);
+    worker_run(&low, 50, 10 * J_MS, 10 * J_MS);
+    sleep_ns(50 * J_MS); /* the spinner under way (its count moves in steps) */
+    check(low.w->count != 0, "the spinner didn't run while the root slept");
+    uint64_t took[SOONER_N];
+    for (unsigned i = 0; i < SOONER_N; i++) {
+        uint64_t t0, t1, c;
+        j_clock(&t0, &c);
+        sleep_ns(J_MS);
+        j_clock(&t1, &c);
+        took[i] = t1 - t0;
+    }
+    worker_stop(&low);
+    for (unsigned i = 1; i < SOONER_N; i++) { /* (insertion sort: 32 values) */
+        for (unsigned j = i; j > 0 && took[j - 1] > took[j]; j--) {
+            uint64_t x = took[j];
+            took[j] = took[j - 1];
+            took[j - 1] = x;
+        }
+    }
+    uint64_t med = took[SOONER_N / 2];
+    check(took[0] >= J_MS, "a 1 ms sleep read as less");
+    j_puts("sched: sooner: a 1 ms sleep beside a spinner took (median) ");
+    j_putu(med / 1000u);
+    j_puts(" us, at most ");
+    j_putu(took[SOONER_N - 1] / 1000u);
+    j_puts(" us\n");
+    check(med <= SOONER_MAX_NS, "a 1 ms sleep beside a spinner ended late: the timer wasn't moved sooner");
+    j_puts("sched: sooner ok\n");
+}
+
 /* 7. A thread sets its own TLS base (0010; glibc's TLS_INIT_TP on Joist):
  * it reads its own register record, points the TLS base at a block of its
  * memory and writes the record back, which resumes it after the read with
@@ -295,6 +340,7 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     test_budget();
     test_kernel_time();
     test_equals();
+    test_sooner(); /* (before donation, which leaves its workers running) */
     test_donation();
     test_clock(ncpus);
     test_own_tls();

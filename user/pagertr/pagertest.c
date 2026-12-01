@@ -643,13 +643,16 @@ static void bench(void)
     say(line);
 }
 
-/* libpager's own round trip, without mm: this client calling the pager
- * capability (the read-only one io_map gave) as mm's helpers do, PG_READ
- * (a page back in the IPC buffer) and PG_UNLOCK (registers only), from a
- * thread of its own with its own IPC buffer (no glibc call on it: glibc's
- * buffer for the thread is never registered). Step 6's pagerd figures
- * are the same calls on a pager of Joist's own. */
-static uint64_t raw_obj, raw_rt[N], raw_un[N];
+/* libpager's own round trip, without mm, as far as a client can make one
+ * since only mm may page (0033's amendment of 2026-11-29): this client
+ * calling the pager capability (the read-only one io_map gave) with
+ * PG_UNLOCK, registers only, from a thread of its own with its own IPC
+ * buffer (no glibc call on it: glibc's buffer for the thread is never
+ * registered), every one refused (MM_PGR_ERROR: not mm's badge). That is
+ * glibc's server loop, libports and libpager's demuxer up to its badge
+ * check, and back. (Until 2026-12-01 a PG_READ with a page and a
+ * PG_UNLOCK answered; step 6's pagerd figures are its own calls.) */
+static uint64_t raw_obj, raw_un[N];
 static volatile int raw_done;
 static uint64_t raw_buf[PTR_WORDS] __attribute__((aligned(PG)));
 static void *raw_thread(void *arg)
@@ -657,19 +660,11 @@ static void *raw_thread(void *arg)
     (void)arg;
     (void)j_ipc_buffer(raw_buf);
     for (unsigned i = 0; i < N; i++) {
-        struct j_msg m = {.r = {MM_PG_REQ(MM_PG_READ), 1u + i % 200u}};
+        struct j_msg m = {.r = {MM_PG_REQ(MM_PG_UNLOCK), 1u + i % 200u}};
         uint64_t t0 = rdtsc_now();
         uint64_t e = j_call(raw_obj, &m, 10000u * J_MS);
-        raw_rt[i] = rdtsc_now() - t0;
-        if (e != J_OK || m.r[0] != MM_PGR_OK || J_WORDS(m.caps) != PTR_WORDS ||
-            raw_buf[3] != PTR_VAL(1u + i % 200u, 3)) {
-            raw_rt[i] = ~0ull;
-        }
-        m = (struct j_msg){.r = {MM_PG_REQ(MM_PG_UNLOCK), 1u + i % 200u}};
-        t0 = rdtsc_now();
-        e = j_call(raw_obj, &m, 10000u * J_MS);
         raw_un[i] = rdtsc_now() - t0;
-        if (e != J_OK || m.r[0] != MM_PGR_OK) {
+        if (e != J_OK || m.r[0] != MM_PGR_ERROR) {
             raw_un[i] = ~0ull;
         }
     }
@@ -693,12 +688,14 @@ static void bench_raw(void)
     }
     unsigned bad = 0;
     for (unsigned i = 0; i < N; i++) {
-        bad += raw_rt[i] == ~0ull || raw_un[i] == ~0ull;
+        bad += raw_un[i] == ~0ull;
     }
-    check(bad == 0, "bench: every direct PG_READ and PG_UNLOCK answered right");
-    report("libpager's round trip, PG_READ with a page (no mm)", raw_rt, N);
-    report("libpager's round trip, PG_UNLOCK (registers only)", raw_un, N);
+    check(bad == 0, "bench: every direct PG_UNLOCK refused");
+    report("libpager's round trip, PG_UNLOCK refused (registers only)", raw_un, N);
     (void)mach_port_deallocate(mach_task_self(), rd);
+    if (MACH_PORT_VALID(wr)) {
+        (void)mach_port_deallocate(mach_task_self(), wr);
+    }
 }
 
 /* Faults right after a flush, its PG_EVICTED notices still queued: the

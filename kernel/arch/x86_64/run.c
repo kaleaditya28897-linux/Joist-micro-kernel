@@ -198,9 +198,10 @@ static void cpu_sync(struct cpu *c);
 #define RUN_LOCK_MCS 0
 #endif
 /* The one-shot timer, which is this CPU's own and whose write leaves a
- * virtual machine (about 6 300 cycles on the P53), is written after the
- * lock is let go on the way out; the moment is still chosen under it
- * (decision 0017; 0 builds the old order, for comparison). Why that is
+ * virtual machine (about 6 300 cycles on the P53; about 34 000 under KVM
+ * in KVM, Phase 6), is written after the lock is let go on the way out;
+ * the moment is still chosen under it (decision 0017; 0 builds the old
+ * order, for comparison). Why that is
  * safe: only this CPU reads or writes its timer and `armed_for`; it runs
  * with interrupts off until the return to user mode, so an interrupt or a
  * request from another CPU that comes meanwhile waits, and is then an
@@ -210,7 +211,51 @@ static void cpu_sync(struct cpu *c);
 #ifndef RUN_LOCK_TIMER_OUT
 #define RUN_LOCK_TIMER_OUT 1
 #endif
+/* The timer moved only to a sooner moment (0017's amendment of
+ * 2026-12-01; enter()). 0 builds the old rule: written whenever the moment
+ * changes. */
+#ifndef RUN_LAZY_TIMER
+#define RUN_LAZY_TIMER 1
+#endif
 #define RUN_LS_SYSCALL 99u
+
+#ifdef RUN_TRACE
+/* The kernel's trace (Phase 6: it found the stall between mm's helper and
+ * a glibc server, 0017's amendment of 2026-12-01): every kernel entry and
+ * exit, idle's sleeps and the interrupts that end them, and every timer
+ * write, stamped with the TSC, into a ring of RUN_TRACE_N records printed
+ * over the serial line when the root task exits; tools/phase6/trace.py
+ * reads it. Off unless built with -DRUN_TRACE; nothing else changes. */
+#ifndef RUN_TRACE_N
+#define RUN_TRACE_N (1u << 18)
+#endif
+enum { TR_ENTRY = 1, TR_EXIT, TR_IDLE, TR_WAKE, TR_IRQ, TR_TIMER };
+struct tr_rec {
+    uint64_t tsc;
+    uint32_t kind_cpu; /* kind << 8 | cpu */
+    uint32_t t;        /* thread, or JOIST_MAX_THREADS */
+    uint64_t a, b;
+};
+static struct tr_rec tr_ring[RUN_TRACE_N];
+static uint64_t tr_n;
+static inline uint64_t tr_tsc(void)
+{
+    uint32_t lo;
+    uint32_t hi;
+    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi));
+    return (uint64_t)hi << 32 | lo;
+}
+/* Under the lock, or with interrupts off on a sleeping CPU: an atomic
+ * index, so records from two CPUs never share a place. */
+static void tr(uint32_t kind, uint32_t cpu, uint32_t t, uint64_t a, uint64_t b)
+{
+    uint64_t i = __atomic_fetch_add(&tr_n, 1u, __ATOMIC_RELAXED) % RUN_TRACE_N;
+    tr_ring[i] = (struct tr_rec){tr_tsc(), kind << 8 | cpu, t, a, b};
+}
+#define TR(kind, cpu, t, a, b) tr((kind), (cpu), (t), (a), (b))
+#else
+#define TR(kind, cpu, t, a, b) ((void)0)
+#endif
 
 #ifdef RUN_LOCK_STATS
 #define LS_WIDTH   8u    /* TSC counts a bucket */
@@ -1371,7 +1416,9 @@ static uint32_t idle(struct cpu *c)
         c->armed_for = 0;
         LS_KIND(c, LS_IDLE);
         unlock();
+        TR(TR_IDLE, c->id, JOIST_MAX_THREADS, 0, next == JOIST_FOREVER ? UINT64_MAX : next - K.now);
         __asm__ volatile("sti; hlt; cli" : : : "memory");
+        TR(TR_WAKE, c->id, JOIST_MAX_THREADS, 0, 0);
         lock(c);
         c->poked = 0;
     }
@@ -1396,6 +1443,7 @@ static void sweep_pending(void)
 /* Set this CPU's one-shot timer for `next` (JOIST_FOREVER: off). */
 static void arm_timer(struct cpu *c, uint64_t next)
 {
+    TR(TR_TIMER, c->id, c->cur, 0, next == JOIST_FOREVER ? UINT64_MAX : next);
 #ifdef RUN_LOCK_STATS
     uint64_t ls_t0 = ls_tsc();
 #endif
@@ -1413,6 +1461,72 @@ static void arm_timer(struct cpu *c, uint64_t next)
 
 /* Run thread t: its pending call's outputs, its space, its TLS base, and a
  * frame from its record, entered with iretq. */
+#ifdef RUN_TRACE
+static void tr_hex(uint64_t v)
+{
+    static const char d[] = "0123456789abcdef";
+    char b[17];
+    int n = 0;
+    do {
+        b[n++] = d[v & 15u];
+        v >>= 4;
+    } while (v != 0);
+    char o[18];
+    int k = 0;
+    while (n > 0) {
+        o[k++] = b[--n];
+    }
+    o[k] = '\0';
+    kputs(o);
+}
+/* The ring, oldest first: "TR tsc kind cpu thread a b" in hex, then each
+ * live thread's space, state and the priority it runs at. */
+static void tr_dump(void)
+{
+    uint64_t n = tr_n;
+    uint64_t from = n > RUN_TRACE_N ? n - RUN_TRACE_N : 0;
+    kputs("joist: trace begins (");
+    kputu(n - from);
+    kputs(" records of ");
+    kputu(n);
+    kputs(")\n");
+    for (uint64_t i = from; i < n; i++) {
+        const struct tr_rec *r = &tr_ring[i % RUN_TRACE_N];
+        kputs("TR ");
+        tr_hex(r->tsc);
+        kputs(" ");
+        tr_hex(r->kind_cpu >> 8);
+        kputs(" ");
+        tr_hex(r->kind_cpu & 0xffu);
+        kputs(" ");
+        tr_hex(r->t);
+        kputs(" ");
+        tr_hex(r->a);
+        kputs(" ");
+        tr_hex(r->b);
+        kputs("\n");
+    }
+    for (uint32_t t = 0; t < JOIST_MAX_THREADS; t++) {
+        const struct joist_thread_rec *r = &K.th[t];
+        if (r->state == JOIST_T_FREE) {
+            continue;
+        }
+        kputs("TT ");
+        kputu(t);
+        kputs(" space ");
+        kputu(r->cs);
+        kputs(" state ");
+        kputu(r->state);
+        kputs(" prio ");
+        kputu(r->run_sc != 0 ? K.obj[r->run_sc - 1u].prio : 0);
+        kputs(" pc ");
+        tr_hex(r->regs.pc);
+        kputs("\n");
+    }
+    kputs("joist: trace ends\n");
+}
+#endif
+
 static __attribute__((noreturn)) void enter(struct cpu *c, uint32_t t, int handed)
 {
     abi_complete(&env, t);
@@ -1425,12 +1539,21 @@ static __attribute__((noreturn)) void enter(struct cpu *c, uint32_t t, int hande
      * vouched that the next event is no earlier than the one it is set
      * for. At worst it fires early, and the next exit sets it right.) */
     uint64_t next = handed ? c->armed_for : LS_TIME(c, LS_NEXT, joist_sched_next_event(&K, t));
-    /* Only when the moment changes: a budget's end stays where it is from
-     * call to call while one context runs (as through a call to a server on
-     * donated time), and a timer write is the dearest thing on this path.
-     * Written here, under the lock, only in the old order; normally after
-     * the unlock, below (RUN_LOCK_TIMER_OUT). */
-    int rearm = next != c->armed_for;
+    /* Only when the moment comes sooner (0017's amendment of 2026-12-01),
+     * or once the timer has fired or idle has used it (armed_for 0): a
+     * timer write is the dearest thing on this path (about 34 000 cycles
+     * under KVM in KVM, Phase 6), and a moment that moves later keeps the
+     * earlier arming. That arming then fires early, which costs one entry
+     * that finds nothing due and sets it right; the direct switch's
+     * promise (the next event no earlier than the timer) still holds,
+     * since the timer is never later than the next event. Without it,
+     * every switch between threads on two contexts (mm's helper and a
+     * glibc server's thread, each on its own) moved the moment to the
+     * running context's budget end and back, a write each way. (0 builds
+     * the old rule, a write at every change, for comparison.) Written
+     * here, under the lock, only in the old order; normally after the
+     * unlock, below (RUN_LOCK_TIMER_OUT). */
+    int rearm = RUN_LAZY_TIMER ? c->armed_for == 0 || next < c->armed_for : next != c->armed_for;
     if (!RUN_LOCK_TIMER_OUT && rearm) {
         arm_timer(c, next);
     }
@@ -1534,6 +1657,8 @@ static __attribute__((noreturn)) void enter(struct cpu *c, uint32_t t, int hande
     /* Out of the kernel: said while the lock is still held (hk_off_cpu
      * relies on that), then the lock goes, and nothing shared is touched
      * after it. */
+    TR(TR_EXIT, c->id, t, (uint64_t)handed | (uint64_t)rearm << 1 | (uint64_t)K.th[t].cs << 8,
+       next == JOIST_FOREVER ? UINT64_MAX : next - K.now);
     __atomic_store_n(&c->in_kernel, 0, __ATOMIC_RELEASE);
     LS_KIND(c, handed ? LS_FAST : LS_SLOW);
     unlock();
@@ -1655,6 +1780,8 @@ void run_user_trap(struct trap_frame *tf)
     lock(c);
     c->poked = 0;
     uint32_t t = c->cur; /* JOIST_MAX_THREADS: taken off this CPU meanwhile (hk_off_cpu) */
+    TR(TR_ENTRY, c->id, t, tf->vector,
+       tf->vector == SYSCALL_VECTOR ? tf->rax | tf->rdi << 16 : tf->vector < 32u ? tf->rip : 0);
     /* Time first: the core's clock, and what the thread that ran used. */
     clock_now();
     if (tf->vector == APIC_TIMER_VECTOR) {
@@ -1696,6 +1823,9 @@ void run_user_trap(struct trap_frame *tf)
             joist_sched_hold(&K);
             int outcome = LS_TIME(c, LS_SYS, abi_syscall(&env, t));
             if (env.finished) {
+#ifdef RUN_TRACE
+                tr_dump();
+#endif
                 kputs("joist: root task exited with code ");
                 kputu(env.exit_code);
                 kputs(" (timer ticks so far: ");
@@ -1776,6 +1906,7 @@ void run_kernel_irq(uint64_t vector)
     if (vector == APIC_TIMER_VECTOR) {
         apic_timer_interrupt();
         c->armed_for = 0;
+        TR(TR_IRQ, c->id, JOIST_MAX_THREADS, vector, 0);
         __atomic_store_n(&c->timer_hit, 1, __ATOMIC_RELEASE);
     } else {
         apic_eoi();
