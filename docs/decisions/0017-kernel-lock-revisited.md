@@ -1,7 +1,8 @@
 # 0017 — The kernel lock revisited: one lock kept, the timer written outside it
 
 Date: 2026-10-15
-Status: **accepted** (2026-10-15).
+Status: **accepted** (2026-10-15); amended 2026-12-01 (the timer moved
+only to a sooner moment).
 Revisits: 0016 (its "measured, then revisited" clause), at the owner's
 request after Phase 3 step 9's measurements.
 Covers: §5.1 (bounded WCET), §5.6 (SMP), 0003 (lock order), Phase 3
@@ -148,6 +149,39 @@ needs cross-cluster IPC and capability semantics that do not exist yet.
   "choose again" request, ends in a kernel entry that recomputes the
   moment under the lock, so nothing is lost. Every self-test and the
   checking kernels must pass with it.
+- **Amended (the owner, 2026-12-01, from Phase 6): the timer is moved
+  only to a sooner moment.** At an exit the one-shot timer is written only
+  if the next event is sooner than the moment it is set for, or if it has
+  fired or idle has used it since (`armed_for` 0). A next event that moves
+  later keeps the earlier setting. The timer then fires early, and that
+  entry finds nothing due and sets it right. `RUN_LAZY_TIMER=0` builds the
+  old rule (a write whenever the moment changes), for comparison.
+  - *Why:* a timer write leaves a virtual machine, and under KVM in KVM
+    (Joist on joist-dev2) one costs about 34 000 cycles (median 33 876),
+    not the 6 300 measured in Phase 3. A glibc server's threads run on
+    contexts of their own, so every switch between `mm`'s helper and such
+    a thread moved the next event to the running context's budget end and
+    back: five writes a page-in from libpager's test translator, 183 000
+    of its 275 000 cycles. Found with the kernel's trace (`RUN_TRACE`;
+    `tools/phase6/trace.py`; `docs/phase6-data/stall/`).
+  - *Measured* (KVM in KVM, one CPU, the same bench and kernel but for
+    this rule): a fault from the translator 275 454 -> 65 746 cycles, a
+    write fault answered by `PG_UNLOCK` 218 145 -> 22 130; timer writes
+    over the bench 10 819 -> 414; timer interrupts while a thread ran
+    33 -> 71.
+  - *Why it is safe:* the timer is never later than the next event, which
+    is all anything relies on. The direct switch keeps the setting on the
+    promise that the next event is no sooner than it, which still holds.
+    An early interrupt is an ordinary kernel entry that recomputes
+    everything under the lock (`timer_fired` moves the clock only to the
+    moment the timer was set for, which has come). Each CPU still sets its
+    own timer for the next event anywhere. Checked by every self-test and
+    the checking kernels. `sched` gains a test of its own: the root sleeps
+    1 ms at a time while a spinner below it holds the CPU, so only a timer
+    moved sooner wakes it on time. A kernel that never moves the timer
+    sooner fails it, its sleeps taking 10 072 us (the median of 32), and
+    passes every other `sched` test: the budgets are still enforced,
+    because each firing sets the timer for the true next event.
 - **The CR3 write** moves out only after the shootdown's reading of
   `cur_space` has been reworked and the gain measured. That is not part
   of Phase 3.

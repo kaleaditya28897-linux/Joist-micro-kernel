@@ -815,7 +815,7 @@ static void bench(void)
     client_done(&c, "the bench failed");
     static const char *const kind[FB_KINDS] = {
         "read fault, cached file page", "read fault, page from the pager", "demand-zero write fault",
-        "mm request round trip (MM_REQ_ID)", "pager round trip with a page (PG_READ)",
+        "mm request round trip (MM_REQ_ID)", "pager round trip, PG_READ refused",
         "pager round trip, no page (PEEK)"};
     for (unsigned k = 0; k < FB_KINDS; k++) {
         unsigned at = FW_RES + FB_STATS * k;

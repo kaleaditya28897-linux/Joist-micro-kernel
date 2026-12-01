@@ -1205,3 +1205,40 @@ the choices inside them are the implementation's, so *(changeable)*.
     capability stronger than any task holds; a reply that can't be
     delivered keeping its reference until the next `PG_HELLO`, as
     upstream does:* accepted as built.
+
+### Step 7's question 4: the stall between `mm`'s helper and a glibc server (2026-12-01)
+
+- **Found** with a trace built into the kernel (`-DRUN_TRACE`, off by
+  default: a TSC-stamped ring of every kernel entry and exit, idle's
+  sleeps and every timer write, printed when the root exits;
+  `tools/phase6/trace.py` reads it). The time went to writes of the
+  one-shot timer: each leaves the virtual machine, about 34 000 cycles
+  under KVM in KVM (`run.c` had said 6 300). Every slow page-in from the
+  translator made five: 183 000 of its cycles. The translator's glibc
+  threads each run on a scheduling context of their own, and so does
+  `mm`'s helper. Every switch between them moved the next event (the
+  running context's budget end) and so the timer. `pagerd`'s threads run
+  on their caller's context, so they never moved it.
+- **Removed** by 0017's amendment (the owner, 2026-12-01): the timer is
+  moved only to a sooner moment, or once it has fired. A later moment
+  keeps the earlier setting, which fires early and is set right.
+  `RUN_LAZY_TIMER=0` builds the old rule. Traced, one CPU: a fault from
+  the translator 275 454 -> 65 746 cycles, each hop about 124 000 ->
+  22 000, a write fault answered by `PG_UNLOCK` 218 266 -> 22 130; timer
+  writes in the bench 10 819 -> 414, early timer interrupts 33 -> 71.
+  `docs/phase6-data/stall/measurements.txt`. The benches, both rules
+  alternating (5 boots on one CPU, 3 on two): a fault from the
+  translator 282 082 -> 60 426 on one CPU, 454 310 -> 353 530 on two
+  (the rest there is step 6's question 5); `pagerd` unchanged.
+- **Tested:** `sched` gains `test_sooner` (1 ms sleeps beside a spinner
+  below the root). A kernel that never moves the timer sooner fails it
+  (its sleeps 10 072 us) and passes every other `sched` test.
+- **The benches repaired:** since only `mm` may page, both benches'
+  direct `PG_READ`s (and the translator's `PG_UNLOCK`) were refused and
+  both benches failed (`make check` runs neither, so it went unseen).
+  Their direct round trips are now the refused ones: for the translator a
+  `PG_UNLOCK` through glibc's server loop, libports and libpager's
+  demuxer up to its badge check; for `pagerd` a `PG_READ` up to its own.
+- **Seen on the way, not changed:** `schedroot`'s `test_donation` leaves
+  its workers running, so a test after it must not need the CPU below
+  priority 60 (`test_sooner` runs before it).

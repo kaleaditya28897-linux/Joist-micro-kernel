@@ -1,0 +1,159 @@
+Phase 6: the stall between mm's helper and a glibc server, found and removed (2026-12-01)
+=====================================================================================
+
+The question (step 7's question 4, docs/phase6-plan.md): a fault from
+libpager's test translator cost 275 454 cycles against pagerd's 18 534,
+about 100 000 cycles more on each hop between mm's helper and the
+translator's thread than the parts explained.
+
+Where: joist-dev2 (the build VM on the P53, an i7-9850H; Joist under KVM
+inside it, so KVM in KVM), one CPU, the TSC at 2 596 MHz. Not bare-metal
+figures.
+
+How: a trace built into the kernel (kernel/arch/x86_64/run.c, -DRUN_TRACE,
+off by default): every kernel entry (the thread, the system call or the
+vector), every exit (direct switch or scheduler, whether the timer was
+moved, the next event), idle's sleeps and wakes, and every timer write,
+stamped with the TSC into a ring of 2^18 records, printed when the root
+task exits. Read with tools/phase6/trace.py. One traced boot of the
+translator's bench (selftest kvm-smp1-pagertr-bench, the step 7 follow-up's
+binaries), then the same with the change below.
+
+What it showed
+--------------
+- The kernel's own work on each hop is short: system calls take a median
+  of 200-2 000 cycles. The time went to timer writes.
+- A write of the one-shot timer (the LAPIC's initial count) leaves the
+  virtual machine. Under KVM in KVM it costs, over 10 819 writes in the
+  run: p10 28 886, median 33 876, p90 45 424 cycles. (run.c had said
+  about 6 300: KVM on the P53, Phase 3.)
+- Every slow page-in (1 177 of the client's 3 031 faults, all of them
+  from the translator) made exactly five timer writes: 183 170 cycles on
+  average.
+- Why five: the translator's threads are glibc threads, each on a
+  scheduling context of its own (priority 100, 10 ms in 10), and mm's
+  helper is on its own (priority 200, 2 ms in 10). The kernel set the
+  timer for the next event, which while a thread runs is its context's
+  budget end. Every switch between the two contexts moved that moment
+  (about 1 ms on, then about 5 ms on, and back), and every move was a
+  write: mm's main thread waiting for its helper, mm answering the parked
+  helper, the helper's call to the translator's thread, its answer, and
+  mm's answer to the client. pagerd's threads run on their caller's
+  context, so the moment never moved and the timer was never written:
+  that is why pagerd's faults never stalled.
+
+  The entries before the 10 819 writes (the thread then resumed):
+     3416  mm's main thread: wait           -> itself
+     1710  mm's main thread: recv           -> the helper
+     1210  mm's main thread: recv           -> the client
+      889  a translator thread: reply_recv  -> the helper (two threads alike)
+      888  the helper: call                 -> a translator thread (two alike)
+      483  mm's main thread: recv           -> another translator thread
+
+The change (0017's amendment of 2026-12-01)
+-------------------------------------------
+The timer is moved only to a sooner moment, or once it has fired or idle
+has used it. A moment that moves later keeps the earlier setting, which
+fires early: that entry finds nothing due and sets it right.
+RUN_LAZY_TIMER=0 builds the old rule.
+
+The same bench, traced, with the change (one boot each; the client's page
+faults, cycles):
+                                                     old rule      the change
+  timer writes in the run                              10 819             414
+  timer interrupts while a thread ran                      33              71
+  page faults over 200 000 cycles                       1 177              27
+  timer writes a fault, on average                       2.04            0.04
+  a fault to resume: p10 / median / p90       6 826 / 10 496 / 265 694    5 220 / 8 166 / 72 618
+  a fault from the translator (bench, median)         275 454 (step 7)  65 746
+  its start to pager_read_page's                      123 996          21 766
+  pager_read_page's end to the fault's                129 990          24 304
+  a write fault answered by PG_UNLOCK                 218 266          22 130
+  mmap + first touch, page from the translator        307 732 (step 7)  87 754
+
+The early interrupts this costs: 38 more in the run (71 against 33).
+
+A kernel that never moves the timer sooner (the change's mutant) passes
+every sched test but the new one (user/schedroot, test_sooner: 1 ms sleeps
+beside a spinner below the root): its sleeps took 10 072 us (median of 32;
+at most 10 112 us).
+
+The benches, both rules (2026-12-01)
+------------------------------------
+The translator's bench (kvm-smp1/2-pagertr-bench) and step 6's pageroot
+bench, built with each rule from the same tree and binaries (the lazy rule:
+this change; the old: RUN_LAZY_TIMER=0), alternating boots: 5 on one CPU,
+3 on two. No trace in these kernels. The direct round trips are the
+refused ones now (only mm may page): libpager's up to its demuxer's badge
+check, pagerd's up to its own. Each boot's medians and the spread are in
+bench-summary.txt beside this file.
+
+the translator (pagertest), 1 CPU: median of the boots' medians, cycles
+                                                                            old rule  the change
+  libpager's round trip, PG_UNLOCK refused (registers only)                     2892        2942
+  a fault's start to pager_read_page's (mm, its helper, libports, libpager     20754       20420
+  inside pager_read_page                                                       17716       17278
+  pager_read_page's end to the fault's (libpager's copy and free, the repl     23274       22116
+  a write fault on a cached page, its PG_UNLOCK from the translator           222008       19774
+  a fault from the translator right after a flush (notices queued)            283240       59816
+  the same, the notices drained first                                         288576       59738
+  the same, 2 ms apart                                                        321624      145926
+  a fault from the translator through libpager                                282082       60426
+  a fault on a page mm has (second mapping)                                    10226        5936
+  mmap + first touch + munmap, page from the translator                       314700       79782
+  io_read of 4 KiB, page from the translator                                  326760       82318
+  mmap + first touch + munmap, page mm has                                     30824       24274
+  io_read of 4 KiB, page mm has                                                26918       25384
+  anonymous page: mmap + first touch + munmap                                  14482       14414
+
+the translator (pagertest), 2 CPUs: median of the boots' medians, cycles
+                                                                            old rule  the change
+  libpager's round trip, PG_UNLOCK refused (registers only)                     3242        3228
+  a fault's start to pager_read_page's (mm, its helper, libports, libpager    242340      188170
+  inside pager_read_page                                                       27240       26060
+  pager_read_page's end to the fault's (libpager's copy and free, the repl    176858      142984
+  a write fault on a cached page, its PG_UNLOCK from the translator           370142      298936
+  a fault from the translator right after a flush (notices queued)            453156      371868
+  the same, the notices drained first                                         454946      369816
+  the same, 2 ms apart                                                        542478      315468
+  a fault from the translator through libpager                                454310      353530
+  a fault on a page mm has (second mapping)                                    38198       23116
+  mmap + first touch + munmap, page from the translator                       717092      559748
+  io_read of 4 KiB, page from the translator                                  676168      417326
+  mmap + first touch + munmap, page mm has                                    154106      156788
+  io_read of 4 KiB, page mm has                                               160498      156396
+  anonymous page: mmap + first touch + munmap                                  15232       15174
+
+pagerd (pageroot), 1 CPU: median of the boots' medians, cycles
+                                                                            old rule  the change
+  read fault, cached file page                                                  3610        3624
+  read fault, page from the pager                                              18620       18914
+  demand-zero write fault                                                       6978        6992
+  mm request round trip (MM_REQ_ID)                                             1448        1450
+  pager round trip, PG_READ refused                                             1786        1782
+  pager round trip, no page (PEEK)                                              1828        1826
+
+pagerd (pageroot), 2 CPUs: median of the boots' medians, cycles
+                                                                            old rule  the change
+  read fault, cached file page                                                  3836        3832
+  read fault, page from the pager                                             268390      255152
+  demand-zero write fault                                                       7160        7200
+  mm request round trip (MM_REQ_ID)                                             1542        1542
+  pager round trip, PG_READ refused                                             1970        1962
+  pager round trip, no page (PEEK)                                              2030        2008
+
+Reading it:
+- One CPU: every path through the translator lost its stall. A fault from
+  it 282 082 -> 60 426, 4.7 times; the write fault answered by PG_UNLOCK
+  222 008 -> 19 774; a page by mmap or io_read about 4 times; a fault on
+  a page mm has 10 226 -> 5 936. (The old rule's hops, 20 754 and
+  23 274, are medians of medians: as in step 7 the stall comes and goes
+  by boot, and in three of these five it was missing from that test.)
+  What is left, 60 426 against pagerd's 18 914: libpager's own work
+  (pager_read_page 17 278, its buffer an mmap and a first touch) and the
+  glibc threads' scheduling, which still goes through the scheduler (a
+  timed receive is never handed over directly).
+- Two CPUs: less (a fault from the translator 454 310 -> 353 530). The
+  rest is step 6's question 5, a woken thread landing on the other,
+  halted vCPU, measured on bare metal at the exit.
+- pagerd: unchanged under either rule, as it never moved the timer.

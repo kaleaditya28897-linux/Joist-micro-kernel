@@ -218,9 +218,10 @@ run ubsan-pingpong 1 "ping: 1000 round trips ok" "root task exited with code 0"
 # Phase 3 step 5: the scheduler, seen from user mode (user/schedroot): fixed
 # priorities and preemption on waking, a budget enforced per period (in user
 # mode and in system calls), equals taking turns, a passive server working on
-# its client's budget.
+# its client's budget; and (0017's amendment of 2026-12-01) a short sleep
+# beside a spinner ending on time, which needs the timer moved sooner.
 run sched 1 "sched: priorities ok" "sched: budget ok" "sched: kernel time ok" "sched: equals ok" \
-    "sched: donation ok" "sched: clock ok" "sched: own tls ok" "sched: fpu ok" "sched: all ok" "root task exited with code 0"
+    "sched: sooner ok" "sched: donation ok" "sched: clock ok" "sched: own tls ok" "sched: fpu ok" "sched: all ok" "root task exited with code 0"
 run ubsan-sched 1 "sched: all ok" "root task exited with code 0"
 # Phase 3 step 6: fault IPC and thread control, seen from user mode
 # (user/faultroot): a fault is a message to the handler, who reads and writes

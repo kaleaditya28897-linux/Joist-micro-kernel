@@ -1537,11 +1537,14 @@ static uint64_t fw_bench(struct work *w)
     }
     fb_put(w, FB_MMRT);
     for (uint64_t i = 0; i < FB_N; i++) {
+        /* Refused since only mm may page (0033's amendment of 2026-11-29):
+         * the round trip up to pagerd's badge check, registers only.
+         * (Until 2026-12-01 a PG_READ with a page answered.) */
         struct j_msg m = {.r = {MM_PG_REQ(MM_PG_READ), i, 0, 0}};
         uint64_t t0 = work_tsc();
         uint64_t e = j_call(FW_CAP_SLOT + 1u, &m, J_FOREVER);
         fb_s[i] = work_tsc() - t0;
-        bad += e != J_OK || m.r[0] != MM_PGR_OK || J_WORDS(m.caps) != J_MSG_WORDS;
+        bad += e != J_OK || m.r[0] != MM_PGR_ERROR;
     }
     fb_put(w, FB_PGRT);
     for (uint64_t i = 0; i < FB_N; i++) {
