@@ -225,9 +225,9 @@ phase and gives it its own exit criterion so that an overrun shows.
 
 ## Accepted (2026-12-02)
 
-The owner accepted the plan with every choice as proposed. Next: 0010's
-amendment (the TLS base by `set_tls_base`) and a new decision for the stub
-servers and their replacement in Phase 8, each for the owner's acceptance
-before any code.
+The owner accepted the plan with every choice as proposed. The same day,
+before any code: 0010's amendment (choice 5's call, named
+`thread_set_tls`, system call 90) and 0034 (the stub servers of choices
+2, 6 and 8), both accepted as written.
 
 ## Progress
