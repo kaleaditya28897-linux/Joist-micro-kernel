@@ -18,7 +18,7 @@ permanent; a superseded decision keeps its number and gains a
 | 0007 | External memory objects → page-fault IPC | accepted | Phase 6 |
 | 0008 | `vm_*` → memory manager RPCs | accepted | Phase 4 |
 | 0009 | Exception ports → fault IPC | accepted; revised 2026-10-30 by 0027 (the pager first, for page faults) | Phase 3 |
-| 0010 | Thread state and control capabilities | accepted | — |
+| 0010 | Thread state and control capabilities | accepted; amended 2026-12-02 (the TLS base by `thread_set_tls`) | Phase 7 (TLS base) |
 | 0011 | `fork` / VM inheritance → task create + COW clone | accepted | Phase 4 |
 | 0012 | Device interface → IRQ/IO/MMIO/DMA capabilities | accepted | Phase 10 |
 | 0013 | Privileged ports → boot-time delegation | accepted | Phase 2 |
@@ -42,6 +42,7 @@ permanent; a superseded decision keeps its number and gains a
 | 0031 | Reused Hurd code runs on glibc from Phase 5: the port starts early | accepted 2026-10-30 | Phases 5 and 7 |
 | 0032 | Bulk data crosses by a kernel copy through the caller's windows, not by moving pages | accepted 2026-11-14 (amends 0006's move-grant) | Phase 5 step 10 |
 | 0033 | The paging protocol: `mm` and the servers that back files | accepted 2026-11-21 (`cap_read` returns an endpoint's identity); amended 2026-11-29 (only `mm` may page) and 2026-12-01 (deaths read by a watcher) | Phase 6 steps 5-8 |
+| 0034 | Phase 7's stub servers: `proc`, `exec` and a filesystem on the Hurd's interfaces | accepted 2026-12-02 | Phase 7 (replaced in Phase 8) |
 
 **All entries were accepted on 2026-10-01** by the project owner, at the close
 of Phase 0 (`docs/phase0-exit.md`). The recommendations taken were: 0002 on

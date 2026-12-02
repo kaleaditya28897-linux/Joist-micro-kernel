@@ -143,6 +143,47 @@ Accepted, including the 2026-10-01 amendments. One choice inside it stays
 open and must be settled before Phase 7: how the TLS base is set (a separate
 `set_tls_base` call, or `FSGSBASE` with no kernel call).
 
+## Amendment, 2026-12-02: the TLS base by `thread_set_tls` (accepted by the owner, 2026-12-02)
+
+Settles the choice the acceptance left open, as `docs/phase7-plan.md`
+choice 5 (the owner, 2026-12-02).
+
+**Today** (Phase 5) a thread sets its own TLS base with
+`thread_read_regs` and `thread_write_regs` of its own record: two kernel
+calls, the whole 20-word record copied each way, and a flag in memory to
+tell the write's return (at the read's pc) from the read's. It works, but
+it is on glibc's hot path (7 821 writes in the testbed's build) and its
+control flow is a trap for anyone who reads it.
+
+**Decision:** a call `thread_set_tls` (system call 90): a thread slot with
+CONTROL and a base. It sets the thread's TLS base and nothing else: no
+other register, no resume, no change to whether the thread runs. The
+base must be a user address (the rule every exit to user mode already
+checks for the record's TLS base), else `E_RANGE` and nothing changes.
+For the caller's own thread it is in effect when the call returns; for
+another, the next time it runs, on whichever CPU (the kernel loads
+`FS_BASE` from the thread's record on every switch, as now). The record's
+TLS base stays in `thread_read_regs`/`thread_write_regs`, so `fork`,
+signals and a debugger see and set it as before.
+
+**Not `FSGSBASE`.** It would need no kernel call, but it lets user code
+set `FS` and `GS` bases directly, and the kernel's entry paths (`swapgs`)
+then run with a user-controlled `GS` base in the window before `swapgs`:
+a known class of mistakes (and of speculative-execution bugs) for a gain
+no figure has asked for. Revisit with a measurement.
+
+**Verification:** the model first (the call, its errors, its effect on
+the abstract state: only the TLS base changes), unit and property tests,
+mutations (the user-address check, the CONTROL check, a set that touches
+another register), a CBMC
+operation; then the kernel, `user/schedroot`'s "own tls" rewritten to
+use it (and kept for the old way, since `thread_write_regs` still allows
+it), glibc's `tls.h` on it.
+
+**Priority check:** Reliability (no user-controlled kernel base register;
+one small checked call instead of a read-modify-write of the whole
+record) over Performance (a kernel entry per set, measured later).
+
 ## Priority check
 
 Respects the order. Dropping Mach's multiple state flavours costs Reuse (glibc
