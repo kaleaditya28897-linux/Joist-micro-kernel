@@ -17,6 +17,7 @@
 #   JOBS: runs at once (default 4); CPUS: each machine's (default 1).
 #   GT_UEXTRA: more flags for the user programs (-DMM_REPORT_REFUSED);
 #   GT_MMFLAGS: mm's sizes in place of the ones below.
+#   GT_KSIZES: the kernel's sizes (KSIZES) in place of the ones below.
 #   GT_KEXTRA: more flags for the kernel (-DAPIC_CLOCK_STOP_NS=...: its
 #   TSC clock stops there, as under KVM in KVM).
 #   GT_SPECS: glibc-tests-spec.py's OUT: a test with SPECS/SUBDIR/TEST.args
@@ -48,6 +49,12 @@ first=$(find "$TESTS" -mindepth 2 -type f ! -name '*.log' | head -1)
 # own tables over its pool.
 # The program's stack 3 MiB (glibcroot's default is 128 KiB): some of
 # glibc's tests have megabytes on it (test-memset, tst-widetext).
+# The kernel's objects 2 560, not the build's 2 048 (the owner, 2026-12-02):
+# Phase 6's mm takes about 210 more (its helpers' reply objects, threads and
+# contexts, the watcher), and 14 of glibc's tests then stopped for want of
+# objects (the root's frame_split, a region's page, pthread_create) where
+# Phase 5's passed or failed on their own (docs/phase6-data/exit-glibc-tests/;
+# 2 304 put all 14 back). GT_KSIZES: other sizes.
 b=build/glibc-tests
 # Afresh: make doesn't see flags change.
 rm -rf "$K/$b" "$K/../user/build/glibc-tests"
@@ -55,6 +62,7 @@ rm -rf "$K/$b" "$K/../user/build/glibc-tests"
     UEXTRA="-DGT_POOL_PAGES=16384u -DGT_MM_TABLES=80u -DGT_STACK_PAGES=768u ${GT_UEXTRA:-}" \
     MMFLAGS="${GT_MMFLAGS:--DMM_MAX_TASKS=4u -DMM_TASK_PAGES=16384u -DMM_PAGES=16384u}" \
     KEXTRA="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=20480u ${GT_KEXTRA:-}" \
+    KSIZES="${GT_KSIZES:--DJOIST_MAX_OBJECTS=2560u -DJOIST_MAX_CSPACES=64u -DJOIST_MAX_THREADS=128u -DJOIST_MAX_LEAVES=256u -DJOIST_MAX_REGIONS=128u}" \
     USER_BUILD=build/glibc-tests GLIBCTEST="$first" GLIBC_CONSOLE="$CONSOLE" $b/joist.iso > "$OUT/build.log" 2>&1) ||
     { echo "build failed: $OUT/build.log"; exit 1; }
 LIMINE_DIR=${LIMINE_DIR:-/usr/share/limine}

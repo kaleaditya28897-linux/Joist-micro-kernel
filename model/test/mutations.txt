@@ -484,6 +484,8 @@ mmf-public-capability-after-hello @@ ../servers/mm/mmlib.c @@     return m->file
 mmf-hello-without-private-capability-accepted @@ ../servers/mm/mmlib.c @@     if (st == MM_PR_OK && res->pcap == 0) { @@     if (0) {
 mmf-private-capability-kept-with-the-file-gone @@ ../servers/mm/mmlib.c @@         (void)m->k.del(m->k.ctx, m->file[f].pslot); @@         (void)0;
 mmf-sync-ignores-a-flushs-write-back @@ ../servers/mm/mmlib.c @@             if (!flush && (g->state == MM_PS_FLUSH_WRITING || (g->state == MM_PS_FLUSHING && g->dirty))) { @@             if (0) {
+mmf-flush-ignores-a-failed-eviction-write @@ ../servers/mm/mmlib.c @@                 flush_failed(m, hp.job.file, g->fpage, w); @@                 (void)flush_failed;
+mmf-cache-hit-keeps-its-age @@ ../servers/mm/mmlib.c @@         m->pg[c].age = ++m->clock; @@         (void)c;
 # The owner's answers of 2026-11-24 (Phase 6): a queue kind out of range is
 # a violation; call sequences are 64 bits, and cutting one to 32 anywhere
 # lets a stale reply answer a later call or loses a real one.
