@@ -1,0 +1,32 @@
+               phase5     exit
+FAIL             1003     1000
+NO-STATUS          57       75
+PASS             1938     1930
+TIMEOUT            21       14
+UNSUPPORTED        41       41
+total            3060     3060
+
+changed (kind):
+htl/tst-cancel28                                   TIMEOUT        NO-STATUS
+htl/tst-rwlock-tryrdlock-stall                     PASS           NO-STATUS
+htl/tst-rwlock-trywrlock-stall                     PASS           NO-STATUS
+htl/tst-thrd-detach                                TIMEOUT        NO-STATUS
+malloc/tst-interpose-nothread                      FAIL 1         NO-STATUS
+malloc/tst-interpose-static-nothread               FAIL 1         NO-STATUS
+malloc/tst-interpose-static-thread                 FAIL 1         NO-STATUS
+malloc/tst-interpose-thread                        FAIL 1         NO-STATUS
+math/test-double-fromfp                            PASS           NO-STATUS
+math/test-double-fromfpx                           PASS           NO-STATUS
+math/test-float128-fma                             TIMEOUT        FAIL 1
+math/test-float32x-fromfp                          PASS           NO-STATUS
+math/test-float32x-fromfpx                         PASS           NO-STATUS
+math/test-float64-fromfp                           PASS           NO-STATUS
+math/test-float64-fromfpx                          PASS           NO-STATUS
+resolv/tst-resolv-res_init-multi                   PASS           FAIL 1
+rt/tst-timer                                       TIMEOUT        NO-STATUS
+rt/tst-timer4                                      TIMEOUT        NO-STATUS
+stdlib/tst-strtod-round                            FAIL 1         NO-STATUS
+string/test-strncmp-nonarray                       TIMEOUT        PASS
+time/tst-clock_nanosleep                           TIMEOUT        NO-STATUS
+
+same kind, other detail:

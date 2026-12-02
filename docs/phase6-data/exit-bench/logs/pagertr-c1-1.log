@@ -1,0 +1,71 @@
+limine: Loading executable `boot():/boot/joist.elf`...
+limine: Loading module `boot():/boot/hello.elf`...
+limine: Loading module `boot():/boot/mm.elf`...
+limine: Loading module `boot():/boot/glibctest.elf`...
+limine: Loading module `boot():/boot/pagertest.elf`...
+
+joist: boot
+joist: gdt, tss, idt loaded
+joist: memory: 249 MiB usable in 6 ranges, 27 map entries
+joist: kernel at 0xffffffff80000000 (physical 0x000000000fce8000), direct map at 0xffff800000000000
+joist: frames: 63966 free of 65265 covered (249 MiB)
+joist: page tables: the kernel's own, loaded (63702 frames free after)
+joist: timer: 20 ticks at 100 Hz, 625183 LAPIC counts per tick
+joist: clock: the TSC, not said to be invariant: deadlines kept by the timer's interrupts
+joist: modules: 4
+joist: cpus: 1 found, bsp lapic id 0
+joist: address spaces: PCID in use
+joist: cpus in use: 1
+joist: root task: 32 MiB of memory, 3 module(s); entering it at 0x0000000000400c20
+glibcroot: started, passive ok
+glibcroot: started
+hello: fsys_startup ok
+pagertr: fsys_getroot read-write and read-only ok
+pagertr: the client started
+pagertest: the exception handler's thread ok
+pagertest: bench: the direct calls' thread ok
+pagertest: bench: every direct PG_UNLOCK refused ok
+pagertest: bench libpager's round trip, PG_UNLOCK refused (registers only): median 3584, p10 3566, p90 3764, least 3554, most 99378 (n 512)
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench a fault's start to pager_read_page's (mm, its helper, libports, libpager): median 24098, p10 23920, p90 24926, least 23714, most 35004 (n 64)
+pagertest: bench inside pager_read_page: median 20654, p10 20444, p90 22782, least 20208, most 219570 (n 64)
+pagertest: bench pager_read_page's end to the fault's (libpager's copy and free, the reply, the helper, mm): median 25650, p10 25254, p90 43756, least 25066, most 186084 (n 64)
+pagertest: bench: a PG_UNLOCK for each first write ok
+pagertest: bench a write fault on a cached page, its PG_UNLOCK from the translator: median 22396, p10 22158, p90 40358, least 22036, most 231540 (n 64)
+pagertest: bench a fault from the translator right after a flush (notices queued): median 70536, p10 70090, p90 89006, least 69524, most 287042 (n 64)
+pagertest: bench the same, the notices drained first: median 68920, p10 68488, p90 86302, least 68132, most 231702 (n 64)
+pagertest: bench the same, 2 ms apart: median 152818, p10 104116, p90 157842, least 101550, most 220664 (n 64)
+pagertest: bench: two shared mappings ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench: flushed ok
+pagertest: bench a fault from the translator through libpager: median 71078, p10 70444, p90 88728, least 69806, most 348190 (n 512)
+pagertest: bench a fault on a page mm has (second mapping): median 7140, p10 7036, p90 7360, least 6914, most 23932 (n 512)
+pagertest: bench mmap + first touch + munmap, page from the translator: median 94328, p10 93580, p90 112468, least 90616, most 366112 (n 512)
+pagertest: bench io_read of 4 KiB, page from the translator: median 97038, p10 96222, p90 115372, least 93644, most 373568 (n 512)
+pagertest: bench mmap + first touch + munmap, page mm has: median 29058, p10 28660, p90 42900, least 27864, most 281746 (n 512)
+pagertest: bench io_read of 4 KiB, page mm has: median 30476, p10 30068, p90 48008, least 29432, most 213258 (n 512)
+pagertest: bench anonymous page: mmap + first touch + munmap: median 17176, p10 17070, p90 17622, least 16968, most 200302 (n 512)
+pagertest: bench inside pager_read_page, mean of 512 reads: all 21708, its buffer's mmap 7167, filling it (a first touch) 14440
+pagertest: bench PG_EVICTED notices after the 16 flushes: 0
+pagertest: all ok
+pagertr: the client's exit status 0, code 0
+glibcroot: all ok
+joist: root task exited with code 0 (timer ticks so far: 326)
+joist: finish code 0

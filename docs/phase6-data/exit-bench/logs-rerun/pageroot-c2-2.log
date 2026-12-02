@@ -1,0 +1,30 @@
+limine: Loading executable `boot():/boot/joist.elf`...
+limine: Loading module `boot():/boot/hello.elf`...
+limine: Loading module `boot():/boot/mm.elf`...
+limine: Loading module `boot():/boot/pagerd.elf`...
+limine: Loading module `boot():/boot/mmclient.elf`...
+
+joist: boot
+joist: gdt, tss, idt loaded
+joist: memory: 251 MiB usable in 6 ranges, 27 map entries
+joist: kernel at 0xffffffff80000000 (physical 0x000000000fce8000), direct map at 0xffff800000000000
+joist: frames: 64380 free of 65246 covered (251 MiB)
+joist: page tables: the kernel's own, loaded (64117 frames free after)
+joist: timer: 20 ticks at 100 Hz, 624922 LAPIC counts per tick
+joist: clock: the TSC, not said to be invariant: deadlines kept by the timer's interrupts
+joist: modules: 4
+joist: cpus: 2 found, bsp lapic id 0
+joist: address spaces: PCID in use
+joist: cpus in use: 2 (one kernel lock, decision 0016)
+joist: root task: 8 MiB of memory, 3 module(s); entering it at 0x0000000000400000
+page: started, passive ok
+pagebench: tsc 2590939 kHz, cpus 2
+pagebench: read fault, cached file page: median 3904, min 3808, p10 3832, p90 4056, max 44700 cycles
+pagebench: read fault, page from the pager: median 248144, min 19466, p10 19982, p90 305918, max 19856578 cycles
+pagebench: demand-zero write fault: median 7342, min 7262, p10 7280, p90 19690, max 42654 cycles
+pagebench: mm request round trip (MM_REQ_ID): median 1614, min 1604, p10 1610, p90 1620, max 3292 cycles
+pagebench: pager round trip, PG_READ refused: median 2014, min 1996, p10 2002, p90 2368, max 349478 cycles
+pagebench: pager round trip, no page (PEEK): median 2058, min 2042, p10 2046, p90 2084, max 3038 cycles
+pagebench: done
+joist: root task exited with code 0 (timer ticks so far: 296)
+joist: finish code 0
