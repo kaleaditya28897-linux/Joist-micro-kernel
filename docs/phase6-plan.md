@@ -1267,6 +1267,43 @@ the choices inside them are the implementation's, so *(changeable)*.
   ignores the watcher's bits fails it (192 of 256 pages free, no death
   after 200 waits). The translator bench ends "glibcroot: all ok".
 
+### Step 9: the exit run (2026-12-01, by a P53 hand-off, `/srv/joist/handoff/p6-exit`)
+
+The exit run on c660763's files, and the record, `docs/phase6-exit.md`
+(accepted by the owner, 2026-12-02).
+
+- **The run:** the host suites, `make -C kernel check`, the stress run, libports'
+  test, the benches and glibc's own tests on joist-dev2; `make -C model cbmc` on pve1's
+  container 100; the Joist programs built on the P53. Every file the same in
+  all three places.
+- **New:** `tools/phase6/exit-stress.sh`, after Phase 4's `tools/exit-run.sh`:
+  `pageroot` and `pagertr` booted N times on 1, 2 and 4 CPUs under KVM and
+  N_CHK on the checking kernel, and `mm`'s refinement test with M seeds
+  (M_SLOW under msan and tsan). The counts chosen: N = 50, N_CHK = 20, M =
+  10 000, M_SLOW = 1 000 *(for the owner to confirm)*.
+- **Passed:** model check (363 tests in each of six builds), model mutate 449 of 449,
+  kernel test 61, kernel mutate 64 of 64, glibc/test check and mutate 51 of 51, the
+  mig-test's three parts, `kernel check` (117 selftests, 35 artifacts reproducible),
+  every stress boot (340 of 340), libports' test 21 of 21, the benches.
+- **Failed: `mm`'s refinement test at 10 000 seeds** (9 seeds; it runs 48 in
+  `make check`). It has failed at 10 000 since step 5, unseen. Two faults in
+  `mmlib`: a `pager_return` (`MM_REQ_PG_FLUSH`) answered done while a page it
+  waited on, whose write-back failed, stays dirty and unwritten; and a fault
+  answered RESUME whose page `mm_fault_at`'s own eviction pass took before the
+  thread ran. Fixed with the owner's answers (below, e4a3175).
+- **glibc's own tests** (`phase6-data/exit-glibc-tests/`): 1 930 PASS, 41 UNSUPPORTED,
+  1 000 FAIL, 14 TIMEOUT, 75 NO-STATUS of 3 060. 21 changed from Phase 5. Fourteen
+  are the glibc-test kernel's 2 048 objects, which `mm`'s helpers now crowd (with
+  2 304 they come back; now 2 560, below); five are 0027's routing (a thread's fault with no handler
+  now ends its task, where the program used to wait out its time); two are
+  timeouts.
+- **The benches** (`phase6-data/exit-bench/`): one CPU as the stall's; on two, a
+  fault from the translator 483 816 cycles against the stall's 353 530 (bisected
+  below). The exit run's own bench shared the P53 with the hand-off's jobs
+  and was repeated quiet.
+- **Found:** `mm`'s `MM_REPORT_REFUSED` build didn't compile (a shadowed variable; fixed below).
+- **CBMC:** `make -C model cbmc`, all 30 operations verified (container 100, 23 h 28 min).
+
 ### The exit run's findings, fixed before the exit (2026-12-02)
 
 The exit run (`/srv/joist/handoff/p6-exit`, a P53 hand-off) passed every

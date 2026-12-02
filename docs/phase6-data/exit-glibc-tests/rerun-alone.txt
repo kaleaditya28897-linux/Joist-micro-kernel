@@ -1,0 +1,21 @@
+htl/tst-cancel28 NO-STATUS
+htl/tst-rwlock-tryrdlock-stall NO-STATUS
+htl/tst-rwlock-trywrlock-stall NO-STATUS
+htl/tst-thrd-detach NO-STATUS
+malloc/tst-interpose-nothread NO-STATUS
+malloc/tst-interpose-static-nothread NO-STATUS
+malloc/tst-interpose-static-thread NO-STATUS
+malloc/tst-interpose-thread NO-STATUS
+math/test-double-fromfp NO-STATUS
+math/test-double-fromfpx NO-STATUS
+math/test-float128-fma FAIL 1
+math/test-float32x-fromfp NO-STATUS
+math/test-float32x-fromfpx NO-STATUS
+math/test-float64-fromfp NO-STATUS
+math/test-float64-fromfpx NO-STATUS
+resolv/tst-resolv-res_init-multi FAIL 1
+rt/tst-timer NO-STATUS
+rt/tst-timer4 NO-STATUS
+stdlib/tst-strtod-round NO-STATUS
+string/test-strncmp-nonarray PASS
+time/tst-clock_nanosleep NO-STATUS

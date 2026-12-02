@@ -1,0 +1,102 @@
+The translator (pagertest bench), 1 CPU(s), 5 boots. Per boot: median (cycles).
+                                                                                  1        2        3        4        5
+  libpager's round trip, PG_UNLOCK refused (registers only)                    2882     2890     2896     2880     2890
+  a fault's start to pager_read_page's (mm, its helper, libports, libpager    20266    20798    20382    20140    20124
+  inside pager_read_page                                                      17308    17810    17414    17340    17272
+  pager_read_page's end to the fault's (libpager's copy and free, the repl    21638    22220    21744    21590    21454
+  a write fault on a cached page, its PG_UNLOCK from the translator           18774    19248    18914    18854    18742
+  a fault from the translator right after a flush (notices queued)            57806    57888    57918    58150    57334
+  the same, the notices drained first                                         64956    59648    58220    59230    59070
+  the same, 2 ms apart                                                       140744   145890   151218   135506   140030
+  a fault from the translator through libpager                                59800    59044    59044    59402    58712
+  a fault on a page mm has (second mapping)                                    5996     5960     5930     5942     5902
+  mmap + first touch + munmap, page from the translator                       78106    77912    78264    78636    77780
+  io_read of 4 KiB, page from the translator                                  80382    80206    80490    81004    80062
+  mmap + first touch + munmap, page mm has                                    23974    23908    23956    24112    23880
+  io_read of 4 KiB, page mm has                                               25140    24958    25032    25180    24854
+  anonymous page: mmap + first touch + munmap                                 14440    14214    14206    14474    14194
+  Over the boots: median of the medians [lowest, highest]; fastest sample; median p10 / p90; slowest sample.
+  libpager's round trip, PG_UNLOCK refused (registers only)                    2890 [2880, 2896]  fastest 2854  p10 2874  p90 3038  slowest 154948
+  a fault's start to pager_read_page's (mm, its helper, libports, libpager    20266 [20124, 20798]  fastest 19816  p10 20154  p90 20876  slowest 152950
+  inside pager_read_page                                                      17340 [17272, 17810]  fastest 16878  p10 17184  p90 18030  slowest 88800
+  pager_read_page's end to the fault's (libpager's copy and free, the repl    21638 [21454, 22220]  fastest 21038  p10 21332  p90 35786  slowest 209586
+  a write fault on a cached page, its PG_UNLOCK from the translator           18854 [18742, 19248]  fastest 18470  p10 18656  p90 23684  slowest 202388
+  a fault from the translator right after a flush (notices queued)            57888 [57334, 58150]  fastest 56596  p10 57546  p90 72888  slowest 318284
+  the same, the notices drained first                                         59230 [58220, 64956]  fastest 57370  p10 58794  p90 74260  slowest 234570
+  the same, 2 ms apart                                                       140744 [135506, 151218]  fastest 83120  p10 106064  p90 182744  slowest 408390
+  a fault from the translator through libpager                                59044 [58712, 59800]  fastest 56972  p10 58220  p90 76026  slowest 377712
+  a fault on a page mm has (second mapping)                                    5942 [5902, 5996]  fastest 5694  p10 5832  p90 6178  slowest 80974
+  mmap + first touch + munmap, page from the translator                       78106 [77780, 78636]  fastest 75572  p10 76914  p90 127432  slowest 509092
+  io_read of 4 KiB, page from the translator                                  80382 [80062, 81004]  fastest 77714  p10 79168  p90 104314  slowest 586880
+  mmap + first touch + munmap, page mm has                                    23956 [23880, 24112]  fastest 23070  p10 23614  p90 38686  slowest 365222
+  io_read of 4 KiB, page mm has                                               25032 [24854, 25180]  fastest 24058  p10 24680  p90 39806  slowest 276776
+  anonymous page: mmap + first touch + munmap                                 14214 [14194, 14474]  fastest 14014  p10 14128  p90 15290  slowest 356086
+  Inside pager_read_page (means over each boot's 512 reads; median over the boots): all 18929, its buffer's mmap 6618, filling it 12355
+
+Step 6's pagerd (pageroot bench), the same boots' sessions, 1 CPU(s), 5 boots. Per boot: median (cycles).
+                                                                                  1        2        3        4        5
+  read fault, cached file page                                                 3622     3706     3604     3590     3610
+  read fault, page from the pager                                             17956    18468    17930    17866    17788
+  demand-zero write fault                                                      6984     7112     6988     6984     6986
+  mm request round trip (MM_REQ_ID)                                            1494     1508     1496     1476     1494
+  pager round trip, PG_READ refused                                            1790     1828     1792     1792     1788
+  pager round trip, no page (PEEK)                                             1830     1872     1836     1828     1832
+  Over the boots: median of the medians [lowest, highest]; fastest sample; median p10 / p90; slowest sample.
+  read fault, cached file page                                                 3610 [3590, 3706]  fastest 3504  p10 3550  p90 3662  slowest 59186
+  read fault, page from the pager                                             17930 [17788, 18468]  fastest 17192  p10 17484  p90 31768  slowest 208544
+  demand-zero write fault                                                      6986 [6984, 7112]  fastest 6910  p10 6944  p90 19534  slowest 28256
+  mm request round trip (MM_REQ_ID)                                            1494 [1476, 1508]  fastest 1470  p10 1490  p90 1498  slowest 2176
+  pager round trip, PG_READ refused                                            1792 [1788, 1828]  fastest 1762  p10 1774  p90 1822  slowest 47888
+  pager round trip, no page (PEEK)                                             1832 [1828, 1872]  fastest 1804  p10 1820  p90 1858  slowest 49548
+
+The translator (pagertest bench), 2 CPU(s), 3 boots. Per boot: median (cycles).
+                                                                                  1        2        3
+  libpager's round trip, PG_UNLOCK refused (registers only)                    3250     3176     3184
+  a fault's start to pager_read_page's (mm, its helper, libports, libpager   152050   153050   149350
+  inside pager_read_page                                                      56242    42258    54318
+  pager_read_page's end to the fault's (libpager's copy and free, the repl   290946   161016   165748
+  a write fault on a cached page, its PG_UNLOCK from the translator          312674   312480   307340
+  a fault from the translator right after a flush (notices queued)           505252   497062   494860
+  the same, the notices drained first                                        497678   487326   494144
+  the same, 2 ms apart                                                       312268   401976   398606
+  a fault from the translator through libpager                               485322   483816   479290
+  a fault on a page mm has (second mapping)                                   23932    23702    23790
+  mmap + first touch + munmap, page from the translator                      658356   655940   653312
+  io_read of 4 KiB, page from the translator                                 542700   539132   539642
+  mmap + first touch + munmap, page mm has                                   158370   157630   156268
+  io_read of 4 KiB, page mm has                                               39026    61488    47922
+  anonymous page: mmap + first touch + munmap                                 15284    15204    15258
+  Over the boots: median of the medians [lowest, highest]; fastest sample; median p10 / p90; slowest sample.
+  libpager's round trip, PG_UNLOCK refused (registers only)                    3184 [3176, 3250]  fastest 3130  p10 3160  p90 3368  slowest 254408
+  a fault's start to pager_read_page's (mm, its helper, libports, libpager   152050 [149350, 153050]  fastest 21936  p10 28284  p90 170538  slowest 16551038
+  inside pager_read_page                                                      54318 [42258, 56242]  fastest 18450  p10 29738  p90 62186  slowest 317902
+  pager_read_page's end to the fault's (libpager's copy and free, the repl   165748 [161016, 290946]  fastest 23656  p10 142572  p90 307374  slowest 17131178
+  a write fault on a cached page, its PG_UNLOCK from the translator          312480 [307340, 312674]  fastest 176652  p10 287406  p90 410764  slowest 20354124
+  a fault from the translator right after a flush (notices queued)           497062 [494860, 505252]  fastest 65930  p10 302160  p90 623894  slowest 17037180
+  the same, the notices drained first                                        494144 [487326, 497678]  fastest 62866  p10 233618  p90 633766  slowest 17202862
+  the same, 2 ms apart                                                       398606 [312268, 401976]  fastest 197320  p10 259258  p90 593142  slowest 7774186
+  a fault from the translator through libpager                               483816 [479290, 485322]  fastest 63012  p10 249020  p90 546576  slowest 17955276
+  a fault on a page mm has (second mapping)                                   23790 [23702, 23932]  fastest 6350  p10 10286  p90 27388  slowest 17002802
+  mmap + first touch + munmap, page from the translator                      655940 [653312, 658356]  fastest 86970  p10 555428  p90 785748  slowest 13874702
+  io_read of 4 KiB, page from the translator                                 539642 [539132, 542700]  fastest 99718  p10 395720  p90 676678  slowest 14441350
+  mmap + first touch + munmap, page mm has                                   157630 [156268, 158370]  fastest 30948  p10 148978  p90 196604  slowest 517076
+  io_read of 4 KiB, page mm has                                               47922 [39026, 61488]  fastest 27882  p10 31306  p90 175882  slowest 556252
+  anonymous page: mmap + first touch + munmap                                 15258 [15204, 15284]  fastest 14772  p10 14894  p90 15448  slowest 389944
+  Inside pager_read_page (means over each boot's 512 reads; median over the boots): all 52003, its buffer's mmap 34491, filling it 17380
+
+Step 6's pagerd (pageroot bench), the same boots' sessions, 2 CPU(s), 3 boots. Per boot: median (cycles).
+                                                                                  1        2        3
+  read fault, cached file page                                                 3814     3904     3804
+  read fault, page from the pager                                            250842   248144   247226
+  demand-zero write fault                                                      7174     7342     7158
+  mm request round trip (MM_REQ_ID)                                            1582     1614     1580
+  pager round trip, PG_READ refused                                            1962     2014     1968
+  pager round trip, no page (PEEK)                                             2018     2058     2014
+  Over the boots: median of the medians [lowest, highest]; fastest sample; median p10 / p90; slowest sample.
+  read fault, cached file page                                                 3814 [3804, 3904]  fastest 3706  p10 3738  p90 3864  slowest 44700
+  read fault, page from the pager                                            248144 [247226, 250842]  fastest 18878  p10 23066  p90 358462  slowest 19877420
+  demand-zero write fault                                                      7174 [7158, 7342]  fastest 7072  p10 7100  p90 21214  slowest 430568
+  mm request round trip (MM_REQ_ID)                                            1582 [1580, 1614]  fastest 1572  p10 1578  p90 1586  slowest 3292
+  pager round trip, PG_READ refused                                            1968 [1962, 2014]  fastest 1944  p10 1958  p90 2028  slowest 349478
+  pager round trip, no page (PEEK)                                             2018 [2014, 2058]  fastest 1990  p10 2002  p90 2084  slowest 58334
+

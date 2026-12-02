@@ -1,0 +1,16 @@
+htl/tst-cancel28 NO-STATUS
+htl/tst-rwlock-tryrdlock-stall PASS
+htl/tst-rwlock-trywrlock-stall PASS
+malloc/tst-interpose-nothread FAIL 1
+malloc/tst-interpose-static-nothread FAIL 1
+malloc/tst-interpose-static-thread FAIL 1
+malloc/tst-interpose-thread FAIL 1
+math/test-double-fromfp PASS
+math/test-double-fromfpx PASS
+math/test-float128-fma FAIL 1
+math/test-float32x-fromfp PASS
+math/test-float32x-fromfpx PASS
+math/test-float64-fromfp PASS
+math/test-float64-fromfpx PASS
+resolv/tst-resolv-res_init-multi PASS
+stdlib/tst-strtod-round FAIL 1
