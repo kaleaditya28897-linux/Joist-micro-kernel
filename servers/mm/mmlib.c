@@ -1861,6 +1861,11 @@ static int file_fault(struct mm *m, uint32_t t, int ri, uint64_t va, unsigned ac
             *code = MM_BUS_ADRERR;
             return FC_PASS;
         }
+        /* The newest now, as a page just read in: the eviction pass this
+         * fault ends with (mm_fault_at) can't take it before its thread
+         * has used it (MM_FRESH; found by the exit's 10 000 seeds,
+         * 2026-12-02: the page evicted, the thread faulting again). */
+        m->pg[c].age = ++m->clock;
         if (!write) {
             return FC_RESUME;
         }
@@ -2508,6 +2513,18 @@ static void serve_waiting(struct mm *m, uint32_t f, uint64_t fp)
     }
 }
 
+/* Every PG_FLUSH of file f waiting on its page fp, but `own` (the write's
+ * own entry, failed already), marked failed: it answers MM_E_PAGER. */
+static void flush_failed(struct mm *m, uint32_t f, uint64_t fp, const struct mm_work *own)
+{
+    for (uint32_t i = 0; i < MM_WORK; i++) {
+        struct mm_work *x = &m->work[i];
+        if (x != own && x->kind == MM_WK_PGFLUSH && x->file == f && fp >= x->page && fp - x->page < x->n) {
+            x->failed = 1;
+        }
+    }
+}
+
 void mm_helper_done(struct mm *m, unsigned h, const struct mm_jobres *res)
 {
     if (h >= MM_HELPERS || !m->helper[h].busy) {
@@ -2607,6 +2624,14 @@ void mm_helper_done(struct mm *m, unsigned h, const struct mm_jobres *res)
             m->wb_errors += st == MM_PR_ERROR;
             if (w != NULL) {
                 w->failed = 1;
+            }
+            if (flushing) {
+                /* Another's write (an eviction's, or a sync's) a flush waited on
+                 * (mm_pg_flush made it FLUSH_WRITING): the page is CACHED again,
+                 * which the flush would pass over as tried, so the flush fails
+                 * with it (found by the exit's 10 000 seeds, 2026-12-02: a
+                 * pager_return answered done with a page unwritten). */
+                flush_failed(m, hp.job.file, g->fpage, w);
             }
         } else {
             g->wberr = 0;

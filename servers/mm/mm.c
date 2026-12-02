@@ -1173,9 +1173,9 @@ static int handle(const struct j_msg *in, struct j_msg *out)
                 unsigned used = 0;
                 int at = -1;
                 for (unsigned i = 0; i < MM_REGIONS; i++) {
-                    const struct mm_region *r = &tk->reg[i];
-                    used += r->n != 0;
-                    if (r->n != 0 && page >= r->va && page - r->va < r->n && at < 0) {
+                    const struct mm_region *rg = &tk->reg[i];
+                    used += rg->n != 0;
+                    if (rg->n != 0 && page >= rg->va && page - rg->va < rg->n && at < 0) {
                         at = (int)i;
                     }
                 }

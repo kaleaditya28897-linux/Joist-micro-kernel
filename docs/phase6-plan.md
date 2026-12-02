@@ -1266,3 +1266,53 @@ the choices inside them are the implementation's, so *(changeable)*.
   counted and the 64 pages freed before the first wait. A `mm` that
   ignores the watcher's bits fails it (192 of 256 pages free, no death
   after 200 waits). The translator bench ends "glibcroot: all ok".
+
+### The exit run's findings, fixed before the exit (2026-12-02)
+
+The exit run (`/srv/joist/handoff/p6-exit`, a P53 hand-off) passed every
+suite but one: `mm`'s refinement test with 10 000 seeds (the exit's stress
+run, `tools/phase6/exit-stress.sh`) failed in every build, at 9 seeds, for
+two faults in `mmlib`, both there since step 5. `make check` runs 48 seeds,
+which reached neither. The owner's answers (2026-12-02): fix both, raise
+the glibc tests' kernel objects, bisect the 2-CPU figure, the stress sizes
+as run.
+
+- **A, `pager_return` answered done with a page unwritten** (seeds 267,
+  2903, 7954): `mm`'s own eviction write of a page was in a helper's hands
+  when the server's `pager_return` came; `mm_pg_flush` marked the page
+  `FLUSH_WRITING` and waited. The write failed: the page went back to
+  `CACHED` and dirty, which the flush passed over as tried, and it answered
+  `MM_OK`. Now a failed write of a page a flush waits on fails that flush
+  (`flush_failed`: `MM_E_PAGER`, as a failed write of its own does). Host
+  test `mm_file_a_flush_waiting_on_a_failed_eviction_write_fails`;
+  mutation `mmf-flush-ignores-a-failed-eviction-write`.
+- **B, a fault's page evicted before its thread ran** (seeds 313, 518,
+  2492, 7462, 8566, 9951): a fault that maps a page from the cache ends
+  with an eviction pass (`mm_fault_at`), which could take that very page,
+  the cache's oldest; the thread faulted again, and under pressure again.
+  Now a page mapped from the cache is made the newest, as a page just read
+  in is, so the pass can't take it (`MM_FRESH`). Host test
+  `mm_file_a_page_mapped_from_the_cache_outlives_the_faults_eviction`;
+  mutation `mmf-cache-hit-keeps-its-age`. The change of course moved two of
+  the refinement test's region floors (reads 121, writes 117 in 48 seeds):
+  120 -> 100.
+- **The refinement test with many seeds in every step's runs** (the owner):
+  `make -C model refine`, 10 000 seeds under plain, ASan and UBSan, 1 000
+  under MSan and TSan.
+- **glibc's tests' kernel:** 2 560 objects, not 2 048
+  (`tools/phase5/glibc-tests-run.sh`, `GT_KSIZES`): 14 of glibc's tests
+  had stopped for want of objects since `mm`'s helpers and watcher took
+  about 210 more.
+- **`MM_REPORT_REFUSED` built again** (a variable shadowing another).
+- **The 2-CPU figure, bisected (not a fault; recorded, not changed):** a
+  fault from the translator on 2 CPUs took about 480 000 cycles at
+  `c660763` against about 350 000 at `a0d0d83` (median of each boot's
+  median, 4 boots each; on 1 CPU both about 60 000). Two experiments on
+  `c660763`: the main loop's `j_wait(MM_S_DEADN, 0)` poll put back (the
+  watcher kept) about 348 000; the watcher removed (the poll still gone)
+  about 475 000. So it is not the watcher's work: removing the poll changed
+  where `mm`'s threads ran on the two vCPUs, and traces of both show
+  `unmap` costing a mean of 28 700 cycles against 8 300 (a TLB shootdown
+  to the other vCPU). In both, `reply_saved` costs about 86 000 cycles on
+  2 CPUs: the wake of a thread on the other, halted vCPU, step 6's
+  question 5, measured on bare metal at the end.

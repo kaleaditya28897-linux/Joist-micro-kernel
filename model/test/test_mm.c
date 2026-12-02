@@ -2649,3 +2649,67 @@ JT_TEST(mm_file_msync_waits_for_a_flushs_write_back)
     JT_CHECK(answer_of(90, &v) == MM_ANS_RESULT && v == MM_OK);
     JT_CHECK(sim.data[0][0][0] == 0xc0 && sim.data[0][1][0] == 0xc1 && sim.data[0][2][0] == 0xc2 && clean());
 }
+
+/* Found by the exit's refinement test with 10 000 seeds (2026-12-02): a
+ * pager_return (PG_FLUSH, dirty pages written first) of a page whose
+ * write-back mm's own eviction has in a helper's hands waits for it; that
+ * write fails, and the flush must fail with it (MM_E_PAGER), not answer
+ * done with the page unwritten. */
+JT_TEST(mm_file_a_flush_waiting_on_a_failed_eviction_write_fails)
+{
+    file_world();
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    uint64_t code;
+    for (uint64_t i = 0; i < 2; i++) {
+        JT_REQUIRE(fault_f(t, 0x400 + i, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+        seen(0x400 + i)[0] = (uint8_t)(0xd0 + i);
+    }
+    uint32_t f = mm_file_of(0);
+    /* Eviction wants every page: the dirty ones marked for write-back, one
+     * taken by a helper (mm's own write: no work entry). */
+    m.fresh = 1; /* (as the eviction tests: the newest page read in left alone) */
+    m.low = POOL_PAGES;
+    mm_evict(&m);
+    struct mm_job j0;
+    JT_REQUIRE(mm_helper_take(&m, 0, &j0) == 1 && j0.op == MM_PG_WRITE && j0.page < 2);
+    m.low = 2;
+    /* pager_return of the file's pages: it waits for that write. */
+    JT_REQUIRE(mm_pg_flush(&m, f, 0, 6, 0, 90) == MM_PENDING);
+    uint64_t v = 0;
+    JT_CHECK(answer_of(90, &v) == 0);
+    struct mm_jobres r;
+    sim.error = 1; /* the eviction's write refused */
+    sim_call(&j0, &r);
+    mm_helper_done(&m, 0, &r);
+    drain();
+    JT_CHECK(answer_of(90, &v) == MM_ANS_RESULT && v == MM_E_PAGER);
+    int64_t pc = cached(0, j0.page);
+    JT_CHECK(pc >= 0 && m.pg[pc].dirty && sim.data[0][j0.page][0] != (uint8_t)(0xd0 + j0.page)); /* still mm's, unwritten */
+    uint64_t other = 1u - j0.page;
+    JT_CHECK(sim.data[0][other][0] == (uint8_t)(0xd0 + other)); /* the other written, as asked */
+    JT_CHECK(m.wb_errors == 1 && clean());
+}
+
+/* Found by the exit's refinement test with 10 000 seeds (2026-12-02): a
+ * fault that maps a page from the cache ends with an eviction pass
+ * (mm_fault_at); the page it mapped, the cache's oldest, must not be the
+ * one that pass takes, or the thread faults again (and again, under
+ * pressure). It is the newest once mapped, as a page just read in is. */
+JT_TEST(mm_file_a_page_mapped_from_the_cache_outlives_the_faults_eviction)
+{
+    file_world();
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, 0, 0) == MM_OK);
+    uint64_t code;
+    for (uint64_t i = 0; i < 4; i++) {
+        JT_REQUIRE(fault_f(t, 0x400 + i, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    }
+    JT_REQUIRE(mm_unmap(&m, t, 0x400, 6) == MM_OK); /* all four cached, unmapped; page 0 the oldest */
+    JT_REQUIRE(cached(0, 0) >= 0 && cached(0, 3) >= 0);
+    JT_REQUIRE(mapf(t, 0x500, 6, 0, 0, 0) == MM_OK);
+    m.fresh = 1;          /* only the newest page left alone */
+    m.low = m.nfree + 1u; /* the fault's eviction pass wants one page */
+    JT_REQUIRE(fault_f(t, 0x500, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_CHECK(m.evicted == 1);
+    JT_CHECK(cached(0, 0) >= 0 && pte(0x500) != 0 && seen(0x500)[0] == pattern(0, 0, 0)); /* still there */
+    JT_CHECK(cached(0, 1) < 0 && clean()); /* the next oldest went instead */
+}

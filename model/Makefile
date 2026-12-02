@@ -13,6 +13,10 @@
 #   make check      all of the above: the Phase 1 bar is "every test, every sanitizer"
 #   make sanity     prove each sanitizer is live: a known-bad program must be caught
 #   make mutate     prove the property tests catch each bug in test/mutations.txt
+#   make refine     mm's refinement test with REFINE_SEEDS seeds (default 10 000)
+#                   under plain, asan and ubsan, and REFINE_SEEDS_SLOW (1 000)
+#                   under msan and tsan: every step's full runs (the owner,
+#                   2026-12-02; `make check` runs 48, which missed three faults)
 #   make fuzz       libFuzzer over the whole model (FUZZ_TIME seconds, default 60)
 #   make fuzz-sanity prove the fuzzer finds injected bugs (FUZZ_SANITY list)
 #   make tla        TLC on tla/IpcDelete.tla: IPC racing preemptible destruction
@@ -70,7 +74,7 @@ SAN_tsan  := -fsanitize=thread
 SAN_small := -DJW_FIRST=4u -DJW_RUNS=5u -DJOIST_MAX_OBJECTS=32u -DJOIST_MAX_THREADS=8u -DJOIST_MAX_BADGE_ACCTS=4u \
              -DJOIST_MAX_DEADNAMES=4u -UJOIST_MAX_LEAVES -DJOIST_MAX_LEAVES=2u -fsanitize=address,undefined -fsanitize-trap=undefined
 
-.PHONY: all test check sanity mutate fuzz fuzz-sanity tla tla-mutate cbmc cbmc-split format clean $(SANITIZERS)
+.PHONY: all test check sanity mutate refine fuzz fuzz-sanity tla tla-mutate cbmc cbmc-split format clean $(SANITIZERS)
 
 all: test
 
@@ -97,6 +101,19 @@ check: test $(SANITIZERS)
 # sanitizer can never make `make check` pass vacuously.
 sanity:
 	@sh test/sanitizer-sanity.sh "$(CC)"
+
+# mm's refinement test with many seeds (Phase 6's exit found two faults at
+# seeds 267 and 313 of 10 000, and the msync one before it at 241, that 48
+# never reached). Each build is its own line; any failure fails the target.
+REFINE_SEEDS ?= 10000
+REFINE_SEEDS_SLOW ?= 1000
+refine: $(BUILD)/plain/run-tests $(BUILD)/asan/run-tests $(BUILD)/ubsan/run-tests $(BUILD)/msan/run-tests $(BUILD)/tsan/run-tests
+	@fail=0; for v in plain asan ubsan msan tsan; do \
+	    n=$(REFINE_SEEDS); case $$v in msan|tsan) n=$(REFINE_SEEDS_SLOW) ;; esac; \
+	    if JOIST_MM_SEEDS=$$n ./$(BUILD)/$$v/run-tests mm_refines_the_abstract_machine > $(BUILD)/refine-$$v.log 2>&1 && \
+	        grep -q "^1 tests, 0 failed" $(BUILD)/refine-$$v.log; then echo "refine: $$v ok, $$n seeds"; \
+	    else echo "refine: $$v FAILED ($$n seeds; $(BUILD)/refine-$$v.log)"; fail=1; fi; \
+	done; exit $$fail
 
 # Each listed bug, injected into a scratch copy, must fail the property tests.
 mutate:
