@@ -184,6 +184,71 @@ it), glibc's `tls.h` on it.
 one small checked call instead of a read-modify-write of the whole
 record) over Performance (a kernel entry per set, measured later).
 
+## Amendment, 2026-12-03: a suspend that doesn't abort; a stopped thread's record settled (accepted by the owner, 2026-12-03)
+
+From Phase 7 step 3 (`docs/phase7-plan.md`, part 1's Q1 and Q2; the
+owner's answers of 2026-12-03: a kernel change, model first).
+
+**Why.** Joist's `thread_suspend` aborts a blocked thread's operation
+before it stops it (`kernel/core/fault.c`). The signal path that step 3's
+design accepted (suspend the target; in a critical section, mark and
+resume; blocked in a Call, `interrupt_operation` to the server, then
+`thread_abort` only if no answer comes) is then impossible: the suspend
+has already ended the Call, and the server's answer, with whatever it
+finished, gets `E_PEER`. The same suspend ends Calls to `mm` made inside
+glibc's critical sections (a region's growth, the windows, the break),
+`mm`'s work done and the caller told it failed. Mach's `thread_suspend`
+doesn't abort: the thread stays in its wait and stops only when it would
+run.
+
+**1. `thread_suspend` stops, never aborts.** A running (or ready) thread
+becomes `SUSPENDED`, as now. A blocked thread (send, receive, reply,
+wait) stays blocked, on its queue, and is marked *stopped*: its operation
+goes on (a Call is received, answered, its reply delivered; a wait's bit
+arrives; a deadline passes) and when it would become ready it becomes
+`SUSPENDED` instead, its result in its record. `thread_resume` clears the
+mark of a blocked thread (it stays blocked) or makes a `SUSPENDED` one
+ready, as now; `E_STATE` for a thread neither suspended nor marked.
+`thread_abort` of a stopped blocked thread ends its wait with
+`E_ABORTED`, and it becomes `SUSPENDED`. A second suspend changes nothing
+(no count, as now). A fault left unresolved still suspends, as now.
+Every path by which a blocked thread becomes ready honours the mark: the
+wake (`joist__wake`) and any direct hand-over (the Call/Reply switch),
+which then switches to no one.
+
+**2. Pending outputs settled on a register read or write.** A blocked
+call's outputs (RAX, RDX, R9, R12-R15) reach the record when the thread
+next runs (the ABI layer, `abi_complete`). A thread that is no longer
+blocked but hasn't run since (a suspended thread whose wait ended) shows
+the call's number in RAX, and a register write to it loses those
+registers at its resume. Now `thread_read_regs` and `thread_write_regs`
+first write a non-blocked thread's pending outputs into its record: a
+read shows the call's result, a write replaces it (Mach's
+`thread_get_state`/`thread_set_state` after `thread_abort`). The ABI
+layer only (`kernel/sys/abi.c`); the model's record is unchanged.
+
+**3. A read shows where the thread is.** The register record's spare word
+(the 20th) is filled by `thread_read_regs` with the thread's state:
+running, suspended, or blocked (send, receive, reply, wait) and whether
+it is stopped; ignored by `thread_write_regs`. The signal thread uses it
+as the Hurd's `_hurdsig_abort_rpcs` uses the PC in the message trap: to
+know whether the target is still in its Call.
+
+**Verification:** the model first: the stopped mark, its invariants (set
+only on a blocked thread; a stopped thread is on no run queue; it becomes
+`SUSPENDED`, never `RUNNING`, when its wait ends), unit and property tests
+(every way a wait ends, while stopped), mutations (the suspend that still
+aborts, a wake that ignores the mark, a direct switch that ignores it,
+resume that runs a still-blocked thread); CBMC for `thread_suspend`,
+`thread_resume`, `thread_abort` and every operation that wakes a thread
+(the whole `make cbmc` on container 100); the kernel's ABI tests for 2
+and 3; schedroot's suspend tests and step 3's `glibc-abort`.
+
+**Priority check:** Reliability and POSIX: a signal no longer destroys a
+server's finished work or `mm`'s answer to a thread inside a critical
+section; the cost is a mark on a blocked thread and the wake paths'
+check of it, measured.
+
 ## Priority check
 
 Respects the order. Dropping Mach's multiple state flavours costs Reuse (glibc
