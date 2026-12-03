@@ -180,6 +180,132 @@ static int iobench(void)
     return 0;
 }
 
+/* "glibctest tlsbench" (Phase 7 step 2's measurement; 0010's amendment of
+ * 2026-12-02): the cost of setting the calling thread's own TLS base,
+ * TLSB_N times after TLSB_WARM, timed with the TSC around each; the base
+ * set is the one it has (%fs:0, the TCB's pointer to itself), so TLS stays
+ * good. Three ways, in one binary on one kernel:
+ *   old: Phase 5-6's way, as RPC_thread_set_state.c did it until Phase 7
+ *        step 2: read its own record (call 70), change the base, write it
+ *        back (call 71), the write resuming it after the read, a flag in
+ *        memory telling the second arrival from the first;
+ *   new: thread_set_tls (call 90), once;
+ *   glibc: glibc's own __thread_set_state(self, i386_FSGS_BASE_STATE),
+ *        whichever of the two the glibc it is linked with uses.
+ * Then htl's thread creation: pthread_create of a thread that returns at
+ * once, and pthread_join of it, TLSB_THREADS times after TLSB_TWARM: the
+ * time to pthread_create's return, and to pthread_join's. Medians, least
+ * and greatest, in TSC counts. */
+#ifndef TLSB_N
+#define TLSB_N 5000
+#endif
+#define TLSB_WARM 500
+#ifndef TLSB_THREADS
+#define TLSB_THREADS 100
+#endif
+#define TLSB_TWARM 10
+struct tlsb_regs {
+    uint64_t pc, sp, flags, tls, r[16];
+};
+static uint64_t tlsb_sys(uint64_t nr, uint64_t a0, uint64_t a1)
+{
+    uint64_t rax = nr;
+    __asm__ volatile("syscall"
+                     : "+a"(rax), "+D"(a0), "+S"(a1)
+                     :
+                     : "rcx", "r11", "rdx", "r8", "r9", "r10", "r12", "r13", "r14", "r15", "memory");
+    return rax;
+}
+static __attribute__((noinline)) uint64_t tlsb_old(uint64_t self, uint64_t base)
+{
+    struct tlsb_regs j;
+    volatile int written = 0;
+    uint64_t r = tlsb_sys(70, self, (uint64_t)(uintptr_t)&j);
+    if (r != 0 || written) {
+        return r; /* the second arrival: done */
+    }
+    written = 1;
+    j.tls = base;
+    return tlsb_sys(71, self, (uint64_t)(uintptr_t)&j);
+}
+static __attribute__((noinline)) uint64_t tlsb_new(uint64_t self, uint64_t base)
+{
+    return tlsb_sys(90, self, base);
+}
+static __attribute__((noinline)) uint64_t tlsb_glibc(uint64_t self, uint64_t base)
+{
+    struct i386_fsgs_base_state st = {.fs_base = base, .gs_base = 0};
+    return thread_set_state((thread_t)self, i386_FSGS_BASE_STATE, (thread_state_t)&st,
+                            i386_FSGS_BASE_STATE_COUNT);
+}
+static uint64_t fs_self(void)
+{
+    uint64_t v;
+    __asm__ volatile("mov %%fs:0, %0" : "=r"(v));
+    return v;
+}
+static void tlsb_report(const char *what, uint64_t *t, int n, int bad)
+{
+    qsort(t, (size_t)n, sizeof t[0], by_value);
+    char line[200];
+    (void)snprintf(line, sizeof line, "tlsbench: %s: median %llu, least %llu, most %llu (n %d)%s\n", what,
+                   (unsigned long long)t[n / 2], (unsigned long long)t[0], (unsigned long long)t[n - 1], n,
+                   bad ? " (FAILED)" : "");
+    say(line);
+}
+static void *tlsb_nothing(void *arg)
+{
+    return arg;
+}
+static int tlsbench(void)
+{
+    static uint64_t t[TLSB_N], tj[TLSB_THREADS];
+    static const char *const names[3] = {"own base, old way (read, write: calls 70, 71)",
+                                         "own base, new way (thread_set_tls: call 90)",
+                                         "own base, glibc's thread_set_state (FSGS)"};
+    uint64_t (*const way[3])(uint64_t, uint64_t) = {tlsb_old, tlsb_new, tlsb_glibc};
+    uint64_t self = (uint64_t)mach_thread_self();
+    uint64_t base = fs_self();
+    int failed_any = 0;
+    for (int w = 0; w < 3; w++) {
+        int bad = 0;
+        for (int i = 0; i < TLSB_WARM; i++) {
+            bad |= way[w](self, base) != 0;
+        }
+        for (int i = 0; i < TLSB_N; i++) {
+            uint64_t t0 = tsc();
+            uint64_t r = way[w](self, base);
+            t[i] = tsc() - t0;
+            bad |= r != 0;
+        }
+        bad |= fs_self() != base;
+        tlsb_report(names[w], t, TLSB_N, bad);
+        failed_any |= bad;
+    }
+    int bad = 0;
+    for (int i = 0; i < TLSB_TWARM; i++) {
+        pthread_t th;
+        void *ret = NULL;
+        bad |= pthread_create(&th, NULL, tlsb_nothing, (void *)1) != 0 || pthread_join(th, &ret) != 0 ||
+               ret != (void *)1;
+    }
+    for (int i = 0; i < TLSB_THREADS && !bad; i++) {
+        pthread_t th;
+        void *ret = NULL;
+        uint64_t t0 = tsc();
+        bad |= pthread_create(&th, NULL, tlsb_nothing, (void *)(intptr_t)(i + 2)) != 0;
+        uint64_t t1 = tsc();
+        bad |= pthread_join(th, &ret) != 0 || ret != (void *)(intptr_t)(i + 2);
+        t[i] = t1 - t0;
+        tj[i] = tsc() - t0;
+    }
+    tlsb_report("pthread_create", t, TLSB_THREADS, bad);
+    tlsb_report("pthread_create and pthread_join", tj, TLSB_THREADS, bad);
+    failed_any |= bad;
+    say(failed_any ? "tlsbench: FAILED\n" : "tlsbench: done\n");
+    return failed_any;
+}
+
 /* malloc's main arena in a region (Phase 5 step 11; the owner's choices of
  * 2026-11-18: brk.c and joist-mig.c's break): 200 000 random mallocs and
  * frees of 1 B to 4 KiB (below the mmap threshold, so the main arena's), at
@@ -241,6 +367,9 @@ int main(int argc, char **argv)
     brk_at_main = sbrk(0);
     if (argc == 2 && strcmp(argv[1], "iobench") == 0) {
         return iobench();
+    }
+    if (argc == 2 && strcmp(argv[1], "tlsbench") == 0) {
+        return tlsbench();
     }
     say("glibc: main reached\n");
     check(argc == 2 && strcmp(argv[0], "glibctest") == 0 && strcmp(argv[1], "joist") == 0, "argv");

@@ -132,7 +132,8 @@ $(BUILD)/pagertest.elf: $(PAGERTEST)
 # is an ELF.
 GLIBC_STDIN_BYTES ?= 204800
 # glibctest's mode: "joist" its checks, "iobench" the io_read measurement
-# (Phase 5 step 10; docs/phase5-data/step10-ioread/).
+# (Phase 5 step 10; docs/phase5-data/step10-ioread/), "tlsbench" the cost
+# of setting the TLS base and of htl's thread creation (Phase 7 step 2).
 GLIBC_MODE ?= joist
 $(BUILD)/glibcargs.elf:
 	@mkdir -p $(@D)

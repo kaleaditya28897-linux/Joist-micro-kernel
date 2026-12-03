@@ -1,9 +1,13 @@
-/* thread_set_state on Joist (Phase 5 step 7): i386_THREAD_STATE and
-   i386_FSGS_BASE_STATE into the thread's register record (read, changed,
-   written).  The calling thread's own record too, which is how its TLS
-   base is set (tls.h): written back, the record resumes the thread where
-   the read returned, so a flag in memory tells the second arrival there
-   from the first (docs/abi.md, "A thread writing its own record").
+/* thread_set_state on Joist (Phase 5 step 7): i386_THREAD_STATE into the
+   thread's register record (read, changed, written), another thread's
+   only; i386_FSGS_BASE_STATE, the TLS base, by thread_set_tls (Phase 7
+   step 2, 0010's amendment of 2026-12-02), one call that sets the base
+   and nothing else, the calling thread's own included (tls.h's
+   _hurd_tls_new and _hurd_tls_fork, htl's pt-setup.c: every place glibc
+   sets the base comes here).  No path writes the calling thread's own
+   record any more, so none comes back to the read's return (docs/abi.md,
+   "A thread writing its own record": the flag Phase 5 kept for it is
+   gone).
    Copyright (C) 2026 Aditya Kale.
    This file is part of the GNU C Library.
 
@@ -32,18 +36,21 @@ __thread_set_state (thread_t thread, int flavor, thread_state_t state,
       : flavor == i386_FSGS_BASE_STATE ? count < i386_FSGS_BASE_STATE_COUNT
       : 1)
     return KERN_INVALID_ARGUMENT;
-  if (flavor == i386_THREAD_STATE && thread == __joist_thread_self ()->self)
+  if (flavor == i386_FSGS_BASE_STATE)
+    /* The base alone.  gs_base has nowhere to go (Joist's record has the
+       FS base only, and FSGSBASE is off): ignored, as before.  A base that
+       isn't a user address is refused, as any capability error is.  */
+    return __joist_sys (JOIST_SYS_THREAD_SET_TLS, thread,
+			((const struct i386_fsgs_base_state *) state)->fs_base,
+			0, 0, NULL) == JOIST_OK
+	   ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
+  if (thread == __joist_thread_self ()->self)
     return KERN_INVALID_ARGUMENT;	/* its own pc and sp: as Mach, no */
   struct joist_regs j;
-  volatile int written = 0;
   kern_return_t r = joist_regs_read (thread, &j);
-  if (r != KERN_SUCCESS || written)
-    return r;		/* the second arrival: done (see above) */
-  written = 1;
-  if (flavor == i386_THREAD_STATE)
-    joist_regs_from_mach (&j, (const struct i386_thread_state *) state);
-  else
-    j.tls = ((const struct i386_fsgs_base_state *) state)->fs_base;
+  if (r != KERN_SUCCESS)
+    return r;
+  joist_regs_from_mach (&j, (const struct i386_thread_state *) state);
   return __joist_sys (JOIST_SYS_THREAD_WRITE_REGS, thread, (uintptr_t) &j, 0,
 		      0, NULL) == JOIST_OK ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
 }

@@ -75,3 +75,8 @@ abi-pager-is-set-fault @@ sys/abi.c @@ e = joist_task_set_pager(k, cs, slot_arg(
 abi-pager-flags-dropped @@ sys/abi.c @@ e = joist_task_set_pager(k, cs, slot_arg(a0), slot_arg(a1), u32_arg(a2)); @@ e = joist_task_set_pager(k, cs, slot_arg(a0), slot_arg(a1), 0);
 # Phase 6 step 5 (0033): cap_read's endpoint identity in R10.
 abi-ident-not-returned @@ sys/abi.c @@ : c.type == JOIST_OBJ_ENDPOINT ? joist_cap_ident(k, &c) @@ : c.type == JOIST_OBJ_ENDPOINT ? 0u
+# Phase 7 step 2 (0010's amendment of 2026-12-02): thread_set_tls through the ABI.
+abi-tls-user-address-unchecked @@ core/fault.c @@     if (!JOIST_USER_ADDR(base)) { @@     if (0) {
+abi-tls-user-top-wrong @@ include/joist/core.h @@ #define JOIST_USER_TOP (JOIST_USER_PAGES * (uint64_t)JOIST_PAGE_SIZE) @@ #define JOIST_USER_TOP (JOIST_USER_PAGES * (uint64_t)JOIST_PAGE_SIZE * 2u)
+abi-tls-base-from-rdx @@ sys/abi.c @@ e = joist_thread_set_tls(k, cs, slot_arg(a0), a1); @@ e = joist_thread_set_tls(k, cs, slot_arg(a0), a2);
+abi-tls-slot-truncated @@ sys/abi.c @@ e = joist_thread_set_tls(k, cs, slot_arg(a0), a1); @@ e = joist_thread_set_tls(k, cs, (joist_slot)a0, a1);

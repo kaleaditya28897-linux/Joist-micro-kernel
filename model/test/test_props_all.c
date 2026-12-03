@@ -110,6 +110,9 @@ JT_TEST(props_all_invariants_hold)
     fprintf(stderr, "  coverage identities    %lu endpoint identities read, %lu pairs of one "
                     "endpoint, %lu at an index reused\n",
             st.idents, st.ident_pairs, st.ident_reused);
+    fprintf(stderr, "  coverage tls           %lu bases set on a running thread, %lu on a blocked one, "
+                    "%lu on a suspended one\n",
+            st.tls_set[0], st.tls_set[1], st.tls_set[2]);
     fprintf(stderr, "  coverage memory        %lu steps with a mapping standing, %lu with page tables, "
                     "%lu with a frame dying while mapped\n",
             st.mapped, st.tables, st.frames_dying);
@@ -129,5 +132,10 @@ JT_TEST(props_all_invariants_hold)
         JT_CHECK(st.result[JX_REGION][0] > 500); /* regions made and used (0030) */
         JT_CHECK(st.dying > 1000 && st.dying_deep > 10);
         JT_CHECK(st.idents > 1000 && st.ident_pairs > 200 && st.ident_reused > 30); /* 0033 */
+        /* 0010's amendment: sets on threads in each state, and refusals of
+         * the capability and of the base. */
+        JT_CHECK(st.tls_set[0] > 60 && st.tls_set[1] > 60 && st.tls_set[2] > 15);
+        JT_CHECK(st.result[JX_SET_TLS][JOIST_E_RANGE] > 200 && st.result[JX_SET_TLS][JOIST_E_RIGHTS] > 20 &&
+                 st.result[JX_SET_TLS][JOIST_E_TYPE] > 100 && st.result[JX_SET_TLS][JOIST_E_GONE] > 5);
     }
 }

@@ -86,6 +86,13 @@
  * JOIST_PT_TOP top-level entries of 2^27 pages each. */
 #define JOIST_USER_PAGES ((uint64_t)JOIST_PT_TOP << JOIST_PT_SHIFT(JOIST_PT_LEVELS))
 #define JOIST_PAGE_SIZE 4096u /* bytes in a page: addresses that the core sees in bytes */
+/* The user half in bytes, and the rule for "a user address": below it. The
+ * kernel's way out to user mode applies the same rule to a thread's TLS
+ * base (kernel/arch/x86_64/run.c, enter(): a base that isn't one is loaded
+ * as 0), and joist_thread_set_tls refuses one that isn't (0010's amendment
+ * of 2026-12-02). (x86_64: 2^47, run.c's USER_TOP, asserted there equal.) */
+#define JOIST_USER_TOP (JOIST_USER_PAGES * (uint64_t)JOIST_PAGE_SIZE)
+#define JOIST_USER_ADDR(a) ((uint64_t)(a) < JOIST_USER_TOP)
 /* Regions (decision 0030): extents (frame windows) a region may hold, regions
  * a task may have, last-level tables a region's range may cover, and region
  * records in all. */
@@ -1351,6 +1358,19 @@ joist_err joist_thread_read_regs(struct joist_kernel *k, joist_cspace cs, joist_
                                  struct joist_regs *out);
 joist_err joist_thread_write_regs(struct joist_kernel *k, joist_cspace cs, joist_slot th_slot,
                                   const struct joist_regs *in);
+
+/* Set the thread's TLS base (0010's amendment of 2026-12-02; system call
+ * 90): the capability's checks as above, then JOIST_E_RANGE if base isn't a
+ * user address (JOIST_USER_ADDR, the rule the way out to user mode applies
+ * to the record's base). Only regs.tls changes: no other register, not the
+ * thread's state, its queues or its CPU; a blocked thread still gets its
+ * call's outputs when it wakes, a suspended one stays suspended. For the
+ * caller's own thread it is in effect when the call returns; for another,
+ * the next time the kernel puts it into user mode, on whichever CPU (the
+ * way out loads FS_BASE from the record; one running now on another CPU
+ * goes on with the old base until it next enters the kernel). */
+joist_err joist_thread_set_tls(struct joist_kernel *k, joist_cspace cs, joist_slot th_slot,
+                               uint64_t base);
 
 /* Cancel the thread's blocking operation, if it is in one: it wakes with
  * JOIST_E_ABORTED (glibc's EINTR, 0010's abort). A caller waiting for its

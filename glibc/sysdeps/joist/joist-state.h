@@ -29,6 +29,7 @@
 
 #define JOIST_SYS_THREAD_READ_REGS	70
 #define JOIST_SYS_THREAD_WRITE_REGS	71
+#define JOIST_SYS_THREAD_SET_TLS	90	/* 0010's amendment of 2026-12-02 */
 
 /* Joist's register record (user/lib/joist.h's struct j_thread_regs).  */
 enum { JR_RAX, JR_RBX, JR_RCX, JR_RDX, JR_RSI, JR_RDI, JR_RBP, JR_R8, JR_R9,

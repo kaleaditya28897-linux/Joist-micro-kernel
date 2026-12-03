@@ -109,6 +109,10 @@ enum {
 /* Fault routing (decision 0027): a task's pager, for page faults. */
 #define ABI_TASK_SET_PAGER  89u /* task, pager slot, flags (JOIST_FAULT_NO_THREAD_CAP) */
 
+/* The TLS base alone (decision 0010's amendment of 2026-12-02): a thread
+ * capability with CONTROL and a user address, else E_RANGE, nothing set. */
+#define ABI_THREAD_SET_TLS  90u /* thread, base */
+
 #define ABI_THREAD_READ_REGS  70u /* thread, address of a struct joist_regs to fill */
 #define ABI_THREAD_WRITE_REGS 71u /* thread, address of a struct joist_regs to load */
 #define ABI_IPC_BUFFER        72u /* page-aligned address of the calling thread's IPC buffer, or 0 */

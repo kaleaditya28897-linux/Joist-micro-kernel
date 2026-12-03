@@ -71,7 +71,7 @@ enum {
     J_SYS_REGION_CREATE = 80, J_SYS_REGION_ADD, J_SYS_REGION_MAP, J_SYS_REGION_UNMAP,
     J_SYS_REGION_PROTECT,
     J_SYS_THREAD_WINDOW = 86, J_SYS_REPLY_READ, J_SYS_REPLY_WRITE,
-    J_SYS_TASK_SET_PAGER = 89
+    J_SYS_TASK_SET_PAGER = 89, J_SYS_THREAD_SET_TLS
 };
 
 /* Every register a call takes or returns. */
@@ -457,6 +457,14 @@ static inline uint64_t j_thread_read_regs(uint64_t thread, struct j_thread_regs 
 static inline uint64_t j_thread_write_regs(uint64_t thread, const struct j_thread_regs *in)
 {
     return j_sys4(J_SYS_THREAD_WRITE_REGS, thread, (uint64_t)(uintptr_t)in, 0, 0);
+}
+/* The thread's TLS base alone (0010's amendment of 2026-12-02): a thread
+ * capability with CONTROL and a user address (below 2^47), else J_E_RANGE
+ * and nothing set. Its own: in effect when the call returns; another's:
+ * the next time it enters user mode. No other register of either changes. */
+static inline uint64_t j_thread_set_tls(uint64_t thread, uint64_t base)
+{
+    return j_sys4(J_SYS_THREAD_SET_TLS, thread, base, 0, 0);
 }
 
 /* Faults (0009): the handler is a slot in the thread's (or task's) own
