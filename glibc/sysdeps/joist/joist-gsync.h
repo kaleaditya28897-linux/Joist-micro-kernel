@@ -54,7 +54,8 @@
 /* Signal: never blocks.  */
 extern void __joist_gsync_signal (uint64_t notif);
 /* Wait: 0 when signalled (or a bit was pending), 1 when TIMEOUT
-   nanoseconds passed first; TIMEOUT JG_FOREVER waits for good.  */
+   nanoseconds passed first, 2 when the wait was aborted (thread_abort or
+   thread_suspend, Phase 7 step 3); TIMEOUT JG_FOREVER waits for good.  */
 extern int __joist_gsync_wait (uint64_t notif, uint64_t timeout);
 /* The monotonic time, in nanoseconds.  */
 extern uint64_t __joist_gsync_now (void);
@@ -91,7 +92,8 @@ enum
 {
   JG_WOKEN,			/* a wake took it off the queue */
   JG_CHANGED,			/* the word wasn't EXPECT: no wait */
-  JG_TIMEOUT			/* TIMEOUT nanoseconds, no wake */
+  JG_TIMEOUT,			/* TIMEOUT nanoseconds, no wake */
+  JG_ABORTED			/* the wait aborted, no wake: off the queue */
 };
 
 /* Wait on ADDR while it holds EXPECT (a 32-bit word, or 64 if QUAD), for

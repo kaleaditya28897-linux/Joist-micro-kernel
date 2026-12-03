@@ -357,12 +357,26 @@ _ports_joist_nosenders_start (struct port_bucket *bucket)
 
 /* ---- interrupting a server thread's RPC ----
 
-   Another thread's state is refused in Phase 5 (step 7's item 10), so the
-   Hurd's hurd_thread_cancel, which aborts a call the thread is blocked
-   in, becomes its cancel flag alone: the RPC sees it at its next
-   hurd_check_cancel (or ports_self_interrupted), and a call it is
-   blocked in runs to its end.  Phase 7 brings the abort, once Joist's own
-   locks are critical sections.  */
+   The Hurd's hurd_thread_cancel: the thread's cancel flag, which the RPC
+   sees at its next hurd_check_cancel (or ports_self_interrupted), and
+   since Phase 7 step 3 (the design's item 2) the call it is blocked in
+   aborted (thread_abort: a thread of the same task), so that it answers
+   now: a call of its own to another server returns EINTR, an
+   interruptible wait (a condition, a sleep) EINTR, a wait for a lock
+   goes on (glibc's sysdeps/joist).  Phase 5 set the flag only, and a
+   call the thread was blocked in ran to its end.  Not aborted while the
+   thread is in one of glibc's Joist critical sections (glibc's
+   joist-intr.c says why, and what remains: the hand-off's Q1); the flag
+   stands then.  The flag first: the abort wakes the thread, which may
+   look at it at once.
+
+   And its cancel hook, as hurd_thread_cancel calls it: hurd_condition_wait
+   sets it to take the thread off the condition's queue and wake it (its
+   block isn't an interruptible one, so the abort alone leaves it
+   waiting).  Called with the sigstate's lock held: the waiter sets and
+   clears the hook under that lock, so the hook and its argument are the
+   waiter's own while it runs, and the waiter takes that lock before the
+   condition's, as the hook does here, so the two can't deadlock.  */
 
 error_t
 _ports_joist_cancel (thread_t thread)
@@ -372,6 +386,9 @@ _ports_joist_cancel (thread_t thread)
     return ESRCH;
   _hurd_sigstate_lock (ss);
   ss->cancel = 1;
+  if (ss->cancel_hook != NULL)
+    (*ss->cancel_hook) (ss->cancel_hook_arg);
   _hurd_sigstate_unlock (ss);
+  (void) __joist_thread_cancel (thread);
   return 0;
 }

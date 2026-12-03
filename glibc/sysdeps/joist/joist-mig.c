@@ -60,9 +60,14 @@
 static uint64_t *ipc_free;
 __libc_lock_define_initialized (static, ipc_lock)
 
+/* ipc_lock and win_lock are critical sections of the calling thread's
+   (Phase 7 step 3, the design's item 1), as every Joist lock: the count
+   is the caller's record's (T here may be another thread's).  */
 int
 __joist_ipc_make (struct joist_thread *t)
 {
+  struct joist_thread *self = __joist_thread_self ();
+  __joist_crit_enter (self);
   __libc_lock_lock (ipc_lock);
   if (ipc_free == NULL)
     {
@@ -71,6 +76,7 @@ __joist_ipc_make (struct joist_thread *t)
 	  != KERN_SUCCESS)
 	{
 	  __libc_lock_unlock (ipc_lock);
+	  __joist_crit_leave (self);
 	  return KERN_RESOURCE_SHORTAGE;
 	}
       for (unsigned int i = IPC_CHUNK; i-- > 0;)
@@ -83,6 +89,7 @@ __joist_ipc_make (struct joist_thread *t)
   uint64_t *p = ipc_free;
   ipc_free = (uint64_t *) (uintptr_t) *p;
   __libc_lock_unlock (ipc_lock);
+  __joist_crit_leave (self);
   t->ipc_buf = p;
   t->ipc_on = 0;
   return 0;
@@ -97,10 +104,13 @@ __joist_ipc_free (struct joist_thread *t)
   t->ipc_on = 0;
   if (p == NULL)
     return;
+  struct joist_thread *self = __joist_thread_self ();
+  __joist_crit_enter (self);
   __libc_lock_lock (ipc_lock);
   *p = (uint64_t) (uintptr_t) ipc_free;
   ipc_free = p;
   __libc_lock_unlock (ipc_lock);
+  __joist_crit_leave (self);
 }
 rtld_hidden_def (__joist_ipc_free)
 
@@ -166,7 +176,14 @@ mach_error_of (uint64_t e)
     case JOIST_E_PEER:
       return MIG_SERVER_DIED;	/* the server went before it answered */
     case JOIST_E_ABORTED:
-      return MACH_SEND_INTERRUPTED;
+      /* The Call aborted (thread_abort, or a suspend: Phase 7 step 3, the
+	 design's items 2 and 3): its reply capability is dead, so a late
+	 answer of the server's goes nowhere, and the RPC can't be waited
+	 for again or sent again (what the server did of it is unknown).
+	 EINTR, the Hurd's result for an RPC whose server didn't answer the
+	 interrupt (hurdsig.c sets the trap's return to EINTR, intr-msg.c
+	 returns it).  */
+      return EINTR;
     case JOIST_E_NOMEM:
       return MACH_SEND_NO_BUFFER;
     default:			/* the port: not one, or dead (E_GONE) */
@@ -222,7 +239,19 @@ __joist_mig_call (uint32_t port, struct joist_mig_msg *m)
       r9 |= (uint64_t) m->len << 48;
       if (m->len > 0)
 	memcpy (buf, m->buf, (size_t) m->len * 8);
+      /* The port the thread is blocked on, for the signal thread (Phase 7
+	 step 3, the design's item 2; the Hurd's ss->intr_port, which
+	 intr-msg.c sets before mach_msg).  In Joist's record, not the
+	 sigstate: this runs in ld.so too (a dynamic program's RPCs), where
+	 there is none, and before the signal state exists (start-up), and
+	 _hurd_self_sigstate makes it at first use, with a lock and a
+	 malloc: neither belongs in every RPC.  */
+      struct joist_thread *self = __joist_thread_self ();
+      __atomic_store_n (&self->intr_port, port, __ATOMIC_RELAXED);
+      __atomic_signal_fence (__ATOMIC_SEQ_CST);
       e = joist_call (port, m->r, &r9);
+      __atomic_signal_fence (__ATOMIC_SEQ_CST);
+      __atomic_store_n (&self->intr_port, 0, __ATOMIC_RELAXED);
       err = mach_error_of (e);
     }
 
@@ -801,6 +830,8 @@ __joist_mig_window_allocate (size_t bytes)
 			       >> WIN_PAGE_SHIFT);
   void *p = NULL;
   uint32_t grow = 0, g = 0, at;
+  struct joist_thread *self = __joist_thread_self ();
+  __joist_crit_enter (self);
   __libc_lock_lock (win_lock);
   if (win_region () == 0 && __jw_plan (&win, pages, &grow) == JW_OK)
     {
@@ -810,6 +841,7 @@ __joist_mig_window_allocate (size_t bytes)
 	p = (void *) (uintptr_t) ((win_first + at) << WIN_PAGE_SHIFT);
     }
   __libc_lock_unlock (win_lock);
+  __joist_crit_leave (self);
   return p;
 }
 rtld_hidden_def (__joist_mig_window_allocate)
@@ -822,10 +854,13 @@ __joist_mig_window_free (void *p, size_t bytes)
   uint64_t page = (uintptr_t) p >> WIN_PAGE_SHIFT;
   uint32_t pages = (uint32_t) ((bytes + (1u << WIN_PAGE_SHIFT) - 1)
 			       >> WIN_PAGE_SHIFT);
+  struct joist_thread *self = __joist_thread_self ();
+  __joist_crit_enter (self);
   __libc_lock_lock (win_lock);
   if (win_first != 0 && page >= win_first && page - win_first < JW_PAGES)
     (void) __jw_give (&win, (uint32_t) (page - win_first), pages);
   __libc_lock_unlock (win_lock);
+  __joist_crit_leave (self);
 }
 rtld_hidden_def (__joist_mig_window_free)
 

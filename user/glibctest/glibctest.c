@@ -14,7 +14,11 @@
  * prints "glibc: <what> ok", and the last "glibc: all ok". Then it returns from main, so exit gives the root
  * its status and ends the task.
  *
- * Built by tools/phase5/glibc-test.sh with the cross-built glibc. */
+ * Built by tools/phase5/glibc-test.sh with the cross-built glibc.
+ *
+ * Its modes (argv[1], user/Makefile's GLIBC_MODE): "joist" the above;
+ * "iobench", "tlsbench" measurements; Phase 7 step 3's "abort" (abort.c:
+ * critical sections and aborted waits) and "abortbench" (abortbench.c). */
 #include <errno.h>
 #include <mach.h>
 #include <pthread.h>
@@ -36,6 +40,15 @@ static void say(const char *s)
 }
 
 static int failed;
+
+/* The debug write, for abort.c and abortbench.c. */
+void gt_say(const char *s);
+void gt_say(const char *s)
+{
+    say(s);
+}
+int abort_mode(void);
+int abortbench(void);
 
 static void check(int ok, const char *what)
 {
@@ -370,6 +383,12 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && strcmp(argv[1], "tlsbench") == 0) {
         return tlsbench();
+    }
+    if (argc == 2 && strcmp(argv[1], "abort") == 0) {
+        return abort_mode();
+    }
+    if (argc == 2 && strcmp(argv[1], "abortbench") == 0) {
+        return abortbench();
     }
     say("glibc: main reached\n");
     check(argc == 2 && strcmp(argv[0], "glibctest") == 0 && strcmp(argv[1], "joist") == 0, "argv");

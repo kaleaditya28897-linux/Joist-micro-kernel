@@ -401,3 +401,99 @@ server's RPC gets the server's answer through `interrupt_operation`, and
 `EINTR` by the abort when the server doesn't answer; a futex wait goes on
 waiting; each on 1, 2 and 4 CPUs. Mutations: the count not raised for
 the names lock; the abort before the interrupt.
+
+### Step 3, part 1: Joist's glibc locks as critical sections, and each wait after an abort (2026-12-03)
+
+The design accepted 2026-12-03 (above), built by a P53 hand-off
+(`/srv/joist/handoff/p7-abort`) as far as the kernel allows: **item 2's
+order can't be built on this kernel** (Q1: `thread_suspend` aborts the
+blocking operation of the thread it stops, so a suspended thread is never
+still blocked in its Call), so that branch waits for the owner; the rest is
+built. No kernel change.
+
+- **Critical sections (item 1):** a count, a pending mark and the hook's
+  count in `struct joist_thread`; `__joist_crit_enter` before each of the
+  Joist locks is taken and `__joist_crit_leave` after it is let go (the
+  count stored, then the mark read; a compiler barrier each side), at every
+  one of them: the names table, the futex buckets, the IPC buffer pool, the
+  scheduling contexts, `mm`'s view, the windows' lock (`win_lock`, held
+  across Calls to `mm`: under "`mm`'s view" in the design's table), the
+  break (`brk.c`, and a Joist copy of the Hurd's `sbrk.c`, malloc's
+  MORECORE, which takes the same lock). Lowered to 0 with the mark set, it
+  calls `__joist_crit_pending` (ld.so's in a dynamic program), which until
+  step 5 clears the mark and counts it; step 5 makes it the Hurd's
+  `msg_sig_post`. Start-up counts in `__joist_thread0` (copied at 0 into
+  the TCB); a new thread's fields are zeroed in `pt-setup.c`; a thread's
+  end takes its locks while its TCB is its own and only kernel calls after.
+- **The port recorded (item 2):** `__joist_mig_call` sets the record's
+  `intr_port` just before its Call and clears it after (the record, not
+  the sigstate: the code is in ld.so too, runs before the sigstate exists,
+  and the sigstate is made with a lock and a malloc). An aborted Call
+  returns **EINTR** (was `MACH_SEND_INTERRUPTED`).
+- **The signal thread's first move (item 2, half):** `joist-intr.c`'s
+  `__joist_thread_interrupt`: suspend; in a critical section, mark and
+  resume (DEFERRED); else left suspended, STOPPED or IN_RPC with the
+  port. The interrupt-then-abort branch: Q1.
+- **libports (item 2):** `interrupt_operation` now sets the cancel flag,
+  calls the thread's `cancel_hook` (as `hurd_thread_cancel` does; Joist's
+  never did, so a server in `hurd_condition_wait` wasn't woken) and
+  `thread_abort`s the server thread unless it is in a critical section
+  (glibc's `__joist_thread_cancel`; the count read without a suspend: a
+  race Q1's answer would close).
+- **Each wait after an abort (item 3):** a lock's futex wait waits again
+  (`JG_ABORTED` from `__jg_wait`, the word checked again, the time left);
+  `gsync_wait_intr` (`sem_wait`) returns `KERN_INTERRUPTED`, EINTR (before,
+  both were one call and an untimed lock wait returned `KERN_TIMEDOUT`);
+  htl's blocks, `clock_nanosleep`, the server's receive, the no-senders
+  thread as they were (again; EINTR; EINTR with the time left; round
+  again); the Calls to `mm` inside critical sections fail (Q1). The list of
+  every wait is in the hand-off's findings.
+- **Tests:** host: `test_crit.c` (nesting, the mark, a signal handler on
+  the target's own thread playing the signal thread at any instruction:
+  every mark fires once and on time); `test_gsync.c` (the buckets' locks
+  counted; aborts directed and at random in the stress); 11 new mutations,
+  `make -C glibc/test mutate` 62 of 62. On Joist: glibctest's `abort` mode
+  (`user/glibctest/abort.c`), a thread of the test playing the signal
+  thread: the names lock's holder deferred and its mark fired; 60 "handlers"
+  (registers rewritten to run a function that makes RPCs) never deadlock;
+  a slow server (Joist's own loop) answers through `interrupt_operation`
+  with a partial result, and without an answer the client gets EINTR by the
+  abort after the Hurd's 1 000 ms, its slice freed and the late
+  `reply_write` refused; a lock's futex wait goes on after aborts;
+  `sem_wait` and `clock_nanosleep` EINTR (the time left). Six selftests
+  (`glibc-abort` on 1, 2, 4 CPUs, emulated and KVM). libports' test: a
+  server blocked in one sleep, ended by the client's `interrupt_operation`.
+  Mutants run on Joist: the names lock's count not raised (the holder
+  stopped, and the test's next RPC waits for ever), a futex wait returning
+  on an abort, the abort before the interrupt: each caught.
+- **Found:** Q1 (above); Q2: a call's outputs are written when its thread
+  next runs, so after a suspend that aborted a call, `thread_read_regs`
+  shows the call's number in RAX and the handler's RAX, RDX, R9, R12-R15
+  are overwritten at resume (the test's handler entry saves them; step 5's
+  trampoline must too, or the kernel settles pending outputs on a register
+  read or write); Joist's MIG ignores `waittime`; step 5's handler must save
+  the IPC buffer's words, the receive slots and `intr_port`; schedroot's
+  "set tls" (step 2) failed once under load because its suspend aborted a
+  sleeping thread's Recv (fixed in the test).
+- **Measured** (joist-dev2, 1 CPU under KVM, TSC cycles, the median of 5
+  boots' medians; `glibctest abortbench`, one kernel, glibctest linked with
+  step 2's glibc or this one): an uncontended `pthread_mutex_lock` and
+  unlock **50 → 50** (no Joist lock: the control); the names lock taken and
+  let go **48 → 54**; an RPC's round trip to a server thread of the
+  program's own **2 434 → 2 460** (1.1 %).
+- **Runs:** `make -C model check` exit 0, `mutate` 461 of 461, `refine`
+  10 000 seeds under plain, ASan and UBSan and 1 000 under MSan and TSan;
+  `make -C kernel test` exit 0, `mutate` 68 of 68; `make -C glibc/test
+  check` exit 0, `mutate` 62 of 62; libports' test seeds 1-7 on 1, 2 and 4
+  CPUs 20 of 21 (seed 3 on 1 CPU left an empty log; two reruns 7 of 7);
+  `make -C kernel check` on joist-dev2 with GLIBCTEST, HELLO and PAGERTR
+  from the rebuild: exit 0, 123 selftests, 35 artifacts reproducible.
+- **The owner's answers (2026-12-03):** Q1, a kernel change, model first:
+  `thread_suspend` no longer aborts what it stops (Mach's suspend; a
+  blocked thread stays blocked, its reply delivered while suspended;
+  `thread_abort` the one way to end a wait), so the interrupt comes first
+  as designed. Q2, the kernel's ABI layer settles a thread's pending
+  outputs on `thread_read_regs` and `thread_write_regs`. Joist's MIG
+  passes a routine's `waittime` to the Call's timeout. These are part 2
+  (0010's amendment first, for the owner's acceptance); part 1, built
+  here, is committed as it is.

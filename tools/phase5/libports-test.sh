@@ -41,8 +41,10 @@ clang -E -x c -nostdinc -I"$W/headers/include" -I"$SR/usr/include" -I"$T" \
 CFLAGS="-O2 -g -std=gnu11 -fno-stack-protector -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 \
     -Wall -Wno-unused-parameter -Wno-sign-compare"
 # The Hurd's headers as hurd-libs.sh built them, ahead of the Debian ones.
+# glibc's Joist headers for joist-intr.h (Phase 7 step 3: a thread's
+# recorded RPC port).
 INC="-nostdinc -I$H/include -I$G -isystem $RES/include -isystem $SR/usr/include \
-    -isystem $W/headers/include"
+    -isystem $W/headers/include -iquote $here/../../glibc/sysdeps/joist"
 for f in "$T/tst-libports.c" "$G/lptServer.c" "$G/lptUser.c"; do
     # shellcheck disable=SC2086
     "$CC" $CFLAGS $INC -c "$f" -o "$G/$(basename "$f" .c).o"

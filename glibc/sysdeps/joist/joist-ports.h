@@ -114,6 +114,9 @@ extern void __joist_ipc_free (struct joist_thread *t);
    forgotten, then the kernel's calls alone.  */
 extern kern_return_t __joist_thread_forget (thread_t thread);
 extern kern_return_t __joist_thread_end (thread_t thread, int self);
+/* Not one of Mach's gsync flags: the interruptible gsync_wait_intr
+   (RPC_gsync_wait.c), whose aborted wait returns KERN_INTERRUPTED.  */
+#define JOIST_GSYNC_INTR 0x10000
 extern kern_return_t __joist_gsync_wait_call (mach_port_t task,
 					      vm_offset_t addr,
 					      unsigned int val1,

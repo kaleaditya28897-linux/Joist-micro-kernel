@@ -109,6 +109,14 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     glibc-clockstop) kextra="-DAPIC_CLOCK_STOP_NS=300000000u $gwin_k"; root=glibcroot; mods="$gmods"; uextra="$gwin_u"
         ubuild=build/glibc; mmflags="$gmm"
         [ -n "${GLIBCTEST:-}" ] || { echo "selftest $full: SKIPPED (GLIBCTEST unset: tools/phase5/glibc-test.sh)"; return; } ;;
+    # Phase 7 step 3: glibctest's "abort" mode (user/glibctest/abort.c):
+    # Joist's glibc locks as critical sections, and blocked waits ended by
+    # thread_abort, a thread of the test playing the signal thread. The
+    # glibc runs' pool and mm; its arguments its own (GLIBC_MODE), so a
+    # user build of its own.
+    glibc-abort) kextra="$gwin_k"; root=glibcroot; mods="$gmods"; uextra="$gwin_u"; ubuild=build/glibc-abort; mmflags="$gmm"
+        xmake="GLIBC_MODE=abort"; tmo=180
+        [ -n "${GLIBCTEST:-}" ] || { echo "selftest $full: SKIPPED (GLIBCTEST unset: tools/phase5/glibc-test.sh)"; return; } ;;
     # Phase 5 step 10: the Hurd's trans/hello (tools/phase5/hello.sh: HELLO
     # names its ELF, beside it HELLO.helloroot.o), started and attached by
     # glibcroot, which is its first client; the console glibc's tests use.
@@ -426,6 +434,26 @@ run kvm-smp2-glibc 1 "glibc: a long read ok" "glibc: all ok" "glibcroot: exit st
 run kvm-smp4-glibc 1 "glibc: a long read ok" "glibc: all ok" "glibcroot: exit status 0, code 0" "glibcroot: all ok" "root task exited with code 0"
 run kvm-smp1-glibc-clockstop 1 "glibc: nanosleep ok" "glibc: a long read ok" "glibc: all ok" "glibcroot: all ok" "root task exited with code 0"
 run kvm-smp2-glibc-clockstop 1 "glibc: nanosleep ok" "glibc: a long read ok" "glibc: all ok" "glibcroot: all ok" "root task exited with code 0"
+# Phase 7 step 3: Joist's glibc locks as critical sections (a thread
+# suspended in the names lock is deferred, the mark fires as it lets go; a
+# "handler" making RPCs never deadlocks), a blocked RPC interrupted
+# (interrupt_operation answered by a slow server of the test's) and aborted
+# when the server doesn't answer, a lock's futex wait going on after an
+# abort, sem_wait and clock_nanosleep returning EINTR. 1, 2 and 4 CPUs,
+# emulated and under KVM.
+abort_ok="abort: names lock: found in a critical section, marked ok"
+abort_ok2="abort: names lock: the mark fired as it let go ok"
+abort_ok3="abort: handler rpc: never a deadlock, the thread goes on ok"
+abort_ok4="abort: slow server: the answer through interrupt_operation ok"
+abort_ok5="abort: no answer: EINTR by the abort after the timeout ok"
+abort_ok6="abort: no answer: the late reply_write lands nowhere ok"
+abort_ok7="abort: futex: a lock's wait goes on after an abort ok"
+abort_ok8="abort: clock_nanosleep: EINTR with the time left ok"
+for c in glibc-abort smp2-glibc-abort smp4-glibc-abort kvm-smp1-glibc-abort kvm-smp2-glibc-abort kvm-smp4-glibc-abort; do
+    run $c 1 "$abort_ok" "$abort_ok2" "$abort_ok3" "$abort_ok4" "$abort_ok5" "$abort_ok6" "$abort_ok7" "$abort_ok8" \
+        "abort: sem_wait: EINTR after an abort ok" "abort: all ok" "glibcroot: exit status 0, code 0" \
+        "glibcroot: all ok" "root task exited with code 0"
+done
 # Phase 5 step 10: the Hurd's trans/hello, unchanged, on libtrivfs, libports
 # and glibc: started, attached (fsys_startup), its root node taken
 # (fsys_getroot), read, sought, stat'ed, a write refused, then killed while
