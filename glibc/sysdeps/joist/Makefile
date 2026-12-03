@@ -52,6 +52,13 @@ ifeq ($(subdir),elf)
 sysdep-rtld-routines += joist-special
 endif
 
+# A thread stopped as the signal thread will, and libports' cancel
+# (joist-intr.c; Phase 7 step 3): libc's, beside htl, whose thread table
+# it reads.
+ifeq ($(subdir),htl)
+routines += joist-intr
+endif
+
 # The task's address reservations (joist-mem.c, which includes joist-vm.c):
 # one table in a program, as the name table.
 ifeq ($(subdir),mach)

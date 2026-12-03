@@ -35,6 +35,10 @@
 
 /* 16 buckets: 32 names and 16 objects of the task's, made once.  */
 #define JG_BUCKETS 16u
+/* A bucket's lock, a critical section of the calling thread's (Phase 7
+   step 3): its record, as for every Joist lock.  */
+#define JG_CRIT_ENTER() __joist_crit_enter (__joist_thread_self ())
+#define JG_CRIT_LEAVE() __joist_crit_leave (__joist_thread_self ())
 #include "joist-gsync.c"
 
 #define JOIST_SYS_SIGNAL	14
@@ -259,8 +263,25 @@ __joist_gsync_wait (uint64_t notif, uint64_t timeout)
   uint64_t e = __joist_sys (JOIST_SYS_WAIT, recv, timeout, 0, 0, &bits);
   if (e == JOIST_E_STATE && reply_save (self) == 0)
     e = __joist_sys (JOIST_SYS_WAIT, recv, timeout, 0, 0, &bits);
-  return e != JOIST_OK;
+  /* Aborted: 2, and bucket_lock waits again.  */
+  return e == JOIST_E_ABORTED ? JOIST_WAIT_ABORTED : e != JOIST_OK;
 }
+
+/* The mark the signal thread left found as the calling thread T leaves
+   its last critical section (joist-thread.h; Phase 7 step 3, the
+   design's item 1).  The Hurd's _hurd_critical_section_unlock then posts
+   the pending signals to the task's message port (msg_sig_post), so that
+   the signal thread delivers them now.  There is no signal thread yet
+   (Phase 7 step 5 brings it, and this post with it): until then the mark
+   is cleared and counted, which is all a test can see, and nothing is
+   delivered.  No lock and no wait: it runs as the last lock is let go,
+   anywhere a Joist lock is taken.  */
+void
+__joist_crit_pending (struct joist_thread *t)
+{
+  __joist_crit_clear (t);
+}
+rtld_hidden_def (__joist_crit_pending)
 
 uint64_t
 __joist_gsync_now (void)
@@ -277,10 +298,13 @@ __joist_gsync_now (void)
 static uint32_t kept_sc[KEEP_SC];
 __libc_lock_define_initialized (static, sc_lock)
 
+/* sc_lock: a critical section (Phase 7 step 3), as every Joist lock.  */
 uint32_t
 __joist_sc_reuse (void)
 {
   uint32_t sc = 0;
+  struct joist_thread *self = __joist_thread_self ();
+  __joist_crit_enter (self);
   __libc_lock_lock (sc_lock);
   for (unsigned int i = 0; i < KEEP_SC && sc == 0; i++)
     if (kept_sc[i] != 0)
@@ -289,6 +313,7 @@ __joist_sc_reuse (void)
 	kept_sc[i] = 0;
       }
   __libc_lock_unlock (sc_lock);
+  __joist_crit_leave (self);
   return sc;
 }
 rtld_hidden_def (__joist_sc_reuse)
@@ -296,6 +321,8 @@ rtld_hidden_def (__joist_sc_reuse)
 void
 __joist_sc_keep (uint32_t sc)
 {
+  struct joist_thread *self = __joist_thread_self ();
+  __joist_crit_enter (self);
   __libc_lock_lock (sc_lock);
   for (unsigned int i = 0; i < KEEP_SC; i++)
     if (kept_sc[i] == 0)
@@ -305,6 +332,7 @@ __joist_sc_keep (uint32_t sc)
 	break;
       }
   __libc_lock_unlock (sc_lock);
+  __joist_crit_leave (self);
   if (sc != 0)
     unpin (sc);		/* the list is full: given up, unbound or not */
 }
@@ -355,8 +383,34 @@ __joist_gsync_wait_call (mach_port_t task, vm_offset_t addr, unsigned int val1,
   uint64_t expect = quad ? (uint64_t) val2 << 32 | val1 : val1;
   uint64_t timeout = (flags & GSYNC_TIMED)
 		     ? (uint64_t) msec * 1000000u : JG_FOREVER;
-  return __jg_wait (&table, &self->waiter, (const void *) addr, expect, quad,
-		    timeout) == JG_TIMEOUT ? KERN_TIMEDOUT : KERN_SUCCESS;
+  uint64_t deadline = JG_FOREVER;
+  if (timeout != JG_FOREVER)
+    {
+      uint64_t n = now ();
+      deadline = timeout < JG_FOREVER - n ? n + timeout : JG_FOREVER - 1;
+    }
+  for (;;)
+    {
+      int r = __jg_wait (&table, &self->waiter, (const void *) addr, expect,
+			 quad, timeout);
+      if (r != JG_ABORTED)
+	return r == JG_TIMEOUT ? KERN_TIMEDOUT : KERN_SUCCESS;
+      /* Aborted (thread_abort, or a suspend; Phase 7 step 3, the design's
+	 item 3).  gsync_wait_intr (sem_wait's, RPC_gsync_wait.c): Mach's
+	 KERN_INTERRUPTED, the caller's EINTR.  gsync_wait, a lock's: the
+	 word checked again and the wait made again, for the time left,
+	 never EINTR (Mach's mach_msg retries an interrupted receive the
+	 same way: mach/msg.c).  */
+      if (flags & JOIST_GSYNC_INTR)
+	return KERN_INTERRUPTED;
+      if (deadline != JG_FOREVER)
+	{
+	  uint64_t n = now ();
+	  if (n >= deadline)
+	    return KERN_TIMEDOUT;
+	  timeout = deadline - n;
+	}
+    }
 }
 rtld_hidden_def (__joist_gsync_wait_call)
 

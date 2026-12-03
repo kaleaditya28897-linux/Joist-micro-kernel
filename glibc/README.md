@@ -52,7 +52,20 @@ Mach's `.defs` (`mach_port_allocate.c`, `RPC_mach_port_mod_refs.c`, ...).
   cut; `vm_region` says whether it is shared; `msync.c` is Joist's own:
   `MM_REQ_SYNC` for each shared part of the range (`__jv_sync_next`).
   glibc's `mmap` itself is the Hurd's, unchanged.
+- Phase 7 step 3, critical sections and aborts (`docs/phase7-plan.md`):
+  `sysdeps/joist/joist-thread.h`'s count and pending mark
+  (`__joist_crit_enter`, `__joist_crit_leave`; the hook
+  `__joist_crit_pending` in `joist-sync.c`) around every Joist lock in
+  glibc (the names table, the futex buckets, the IPC buffer pool, the
+  scheduling contexts, `mm`'s view and the windows, the break: `brk.c`
+  and a Joist copy of the Hurd's `sbrk.c`); `__joist_mig_call` records
+  the port of the RPC it waits in (`intr_port`), and an aborted Call
+  returns EINTR; `joist-intr.{c,h}`: a thread stopped (or deferred) as the
+  signal thread will, and libports' cancel; a lock's futex wait goes on
+  after an abort, `gsync_wait_intr`'s returns `KERN_INTERRUPTED`.
 - `test/`: host tests (`make check`: the futex queues with real threads on
-  an exact emulation of Joist's notifications, and the reservations
-  against their model, under ASan, UBSan, MSan and TSan), mutations
-  (`make mutate`) and CBMC proofs (`make cbmc`).
+  an exact emulation of Joist's notifications, aborts included, the
+  buckets' locks counted as critical sections; the critical-section count
+  with a POSIX signal handler playing the signal thread (`test_crit.c`);
+  and the reservations against their model, under ASan, UBSan, MSan and
+  TSan), mutations (`make mutate`) and CBMC proofs (`make cbmc`).

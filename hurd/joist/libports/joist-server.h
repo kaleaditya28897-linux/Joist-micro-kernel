@@ -44,5 +44,9 @@ extern int __joist_nosenders_bind (mach_port_t set, mach_port_t *notif);
 extern int __joist_nosenders_wait (mach_port_t notif);
 extern int __joist_nosenders_next (mach_port_t set, uint64_t *badge,
 				   mach_port_mscount_t *mscount);
+/* THREAD's blocking call aborted (glibc's joist-intr.c, Phase 7 step 3),
+   unless it is in one of glibc's Joist critical sections: 0 aborted, 1
+   not (in one), ESRCH not a thread of this task's htl.  */
+extern int __joist_thread_cancel (thread_t thread);
 
 #endif

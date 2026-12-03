@@ -19,12 +19,14 @@ struct notif {
     int bit;
     unsigned waiting;  /* threads blocked in Wait */
     unsigned handed;   /* signals handed to them, not yet taken */
+    unsigned aborts;   /* aborts handed to them (notif_abort), not yet taken */
 };
 
 static struct notif notifs[NOTIF_MAX];
 static unsigned nnotifs;
 static pthread_mutex_t alloc = PTHREAD_MUTEX_INITIALIZER;
-unsigned long notif_signals, notif_waits, notif_timeouts;
+unsigned long notif_signals, notif_waits, notif_timeouts, notif_aborts;
+void (*notif_wait_hook)(uint64_t n);
 
 uint32_t notif_new(void)
 {
@@ -42,7 +44,7 @@ uint32_t notif_new(void)
     pthread_cond_init(&x->c, &a);
     pthread_condattr_destroy(&a);
     x->bit = 0;
-    x->waiting = x->handed = 0;
+    x->waiting = x->handed = x->aborts = 0;
     return n;
 }
 
@@ -61,7 +63,7 @@ unsigned notif_blocked(uint32_t n)
 {
     struct notif *x = &notifs[n];
     pthread_mutex_lock(&x->m);
-    unsigned w = x->waiting - x->handed;
+    unsigned w = x->waiting - x->handed - x->aborts;
     pthread_mutex_unlock(&x->m);
     return w;
 }
@@ -96,9 +98,25 @@ uint64_t __joist_gsync_now(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+int notif_abort(uint32_t n)
+{
+    struct notif *x = &notifs[n];
+    pthread_mutex_lock(&x->m);
+    int any = x->waiting > x->handed + x->aborts;
+    if (any) {
+        x->aborts++;
+        pthread_cond_broadcast(&x->c);
+    }
+    pthread_mutex_unlock(&x->m);
+    return any;
+}
+
 int __joist_gsync_wait(uint64_t n, uint64_t timeout)
 {
     struct notif *x = &notifs[n];
+    if (notif_wait_hook != NULL) {
+        notif_wait_hook(n);
+    }
     struct timespec dl;
     if (timeout != JG_FOREVER) {
         uint64_t d = __joist_gsync_now() + timeout;
@@ -119,10 +137,10 @@ int __joist_gsync_wait(uint64_t n, uint64_t timeout)
     }
     x->waiting++;
     int r = 0;
-    while (x->handed == 0) {
+    while (x->handed == 0 && x->aborts == 0) {
         r = timeout == JG_FOREVER ? pthread_cond_wait(&x->c, &x->m)
                                   : pthread_cond_timedwait(&x->c, &x->m, &dl);
-        if (r == ETIMEDOUT && x->handed == 0) {
+        if (r == ETIMEDOUT && x->handed == 0 && x->aborts == 0) {
             break;
         }
     }
@@ -131,6 +149,19 @@ int __joist_gsync_wait(uint64_t n, uint64_t timeout)
         x->handed--;
         pthread_mutex_unlock(&x->m);
         return 0;
+    }
+    if (x->aborts > 0) {
+        /* thread_abort: the wait ends, the bit stays as it was. */
+        x->aborts--;
+        pthread_mutex_unlock(&x->m);
+        __atomic_fetch_add(&notif_aborts, 1, __ATOMIC_RELAXED);
+        return 2;
+    }
+    /* An abort meant for this thread, which a signal or its time ended
+     * first, does nothing (the kernel's abort of a thread no longer
+     * blocked): no more aborts than threads still blocked. */
+    if (x->aborts > x->waiting - x->handed) {
+        x->aborts = x->waiting - x->handed;
     }
     pthread_mutex_unlock(&x->m);
     __atomic_fetch_add(&notif_timeouts, 1, __ATOMIC_RELAXED);

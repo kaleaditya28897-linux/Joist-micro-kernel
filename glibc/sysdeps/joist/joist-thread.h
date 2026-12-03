@@ -71,7 +71,69 @@ struct joist_thread
      and the answer goes through it (reply_saved, joist-mig.c).  */
   uint32_t reply_obj;		/* its reply object, 0 none yet */
   uint32_t reply_saved;		/* 1: the call it serves is answered there */
+  /* Critical sections (Phase 7 step 3, the design's item 1): CRIT counts
+     the Joist locks of glibc's (the names table, the futex buckets, the
+     IPC buffer pool, the scheduling contexts, mm's view and the windows,
+     the break) the thread holds or is taking: raised before each is
+     taken, lowered after it is released.  Written by the thread alone;
+     read by the signal thread only while the thread is suspended, which
+     marks CRIT_PENDING then instead of running a handler, and the thread,
+     lowering CRIT to 0, finds the mark and calls __joist_crit_pending.
+     No system call: the suspend's entry into the kernel orders the two
+     threads' accesses, and a compiler barrier each side of every change
+     keeps the lock's own accesses on their side of it.  */
+  uint32_t crit;
+  uint32_t crit_pending;	/* 1: a signal waits for CRIT to reach 0 */
+  uint32_t crit_fired;		/* times __joist_crit_pending ran (tests) */
+  /* The port of the RPC the thread is in (Phase 7 step 3, the design's
+     item 2; the Hurd's ss->intr_port): set by __joist_mig_call just
+     before its Call, cleared just after; 0 when in none.  */
+  uint32_t intr_port;
 };
+
+/* The mark found: what the Hurd's _hurd_critical_section_unlock does when
+   signals are pending (joist-sync.c).  T the calling thread's record.  */
+extern void __joist_crit_pending (struct joist_thread *t);
+/* One in a program, ld.so's if it is dynamic (joist-ports.h's rule); here,
+   before the inline functions below use it.  (The host tests have no
+   libc-symbols.h.)  */
+#ifdef rtld_hidden_proto
+rtld_hidden_proto (__joist_crit_pending)
+#endif
+
+/* What __joist_crit_pending does until the signal thread exists (Phase 7
+   step 5): the mark cleared, the firing counted.  */
+static inline void __attribute__ ((unused))
+__joist_crit_clear (struct joist_thread *t)
+{
+  __atomic_store_n (&t->crit_pending, 0, __ATOMIC_RELAXED);
+  __atomic_store_n (&t->crit_fired, t->crit_fired + 1, __ATOMIC_RELAXED);
+}
+
+/* T (the calling thread's record) enters a critical section: before the
+   lock is taken.  */
+static inline void __attribute__ ((unused))
+__joist_crit_enter (struct joist_thread *t)
+{
+  __atomic_store_n (&t->crit, t->crit + 1, __ATOMIC_RELAXED);
+  __atomic_signal_fence (__ATOMIC_SEQ_CST);
+}
+
+/* T leaves one: after the lock is released.  At 0 with the mark set, the
+   hook, once (it clears the mark).  The count is stored before the mark
+   is read: a signal thread that suspends T between the two sees 0 and
+   doesn't mark; one that suspends it before sees 1 and marks, and T then
+   reads the mark.  */
+static inline void __attribute__ ((unused))
+__joist_crit_leave (struct joist_thread *t)
+{
+  __atomic_signal_fence (__ATOMIC_SEQ_CST);
+  uint32_t n = t->crit - 1;
+  __atomic_store_n (&t->crit, n, __ATOMIC_RELAXED);
+  __atomic_signal_fence (__ATOMIC_SEQ_CST);
+  if (n == 0 && __atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED))
+    __joist_crit_pending (t);
+}
 
 /* The first thread's record until its TLS is set up (tls.h).  */
 extern struct joist_thread __joist_thread0;
@@ -87,6 +149,7 @@ extern void __joist_thread_free (struct joist_thread *t);
    thread_suspend, which aborts first: Mach's MACH_RCV_INTERRUPTED; the
    caller waits again, or returns EINTR).  A server thread serving a call
    saves its reply first (reply_obj above).  */
+#define JOIST_WAIT_ABORTED 2
 extern int __joist_thread_wait (struct joist_thread *t, uint64_t bit,
 				uint64_t timeout);
 /* Signal BIT to T.  */

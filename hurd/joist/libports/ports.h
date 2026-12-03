@@ -492,9 +492,9 @@ extern int ports_interrupt_server (struct joist_mig_msg *, struct joist_mig_msg 
 joist_mig_routine_t ports_interrupt_server_routine (const struct joist_mig_msg *);
 
 #ifdef PORTS_JOIST_INTERNAL
-/* Joist: another thread's state is refused in Phase 5 (the owner's design
-   of 2026-11-12), so interrupting a server thread sets its cancel flag
-   and doesn't abort a call it is blocked in (joist.c).  */
+/* Joist: interrupting a server thread sets its cancel flag and, since
+   Phase 7 step 3, aborts the call it is blocked in, as the Hurd's
+   hurd_thread_cancel does (joist.c).  */
 error_t _ports_joist_cancel (thread_t thread);
 # define hurd_thread_cancel(thread) _ports_joist_cancel (thread)
 /* The table of live ports by badge (joist.c), under _ports_htable_lock.  */

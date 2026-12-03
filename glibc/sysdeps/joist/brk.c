@@ -34,6 +34,7 @@
 
 #include "set-hooks.h"
 #include "joist-ports.h"
+#include <tls.h>
 
 /* Up to the page including this address is mapped.  */
 vm_address_t _hurd_data_end;
@@ -57,10 +58,15 @@ int
 __brk (void *inaddr)
 {
   int ret;
+  /* The break's lock: the Hurd's critical section, and Joist's (Phase 7
+     step 3, the design's item 1): the signal thread checks both.  */
+  struct joist_thread *self = __joist_thread_self ();
   HURD_CRITICAL_BEGIN;
+  __joist_crit_enter (self);
   __mutex_lock (&_hurd_brk_lock);
   ret = _hurd_set_brk ((vm_address_t) inaddr);
   __mutex_unlock (&_hurd_brk_lock);
+  __joist_crit_leave (self);
   HURD_CRITICAL_END;
   return ret;
 }

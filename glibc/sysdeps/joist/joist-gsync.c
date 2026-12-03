@@ -27,6 +27,16 @@
 #define store_relaxed(p, v) __atomic_store_n ((p), (v), __ATOMIC_RELAXED)
 #define store_release(p, v) __atomic_store_n ((p), (v), __ATOMIC_RELEASE)
 
+/* A bucket's lock is a critical section (Phase 7 step 3, the design's
+   item 1): the environment's to count (sysdeps/joist: the calling
+   thread's record, joist-sync.c; the host tests: a counter of their own;
+   CBMC: nothing).  Raised before the lock is taken, lowered after it is
+   released.  */
+#ifndef JG_CRIT_ENTER
+# define JG_CRIT_ENTER() ((void) 0)
+# define JG_CRIT_LEAVE() ((void) 0)
+#endif
+
 unsigned int
 __jg_bucket_of (uintptr_t addr)
 {
@@ -67,6 +77,7 @@ static void
 bucket_lock (struct jg_bucket *b)
 {
   uint32_t free = 0;
+  JG_CRIT_ENTER ();
   if (__atomic_compare_exchange_n (&b->lock, &free, 1, 0, __ATOMIC_ACQUIRE,
 				   __ATOMIC_RELAXED))
     return;
@@ -79,6 +90,7 @@ bucket_unlock (struct jg_bucket *b)
 {
   if (__atomic_exchange_n (&b->lock, 0, __ATOMIC_RELEASE) == 2)
     __joist_gsync_signal (b->notif);
+  JG_CRIT_LEAVE ();
 }
 
 /* The word at ADDR (32 or 64 bits).  */
@@ -177,16 +189,18 @@ __jg_wait (struct jg_table *t, struct jg_waiter *self, const void *addr,
 	  uint64_t now = __joist_gsync_now ();
 	  left = now < deadline ? deadline - now : 0;
 	}
-      int timed_out = left == 0 || __joist_gsync_wait (self->notif, left);
+      int r = left == 0 ? 1 : __joist_gsync_wait (self->notif, left);
       if (load_acquire (&self->queued) == 0)
 	return JG_WOKEN;
-      if (!timed_out)
+      if (r == 0)
 	/* A bit left by an earlier wait's wake-up (it timed out as it was
 	   woken): still queued, so wait again.  */
 	continue;
-      /* Out of time: off the queue, unless a wake took it off first (its
-	 signal then stays pending, and makes the next wait's first return
-	 a spurious one, which the loop above absorbs).  */
+      /* Out of time, or the wait aborted (Phase 7 step 3: the caller
+	 decides whether to wait again): off the queue, unless a wake took
+	 it off first (its signal then stays pending, and makes the next
+	 wait's first return a spurious one, which the loop above
+	 absorbs).  */
       b = lock_own_bucket (t, self);
       if (load_relaxed (&self->queued) == 0)
 	{
@@ -199,7 +213,7 @@ __jg_wait (struct jg_table *t, struct jg_waiter *self, const void *addr,
       unlink_after (b, prev, self);
       store_relaxed (&self->queued, 0);
       bucket_unlock (b);
-      return JG_TIMEOUT;
+      return r == 2 ? JG_ABORTED : JG_TIMEOUT;
     }
 }
 

@@ -212,7 +212,10 @@ _hurd_tls_init (tcbhead_t *tcb, bool full)
   /* We always at least start the sigthread anyway.  */
   tcb->multiple_threads = 1;
   if (full)
-    /* Joist: the first thread's record from here on.  */
+    /* Joist: the first thread's record from here on.  No Joist lock is
+       held here, so its critical-section count is 0 (joist-thread.h):
+       the locks taken before this used __joist_thread0's, those after
+       use the TCB's.  */
     tcb->joist = __joist_thread0;
   if (full)
     /* Take over the reply port we've been using.  */

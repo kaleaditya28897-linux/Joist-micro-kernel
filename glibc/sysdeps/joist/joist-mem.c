@@ -26,15 +26,19 @@
 #include "joist-vm.c"
 
 #include <libc-lock.h>
+#include <tls.h>
 
 static struct jv_table table;
 __libc_lock_define_initialized (static, lock)
 
 /* The table starts empty (bss): what start-up mapped (the program, its
    stack) is not in it, so vm_allocate can't place anything there.  */
+/* A critical section (Phase 7 step 3, the design's item 1), as every
+   Joist lock: mm's view is reached from vm_allocate, mmap and malloc.  */
 struct jv_table *
 __joist_vm_lock (void)
 {
+  __joist_crit_enter (__joist_thread_self ());
   __libc_lock_lock (lock);
   return &table;
 }
@@ -44,6 +48,7 @@ void
 __joist_vm_unlock (void)
 {
   __libc_lock_unlock (lock);
+  __joist_crit_leave (__joist_thread_self ());
 }
 rtld_hidden_def (__joist_vm_unlock)
 

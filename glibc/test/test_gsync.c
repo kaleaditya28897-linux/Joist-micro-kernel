@@ -3,6 +3,15 @@
  * Phase 5 step 7): the futex queues on emulated notifications
  * (notif_host.c), with real threads.
  *
+ * Phase 7 step 3: a bucket's lock is a critical section (the Makefile
+ * builds joist-gsync.c with JG_CRIT_ENTER/LEAVE counting in jg_test_crit,
+ * crit_host.h): a thread waits for its own notification at depth 0, for a
+ * bucket's lock at depth 1 or 2 (a requeue holds one bucket as it takes
+ * the other), and every call returns at 0. And aborted waits: a waiter
+ * thread_abort ends returns JG_ABORTED, off its queue; the stress's
+ * mutexes wait again after one (as glibc's gsync_wait does), an aborter
+ * thread aborting waiters and bucket lock waits at random throughout.
+ *
  * Directed tests (a mismatch, a timeout, FIFO wake-ups, a broadcast, a
  * mutating wake, requeues to another bucket and within one), then stress
  * under seeded randomness: mutexes and a broadcast barrier over many
@@ -14,6 +23,7 @@
  * usage: test-gsync [SEEDS [THREADS]] */
 #include "joist-gsync.h"
 #include "notif_host.h"
+#include "crit_host.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -31,9 +41,52 @@ static unsigned failed;
     do {                                                                          \
         if (!(c)) {                                                               \
             fprintf(stderr, "test-gsync: %s:%d: failed: %s\n", __FILE__, __LINE__, #c); \
-            failed++;                                                             \
+            __atomic_fetch_add(&failed, 1, __ATOMIC_RELAXED);                     \
         }                                                                         \
     } while (0)
+
+/* The calling thread's critical sections (a bucket's lock held or being
+ * taken): JG_CRIT_ENTER and JG_CRIT_LEAVE (crit_host.h). */
+static __thread int crit_depth;
+static unsigned long crit_bad;
+
+void jg_test_crit(int d)
+{
+    crit_depth += d;
+    if (crit_depth < 0 || crit_depth > 2) {
+        if (__atomic_fetch_add(&crit_bad, 1, __ATOMIC_RELAXED) == 0) {
+            fprintf(stderr, "test-gsync: critical sections at depth %d\n", crit_depth);
+        }
+        __atomic_fetch_add(&failed, 1, __ATOMIC_RELAXED);
+    }
+}
+
+/* Every Wait: on a bucket's notification (the first JG_BUCKETS made,
+ * setup) inside its lock's critical section; on a thread's own outside
+ * any. */
+static void crit_at_wait(uint64_t n)
+{
+    int ok = n < JG_BUCKETS ? crit_depth >= 1 : crit_depth == 0;
+    if (!ok) {
+        if (__atomic_fetch_add(&crit_bad, 1, __ATOMIC_RELAXED) == 0) {
+            fprintf(stderr, "test-gsync: a wait on %s at critical depth %d\n",
+                    n < JG_BUCKETS ? "a bucket's lock" : "a thread's own notification", crit_depth);
+        }
+        __atomic_fetch_add(&failed, 1, __ATOMIC_RELAXED);
+    }
+}
+
+/* After every call: no critical section left. */
+static void crit_none(void)
+{
+    if (crit_depth != 0) {
+        if (__atomic_fetch_add(&crit_bad, 1, __ATOMIC_RELAXED) == 0) {
+            fprintf(stderr, "test-gsync: a call returned at critical depth %d\n", crit_depth);
+        }
+        __atomic_fetch_add(&failed, 1, __ATOMIC_RELAXED);
+        crit_depth = 0;
+    }
+}
 
 static void setup(unsigned nthreads)
 {
@@ -107,6 +160,7 @@ static void *waiter(void *p)
 {
     struct waitarg *a = p;
     a->result = __jg_wait(&T, &W[a->i], a->addr, a->expect, 0, a->timeout);
+    crit_none();
     return NULL;
 }
 
@@ -210,10 +264,60 @@ static void directed(void)
     pthread_join(th[0], NULL);
     CHECK(a[0].result == JG_TIMEOUT);
     check_empty("requeued timeout");
+
+    /* Phase 7 step 3: aborted waits. Untimed and timed, each off its
+     * queue: a wake after finds nobody. */
+    for (int timed = 0; timed < 2; timed++) {
+        a[0] = (struct waitarg){0, same_a, *same_a, timed ? 5000000000ull : JG_FOREVER, -1};
+        pthread_create(&th[0], NULL, waiter, &a[0]);
+        until_blocked(0);
+        CHECK(notif_abort((uint32_t)W[0].notif) == 1);
+        pthread_join(th[0], NULL);
+        CHECK(a[0].result == JG_ABORTED);
+        CHECK(__jg_wake(&T, same_a, 1, 0, 0, 0) == 0);
+        check_empty(timed ? "aborted timed wait" : "aborted wait");
+    }
+    /* One aborted of three in a queue: the others keep their order. */
+    for (unsigned i = 0; i < 3; i++) {
+        a[i] = (struct waitarg){i, same_a, *same_a, JG_FOREVER, -1};
+        pthread_create(&th[i], NULL, waiter, &a[i]);
+        until_blocked(i);
+    }
+    CHECK(notif_abort((uint32_t)W[1].notif) == 1);
+    pthread_join(th[1], NULL);
+    CHECK(a[1].result == JG_ABORTED);
+    CHECK(__jg_check(&T, MAXT) == 0);
+    CHECK(__jg_wake(&T, same_a, 0, 0, 0, 0) == 1);
+    pthread_join(th[0], NULL);
+    CHECK(a[0].result == JG_WOKEN);
+    CHECK(__jg_wake(&T, same_a, 0, 0, 0, 0) == 1);
+    pthread_join(th[2], NULL);
+    CHECK(a[2].result == JG_WOKEN);
+    check_empty("one aborted of three");
+    /* Woken first, then aborted: the abort finds it no longer waiting. */
+    a[0] = (struct waitarg){0, same_a, *same_a, JG_FOREVER, -1};
+    pthread_create(&th[0], NULL, waiter, &a[0]);
+    until_blocked(0);
+    CHECK(__jg_wake(&T, same_a, 0, 0, 0, 0) == 1);
+    (void)notif_abort((uint32_t)W[0].notif);
+    pthread_join(th[0], NULL);
+    CHECK(a[0].result == JG_WOKEN);
+    check_empty("woken, then aborted");
+    /* Requeued, then aborted from its new bucket. */
+    a[0] = (struct waitarg){0, same_a, *same_a, JG_FOREVER, -1};
+    pthread_create(&th[0], NULL, waiter, &a[0]);
+    until_blocked(0);
+    CHECK(__jg_requeue(&T, same_a, other, 0, 1) == 0);
+    CHECK(notif_abort((uint32_t)W[0].notif) == 1);
+    pthread_join(th[0], NULL);
+    CHECK(a[0].result == JG_ABORTED);
+    CHECK(__jg_wake(&T, other, 1, 0, 0, 0) == 0);
+    check_empty("requeued, then aborted");
 }
 
 /* Stress. */
 static unsigned nthreads = 8;
+static unsigned long notif_aborts_total, aborted_total;
 static unsigned long seed;
 #define NLOCKS 6u
 static uint32_t *lockw[NLOCKS];
@@ -231,8 +335,14 @@ static uint64_t rnd(uint64_t *s)
     return *s;
 }
 
+static unsigned long aborted_returned;
+
 static void note(int r)
 {
+    crit_none();
+    if (r == JG_ABORTED) {
+        __atomic_fetch_add(&aborted_returned, 1, __ATOMIC_RELAXED);
+    }
     if (r == JG_WOKEN) {
         __atomic_fetch_add(&woken_returned, 1, __ATOMIC_RELAXED);
     } else if (r == JG_TIMEOUT) {
@@ -243,11 +353,13 @@ static void note(int r)
 static void wake(const void *addr, int all)
 {
     unsigned n = __jg_wake(&T, addr, all, 0, 0, 0);
+    crit_none();
     __atomic_fetch_add(&woken_reported, n, __ATOMIC_RELAXED);
 }
 
 /* Drepper's mutex on the queues: 0 free, 1 held, 2 held and waited for;
- * a timed attempt gives up (and doesn't count) on a timeout. */
+ * a timed attempt gives up (and doesn't count) on a timeout; an aborted
+ * wait checks and waits again (glibc's gsync_wait, joist-sync.c). */
 static int mutex_lock(unsigned self, uint32_t *m, uint64_t timeout)
 {
     uint32_t c = 0;
@@ -291,6 +403,25 @@ static void barrier(unsigned self)
 
 #define ROUNDS 6u
 #define ITERS 300u
+
+/* Aborts at random as the stress runs: of the workers' own waits and of
+ * the buckets' lock waits (thread_abort doesn't know which a thread is
+ * in). */
+static int abort_done;
+static unsigned long aborts_given;
+
+static void *aborter(void *p)
+{
+    uint64_t s = seed * 104729u + 3u;
+    (void)p;
+    while (!__atomic_load_n(&abort_done, __ATOMIC_ACQUIRE)) {
+        uint32_t n = rnd(&s) % 4u == 0 ? (uint32_t)T.b[rnd(&s) % JG_BUCKETS].notif
+                                       : (uint32_t)W[rnd(&s) % nthreads].notif;
+        aborts_given += (unsigned long)notif_abort(n);
+        usleep((useconds_t)(rnd(&s) % 300u));
+    }
+    return NULL;
+}
 
 static void *worker(void *p)
 {
@@ -339,13 +470,20 @@ static void stress(unsigned long s)
     woken_reported = woken_returned = timeouts = 0;
     barrier_count = 0;
     barrier_lock = 0;
-    pthread_t th[MAXT];
+    aborts_given = aborted_returned = 0;
+    abort_done = 0;
+    pthread_t th[MAXT], ab;
+    pthread_create(&ab, NULL, aborter, NULL);
     for (unsigned i = 0; i < nthreads; i++) {
         pthread_create(&th[i], NULL, worker, (void *)(uintptr_t)i);
     }
     for (unsigned i = 0; i < nthreads; i++) {
         pthread_join(th[i], NULL);
     }
+    __atomic_store_n(&abort_done, 1, __ATOMIC_RELEASE);
+    pthread_join(ab, NULL);
+    notif_aborts_total += aborts_given;
+    aborted_total += aborted_returned;
     unsigned long total = 0;
     for (unsigned i = 0; i < NLOCKS; i++) {
         total += counter[i];
@@ -456,6 +594,7 @@ int main(int argc, char **argv)
     }
     pthread_t wd;
     pthread_create(&wd, NULL, watchdog, NULL);
+    notif_wait_hook = crit_at_wait;
     pick_addresses();
     directed();
     unsigned long reported = 0, tos = 0;
@@ -467,7 +606,12 @@ int main(int argc, char **argv)
         reported += woken_reported;
         tos += timeouts;
     }
-    printf("test-gsync: directed, and %lu seeds of %u threads: %lu wake-ups, %lu timeouts; %u failed\n",
-           seeds, nthreads, reported, tos, failed);
+    printf("test-gsync: directed, and %lu seeds of %u threads: %lu wake-ups, %lu timeouts, "
+           "%lu aborts (%lu returned JG_ABORTED); %u failed\n",
+           seeds, nthreads, reported, tos, notif_aborts_total, aborted_total, failed);
+    if (aborted_total == 0 && seeds > 0) {
+        fprintf(stderr, "test-gsync: no wait was ever aborted\n");
+        failed++;
+    }
     return failed != 0;
 }

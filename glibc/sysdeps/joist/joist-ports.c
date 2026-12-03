@@ -26,14 +26,23 @@
 #include "joist-names.c"
 
 #include <libc-lock.h>
+#include <tls.h>
 
 static struct jn_table table;
 static int table_made;
 __libc_lock_define_initialized (static, lock)
 
+/* A critical section (Phase 7 step 3, the design's item 1): every RPC
+   takes this lock, so a signal handler's RPC on a thread interrupted
+   holding it would wait for itself.  The count is the calling thread's:
+   __joist_thread0 before its TLS is set up (start-up; tls.h copies it,
+   at 0, into the TCB), its TCB's after; a thread ending
+   (pt-thread-terminate.c) takes the lock only while its TCB is still its
+   own, and the kernel's calls after it take none.  */
 struct jn_table *
 __joist_ports_lock (void)
 {
+  __joist_crit_enter (__joist_thread_self ());
   __libc_lock_lock (lock);
   if (!table_made)
     {
@@ -48,6 +57,7 @@ void
 __joist_ports_unlock (void)
 {
   __libc_lock_unlock (lock);
+  __joist_crit_leave (__joist_thread_self ());
 }
 rtld_hidden_def (__joist_ports_unlock)
 

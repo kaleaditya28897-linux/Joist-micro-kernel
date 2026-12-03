@@ -65,3 +65,13 @@ routine lpt_unalias(
 	target: lpt_t;
 	id: int;
 	n: int);
+
+/* Phase 7 step 3: sleep MS milliseconds in one sleep (no polling of the
+   interrupt flag, as lpt_slow does), and answer how long it slept: an
+   interrupt_operation from the client must end the sleep (libports'
+   hurd_thread_cancel now aborts the server thread's blocking call), and
+   the answer is then the partial time, not an error. */
+routine lpt_sleep(
+	target: lpt_t;
+	ms: int;
+	out slept: int);

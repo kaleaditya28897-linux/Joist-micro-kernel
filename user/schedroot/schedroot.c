@@ -333,12 +333,27 @@ static void set_own_thread(void)
     }
 }
 
+/* The other thread's sleep: the root suspends it while it sleeps, and a
+ * suspend aborts the Recv it sleeps in (core.h: "Stop the thread (aborting
+ * a blocking operation first)"), which then returns J_E_ABORTED once the
+ * thread is resumed: no failure here. (Seen in Phase 7 step 3's run of
+ * smp4-sched under load: the thread was still blocked when suspended,
+ * where it usually has just timed out; the hand-off's Q1.) */
+static void set_sleep(uint64_t ns)
+{
+    struct j_msg m = {0};
+    uint64_t e = j_recv(nobody, &m, ns);
+    if (e != J_E_TIMEOUT && e != J_E_ABORTED) {
+        die("set tls: a Recv on an endpoint nobody sends to neither timed out nor was aborted");
+    }
+}
+
 static void set_other_thread(void)
 {
     for (;;) {
         set_seen = fs0(); /* (its base is set before it first runs) */
         set_reads = set_reads + 1u;
-        sleep_ns(J_MS);
+        set_sleep(J_MS);
     }
 }
 

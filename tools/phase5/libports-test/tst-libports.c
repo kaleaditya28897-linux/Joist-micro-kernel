@@ -23,7 +23,15 @@
  * pager capability): its requests served as the port's, one alias a port
  * and a badge taken refused, its send rights keeping the port as the
  * port's own do until their no-senders (cleaned once, after both kinds
- * went), the alias gone with its port, destroyed or cleaned. */
+ * went), the alias gone with its port, destroyed or cleaned.
+ *
+ * Phase 7 step 3: an RPC whose server thread is blocked in one sleep,
+ * interrupted by the client's interrupt_operation (as its signal thread
+ * will send it): libports' hurd_thread_cancel aborts the server thread's
+ * sleep (where Phase 5 set its flag only, and the sleep ran to its end),
+ * and the server answers with what it did, the time it slept. The client's
+ * thread records the RPC's port while it waits (glibc's intr_port, the
+ * Hurd's ss->intr_port), and clears it after. */
 #define _GNU_SOURCE 1
 #include <errno.h>
 #include <hurd/ports.h>
@@ -35,11 +43,21 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <hurd/interrupt.h>
 #include "lpt_types.h"
 #include "lpt_U.h"
 #include "lpt_S.h"
+#include "joist-intr.h"
 
 int lpt_server (struct joist_mig_msg *in, struct joist_mig_msg *out);
+
+/* The test's requests, and interrupt_operation (libports' own server), as
+   a Hurd server's demuxer chains them.  */
+static int
+lpt_demux (struct joist_mig_msg *in, struct joist_mig_msg *out)
+{
+  return lpt_server (in, out) || ports_interrupt_server (in, out);
+}
 
 #define POOL 3
 #define IDS 256
@@ -171,6 +189,19 @@ S_lpt_slow (lpt_obj_t o, int ms, int *pk)
   return r;
 }
 
+kern_return_t
+S_lpt_sleep (lpt_obj_t o, int ms, int *slept)
+{
+  if (o == NULL)
+    return EOPNOTSUPP;
+  __atomic_add_fetch (&arrived, 1, __ATOMIC_SEQ_CST);
+  struct timespec t = { ms / 1000, (ms % 1000) * 1000000L }, rem = { 0, 0 };
+  int r = nanosleep (&t, &rem);
+  int left = r == 0 ? 0 : (int) (rem.tv_sec * 1000 + rem.tv_nsec / 1000000);
+  *slept = ms - left;
+  return 0;
+}
+
 static kern_return_t
 make_obj (struct port_bucket *b, int id, mach_port_t *right)
 {
@@ -296,7 +327,7 @@ S_lpt_unalias (lpt_obj_t o, int id, int n)
 static void *
 one_thread (void *arg)
 {
-  ports_manage_port_operations_one_thread (arg, lpt_server, 0);
+  ports_manage_port_operations_one_thread (arg, lpt_demux, 0);
   return NULL;
 }
 
@@ -309,7 +340,7 @@ hook (void)
 static void *
 multithread (void *arg)
 {
-  ports_manage_port_operations_multithread (arg, lpt_server, 0, 0, hook);
+  ports_manage_port_operations_multithread (arg, lpt_demux, 0, 0, hook);
   return NULL;
 }
 
@@ -721,6 +752,50 @@ part_interrupt (void)
   CHECK (c.r == EINTR && took < 2500);
 }
 
+/* Phase 7 step 3: the server thread blocked in one sleep; the client's
+   interrupt_operation ends it, and the answer is the time slept.  */
+struct sleeper
+{
+  pthread_t t;
+  int ms, slept;
+  kern_return_t r;
+};
+
+static void *
+sleep_client (void *arg)
+{
+  struct sleeper *c = arg;
+  c->r = lpt_sleep (s2, c->ms, &c->slept);
+  return NULL;
+}
+
+static void
+part_interrupt_blocked (void)
+{
+  struct sleeper c = { .ms = 3000 };
+  int a0 = __atomic_load_n (&arrived, __ATOMIC_SEQ_CST);
+  uint64_t t0 = now_ms ();
+  spawn (&c.t, sleep_client, &c);
+  CHECK (WAIT_FOR (__atomic_load_n (&arrived, __ATOMIC_SEQ_CST) > a0, 2000));
+  sleep_ms (50);		/* in its sleep */
+  /* The client's thread waits in its Call, the port recorded.  */
+  struct joist_thread *rec = __joist_pthread_record (c.t, NULL);
+  uint32_t port = rec != NULL ? __atomic_load_n (&rec->intr_port,
+						 __ATOMIC_SEQ_CST) : 0;
+  CHECK (port == s2);
+  kern_return_t ir = interrupt_operation (s2, 1000);
+  pthread_join (c.t, NULL);
+  uint64_t took = now_ms () - t0;
+  uint32_t after = rec != NULL ? __atomic_load_n (&rec->intr_port,
+						  __ATOMIC_SEQ_CST) : 1;
+  printf ("interrupt, blocked: the RPC's port %s while it waited; "
+	  "interrupt_operation %d; answered %d, slept %d of %d ms, after %llu ms\n",
+	  port == s2 ? "recorded" : "NOT recorded", ir, c.r, c.slept, c.ms,
+	  (unsigned long long) took);
+  CHECK (ir == 0 && c.r == 0 && c.slept >= 40 && c.slept < 2000
+	 && took < 2500 && after == 0);
+}
+
 /* A client killed while the server works on its call: the server's reply
    fails and is dropped, and it goes on serving.  */
 static void
@@ -844,6 +919,7 @@ main (int argc, char **argv)
   part_destroyed ();
   part_alias ();
   part_interrupt ();
+  part_interrupt_blocked ();
   part_kills ();
 
   printf ("tst-libports: %s (%d failed)\n", failures ? "FAIL" : "PASS",

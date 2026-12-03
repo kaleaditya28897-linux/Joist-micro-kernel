@@ -361,3 +361,109 @@
 -- replace
   *file = 0;
 
+
+# Phase 7 step 3: the critical-section count (joist-thread.h, test_crit.c)
+# and the buckets' locks as critical sections, aborted waits
+# (joist-gsync.c, test_gsync.c).
+
+== crit-not-lowered sysdeps/joist/joist-thread.h
+-- find
+  __atomic_store_n (&t->crit, n, __ATOMIC_RELAXED);
+-- replace
+  (void) 0;
+
+== crit-not-raised sysdeps/joist/joist-thread.h
+-- find
+  __atomic_store_n (&t->crit, t->crit + 1, __ATOMIC_RELAXED);
+-- replace
+  (void) 0;
+
+== crit-mark-ignored sysdeps/joist/joist-thread.h
+-- find
+  if (n == 0 && __atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED))
+-- replace
+  if (0)
+
+== crit-hook-at-any-depth sysdeps/joist/joist-thread.h
+-- find
+  if (n == 0 && __atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED))
+-- replace
+  if (__atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED))
+
+== crit-mark-read-before-count sysdeps/joist/joist-thread.h
+-- find
+  uint32_t n = t->crit - 1;
+  __atomic_store_n (&t->crit, n, __ATOMIC_RELAXED);
+  __atomic_signal_fence (__ATOMIC_SEQ_CST);
+  if (n == 0 && __atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED))
+    __joist_crit_pending (t);
+-- replace
+  uint32_t n = t->crit - 1;
+  uint32_t p = __atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED);
+  __atomic_signal_fence (__ATOMIC_SEQ_CST);
+  for (volatile int i = 0; i < 8; i++)
+    ;
+  __atomic_store_n (&t->crit, n, __ATOMIC_RELAXED);
+  if (n == 0 && p)
+    __joist_crit_pending (t);
+
+== crit-hook-keeps-mark sysdeps/joist/joist-thread.h
+-- find
+  __atomic_store_n (&t->crit_pending, 0, __ATOMIC_RELAXED);
+-- replace
+  (void) 0;
+
+== gsync-bucket-not-critical sysdeps/joist/joist-gsync.c
+-- find
+  uint32_t free = 0;
+  JG_CRIT_ENTER ();
+-- replace
+  uint32_t free = 0;
+
+== gsync-bucket-critical-after-lock sysdeps/joist/joist-gsync.c
+-- find
+  uint32_t free = 0;
+  JG_CRIT_ENTER ();
+  if (__atomic_compare_exchange_n (&b->lock, &free, 1, 0, __ATOMIC_ACQUIRE,
+				   __ATOMIC_RELAXED))
+    return;
+  while (__atomic_exchange_n (&b->lock, 2, __ATOMIC_ACQUIRE) != 0)
+    __joist_gsync_wait (b->notif, JG_FOREVER);
+-- replace
+  uint32_t free = 0;
+  if (__atomic_compare_exchange_n (&b->lock, &free, 1, 0, __ATOMIC_ACQUIRE,
+				   __ATOMIC_RELAXED))
+    {
+      JG_CRIT_ENTER ();
+      return;
+    }
+  while (__atomic_exchange_n (&b->lock, 2, __ATOMIC_ACQUIRE) != 0)
+    __joist_gsync_wait (b->notif, JG_FOREVER);
+  JG_CRIT_ENTER ();
+
+== gsync-bucket-not-left sysdeps/joist/joist-gsync.c
+-- find
+    __joist_gsync_signal (b->notif);
+  JG_CRIT_LEAVE ();
+-- replace
+    __joist_gsync_signal (b->notif);
+
+== gsync-abort-as-timeout sysdeps/joist/joist-gsync.c
+-- find
+      return r == 2 ? JG_ABORTED : JG_TIMEOUT;
+-- replace
+      return JG_TIMEOUT;
+
+== gsync-abort-stays-queued sysdeps/joist/joist-gsync.c
+-- find
+      if (r == 0)
+	/* A bit left by an earlier wait's wake-up (it timed out as it was
+	   woken): still queued, so wait again.  */
+	continue;
+-- replace
+      if (r == 0)
+	/* A bit left by an earlier wait's wake-up (it timed out as it was
+	   woken): still queued, so wait again.  */
+	continue;
+      if (r == 2)
+	return JG_ABORTED;

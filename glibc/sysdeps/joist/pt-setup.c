@@ -77,6 +77,12 @@ __pthread_setup (struct __pthread *thread,
     return 0;
 
 
+  /* Joist: no critical section, no mark and no RPC yet (Phase 7 step 3:
+     the record starts so whatever the TCB's memory held).  */
+  thread->tcb->joist.crit = 0;
+  thread->tcb->joist.crit_pending = 0;
+  thread->tcb->joist.crit_fired = 0;
+  thread->tcb->joist.intr_port = 0;
   /* Joist: its notification, before anything can wake it, and its IPC
      buffer (joist-mig.c).  */
   if (__joist_thread_make (&thread->tcb->joist, thread->kernel_thread) != 0)
