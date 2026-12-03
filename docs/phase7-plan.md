@@ -310,3 +310,94 @@ system call 90), built as accepted by a P53 hand-off
   CPU when its base is set, keeps the old base until it next enters the
   kernel: kept as built. `FSGSBASE` stays off, to be revisited with a
   measurement (the amendment).
+
+### Step 3: the design of aborting a thread mid-call (2026-12-03, accepted)
+
+Accepted by the owner, 2026-12-03, as written: every one of the six
+locks a critical section (item 1), the interrupt first and the abort as
+the fallback (item 2), the rest as proposed; built by a P53 hand-off.
+
+What a signal (step 5) needs before it can stop a thread anywhere: Joist's
+own locks in glibc made critical sections, and a thread blocked in a call
+brought out of it without losing what the call did. Phase 5 left both
+here ("Joist's own locks ... become critical sections before a thread can
+be aborted mid-call"; interrupting an RPC "a flag only").
+
+**The hazard.** On the Hurd a signal handler that makes an RPC never meets
+a lock the interrupted code held: Mach's port calls are kernel calls. On
+Joist they aren't: every RPC takes the names table's lock in user mode
+(`joist-mig.c`, `joist-ports.c`). A handler calling `write` (which POSIX
+allows: it is async-signal-safe) on a thread interrupted while holding
+that lock waits for itself for ever. The same holds for each lock below
+that an async-signal-safe call can reach.
+
+**Joist's own locks in glibc** (all in `sysdeps/joist`):
+
+| Lock | Guards | Reached from |
+|---|---|---|
+| the names table (`__joist_ports_lock`) | port names on capability slots | every RPC, every `mach_port_*`, thread creation and end |
+| the futex buckets (`joist-gsync.c`, a spin bit each) | each bucket's queue of waiters | every contended lock, `sem_post`, condition variables |
+| the IPC buffer pool (`ipc_lock`, `joist-mig.c`) | free per-thread IPC pages | thread creation and end |
+| the scheduling contexts (`sc_lock`, `joist-sync.c`) | a server thread's borrowed context | a server's loop |
+| `mm`'s view (`__joist_vm_lock`, `joist-mem.c`) | regions, the windows' slices | `vm_*`, `mmap`, bulk data through the windows (0032) |
+| the break (`_hurd_brk_lock`, a Hurd mutex) | the heap's end | `malloc`'s `MORECORE` |
+
+**1. Critical sections (proposed: every one of these locks).** A thread
+holding any of them is in a critical section: a per-thread count in its
+Joist record (`struct joist_thread`, in its TCB), raised before the lock is
+taken and lowered after it is released, and a per-thread "signal pending"
+mark. No system call: a plain count, read only by the thread itself and
+by the signal thread while the thread is suspended. The signal thread
+(step 5) suspends the target (`thread_suspend`, which takes it off its
+CPU), reads the count: non-zero, it marks the signal pending and resumes
+it; the target, lowering the count to zero, finds the mark and posts the
+signal to itself, as the Hurd's `_hurd_critical_section_unlock` does. The
+Hurd's own critical sections (`ss->critical_section_lock`) stay as they
+are; the signal thread checks both. Alternative: only the locks an
+async-signal-safe call can reach (the names table, the buckets, `mm`'s
+view); fewer places changed, but a list to keep right as glibc changes.
+
+**2. A blocked call: interrupt first, abort as the fallback (proposed).**
+On the Hurd, `thread_abort` ends the client's wait for the reply, and
+glibc then sends `interrupt_operation` to the server and waits for the
+same reply again (`intr-msg.c`): the server ends the operation and
+answers (`EINTR`, or a partial count), and nothing it did is lost. Joist's
+abort ends the call itself: the reply capability dies, and the server's
+answer gets `E_PEER`. A `write` the server had finished would be lost
+with its count. So on Joist the order is reversed:
+- the signal thread Calls `interrupt_operation` on the port the target is
+  blocked on (the Hurd's `ss->intr_port`, which Joist's MIG call records
+  before the Call), with the Hurd's interrupt timeout;
+- the server (libports' `ports_interrupt_rpcs`, now able to abort its own
+  thread's blocking call: same task) ends the operation and answers; the
+  client's Call returns that answer as any other;
+- only if no answer comes in time, `thread_abort`: the Call returns
+  `MACH_SEND_INTERRUPTED`, glibc `EINTR`, and the server's late answer is
+  lost, as with a dead server (the idempotency table's cases).
+Alternative: abort at once (simpler; loses finished non-idempotent work).
+
+**3. Each kind of wait, after an abort** (`JOIST_E_ABORTED`):
+- a Call (an RPC): as 2; the window slice of the call's bulk data freed
+  by the caller (a server's late `reply_write` meets a dead reply
+  capability, so nothing lands in a freed slice: tested);
+- a server thread's receive (libports' loop): goes round again, its
+  cancel flag seen (`hurd_check_cancel`);
+- a futex wait for a lock (`pthread_mutex_lock`): checks again and waits
+  again, never `EINTR`;
+- an interruptible wait (`pt-block-intr.c`, `sem_wait`, condition
+  variables, `sigsuspend`): `EINTR`;
+- a sleep (`clock_nanosleep`): `EINTR` with the time left.
+
+**4. The kernel unchanged.** `thread_suspend`, `thread_abort`,
+`thread_read_regs`/`write_regs` and Calls with a timeout are there (0010).
+If the build finds the kernel must change, it stops and asks.
+
+**5. Tests**, before signals exist: host tests for the count and the
+pending mark; on Joist a test root whose second thread plays the signal
+thread: a thread suspended while holding the names lock is deferred until
+it releases it, and a "handler" (its registers rewritten to run a
+function) making an RPC then never deadlocks; a client blocked on a slow
+server's RPC gets the server's answer through `interrupt_operation`, and
+`EINTR` by the abort when the server doesn't answer; a futex wait goes on
+waiting; each on 1, 2 and 4 CPUs. Mutations: the count not raised for
+the names lock; the abort before the interrupt.
