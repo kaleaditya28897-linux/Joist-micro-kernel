@@ -18,7 +18,7 @@ permanent; a superseded decision keeps its number and gains a
 | 0007 | External memory objects → page-fault IPC | accepted | Phase 6 |
 | 0008 | `vm_*` → memory manager RPCs | accepted | Phase 4 |
 | 0009 | Exception ports → fault IPC | accepted; revised 2026-10-30 by 0027 (the pager first, for page faults) | Phase 3 |
-| 0010 | Thread state and control capabilities | accepted; amended 2026-12-02 (the TLS base by `thread_set_tls`) | Phase 7 (TLS base) |
+| 0010 | Thread state and control capabilities | accepted; amended 2026-12-02 (the TLS base by `thread_set_tls`) and 2026-12-03 (a suspend that doesn't abort; the record settled) | Phase 7 (TLS base, signals) |
 | 0011 | `fork` / VM inheritance → task create + COW clone | accepted | Phase 4 |
 | 0012 | Device interface → IRQ/IO/MMIO/DMA capabilities | accepted | Phase 10 |
 | 0013 | Privileged ports → boot-time delegation | accepted | Phase 2 |
