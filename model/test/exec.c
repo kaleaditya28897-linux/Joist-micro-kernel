@@ -68,7 +68,8 @@ const char *const jx_op_name[JX_OPS] = {[JX_SPACE_CREATE] = "space_create",
                                         [JX_SC_FALLBACK] = "sc_bind_fallback",
                                         [JX_REGION] = "region",
                                         [JX_SET_PAGER] = "task_set_pager",
-                                        [JX_CAP_READ] = "cap_read"};
+                                        [JX_CAP_READ] = "cap_read",
+                                        [JX_SET_TLS] = "thread_set_tls"};
 
 /* Relative frequency of each operation, out of their sum. */
 static const uint8_t weight[JX_OPS] = {
@@ -86,7 +87,7 @@ static const uint8_t weight[JX_OPS] = {
     [JX_MAP_QUERY] = 3,
     [JX_CONTINUE] = 4,     [JX_GIVE] = 4,
     [JX_OBJ_KILL] = 2,     [JX_COPY_BATCH] = 4,    [JX_TICK] = 6,        [JX_SC_FALLBACK] = 3,
-    [JX_REGION] = 6,       [JX_SET_PAGER] = 3,     [JX_CAP_READ] = 4};
+    [JX_REGION] = 6,       [JX_SET_PAGER] = 3,     [JX_CAP_READ] = 4,    [JX_SET_TLS] = 4};
 
 static uint64_t boot_budget;
 
@@ -730,6 +731,7 @@ struct last {
     uint64_t kind;    /* FAULT: the kind raised */
     uint32_t rcs[2];  /* CAP_READ: two capabilities to read (space, slot) */
     uint32_t rslot[2];
+    uint8_t tls_state; /* SET_TLS: the thread's state, when done */
 };
 
 /* A slot of any live space naming object obj (plus one), chosen among them
@@ -1005,6 +1007,41 @@ static joist_err apply(struct joist_kernel *k, struct jx_source *src, unsigned o
         if (e == JOIST_OK && (joist_thread_read_regs(k, cs, s, &back) != JOIST_OK ||
                               memcmp(&back, &r, sizeof r) != 0)) {
             (void)snprintf(why, whylen, "0010: registers read back differ from those written");
+            *bad = 1;
+        }
+        return e;
+    }
+    case JX_SET_TLS: {
+        /* 0010's amendment: only the thread's TLS base changes, and only
+         * on success; any thread (running, blocked, suspended, on a CPU),
+         * a capability of another type now and then; a base in the user
+         * half 3 times in 4, else at or past its top (the kernel half
+         * among them). The whole model is compared, before and after. */
+        static struct joist_kernel before;
+        uint32_t s = pick_slot(k, src, cs, ch(src, 8) == 0 ? JOIST_OBJ_TASK : JOIST_OBJ_THREAD);
+        uint32_t v = ch(src, 8);
+        uint64_t base = v < 6u   ? step * 0x1000u + ch(src, 4096)
+                        : v == 6u ? JOIST_USER_TOP - 1u - ch(src, 2) + ch(src, 3)
+                                  : (ch(src, 2) == 0 ? UINT64_MAX - ch(src, 4096)
+                                                     : JOIST_USER_TOP + ch(src, 4096));
+        base &= ch(src, 16) == 0 ? 0xfffffffffffff000ull : UINT64_MAX;
+        memcpy(&before, k, sizeof *k);
+        joist_err e = joist_thread_set_tls(k, cs, s, base);
+        const struct joist_cap *c = e == JOIST_OK ? joist__slot_c(k, cs, s) : NULL;
+        if (e == JOIST_OK && (c == NULL || c->type != JOIST_OBJ_THREAD ||
+                              (c->rights & JOIST_R_CONTROL) == 0 || !JOIST_USER_ADDR(base))) {
+            (void)snprintf(why, whylen, "0010: set_tls of 0x%llx through slot %u succeeded",
+                           (unsigned long long)base, s);
+            *bad = 1;
+            return e;
+        }
+        if (c != NULL) {
+            before.th[k->obj[c->obj - 1u].target - 1u].regs.tls = base;
+            ls->tls_state = k->th[k->obj[c->obj - 1u].target - 1u].state;
+        }
+        if (memcmp(&before, k, sizeof *k) != 0) {
+            (void)snprintf(why, whylen, "0010: set_tls (%s) changed more than the TLS base",
+                           joist_err_name(e));
             *bad = 1;
         }
         return e;
@@ -1362,6 +1399,11 @@ int jx_step(struct joist_kernel *k, struct jx_source *src, struct jx_stats *st, 
         st->ident_pairs += (unsigned long)(o[0] != 0 && o[0] == o[1]);
     }
     st->result[op][bucket(e)]++;
+    if (op == JX_SET_TLS && e == JOIST_OK) {
+        st->tls_set[ls.tls_state == JOIST_T_RUNNING     ? 0
+                    : ls.tls_state == JOIST_T_SUSPENDED ? 2
+                                                        : 1]++;
+    }
     if (w > st->max_work[op]) {
         st->max_work[op] = w;
     }

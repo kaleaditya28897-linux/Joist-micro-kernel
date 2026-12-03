@@ -218,7 +218,11 @@ tla-mutate:
 # Operation 35 is cap_read with decision 0033's endpoint identity (two
 # reads, any slots); every operation also checks that an index's generation
 # moves only when its object is freed, and always then (Phase 6 step 5).
-CBMC_OPS  ?= 0 1 2 4 5 7 8 9 10 11 12 13 14 15 16 17 18 20 21 22 23 24 25 26 27 28 29 30 34 35
+# Operation 36 is thread_set_tls (0010's amendment of 2026-12-02; Phase 7
+# step 2), with two threads: only through CONTROL on a live thread and to
+# a user address, and then only that thread's TLS base changes in the
+# whole state; on an error nothing does.
+CBMC_OPS  ?= 0 1 2 4 5 7 8 9 10 11 12 13 14 15 16 17 18 20 21 22 23 24 25 26 27 28 29 30 34 35 36
 CBMC_JOBS ?= 1
 cbmc:
 	@mkdir -p $(BUILD)/cbmc

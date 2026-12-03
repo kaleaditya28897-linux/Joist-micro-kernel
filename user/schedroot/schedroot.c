@@ -296,6 +296,117 @@ static void test_own_tls(void)
     j_puts("sched: own tls ok\n");
 }
 
+/* 7b. The TLS base by thread_set_tls (0010's amendment of 2026-12-02;
+ * Phase 7 step 2), beside the old way above, which still works. First a
+ * thread sets its own base with the one call, which returns like any other
+ * (no flag, no second arrival), and reads %fs:0 through it; a base that
+ * isn't a user address is refused and leaves the base as it was. Then the
+ * root sets another thread's base: before it first runs, and again while
+ * it is suspended, the thread seeing the new base after resume (and the
+ * record showing it meanwhile). */
+static volatile uint64_t set_block[3][2] = {{0x7365742d746c73u, 0}, {0x6261736531u, 0}, {0x6261736532u, 0}};
+static volatile uint64_t set_seen;  /* the own thread's result, then the other's %fs:0 */
+static volatile uint64_t set_reads; /* the other's reads so far */
+static uint64_t set_slot;
+static uint8_t set_stack[2][4096] __attribute__((aligned(16)));
+
+static uint64_t fs0(void)
+{
+    uint64_t v;
+    __asm__ volatile("mov %%fs:0, %0" : "=r"(v));
+    return v;
+}
+
+static void set_own_thread(void)
+{
+    uint64_t e1 = j_thread_set_tls(set_slot, (uint64_t)(uintptr_t)set_block[0]);
+    uint64_t v1 = e1 == J_OK ? fs0() : 0;
+    /* Refused, and the base kept: the kernel half, the first address past
+     * the user half. */
+    uint64_t e2 = j_thread_set_tls(set_slot, 0xffff800000000000ull);
+    uint64_t e3 = j_thread_set_tls(set_slot, 0x0000800000000000ull);
+    uint64_t v2 = e1 == J_OK ? fs0() : 0;
+    set_seen = e1 == J_OK && e2 == J_E_RANGE && e3 == J_E_RANGE && v1 == v2 ? v1
+                                                                         : 1000u + e1 * 100u + e2 * 10u + e3;
+    for (;;) {
+        sleep_ns(1000 * J_MS);
+    }
+}
+
+static void set_other_thread(void)
+{
+    for (;;) {
+        set_seen = fs0(); /* (its base is set before it first runs) */
+        set_reads = set_reads + 1u;
+        sleep_ns(J_MS);
+    }
+}
+
+static int set_wait(uint64_t want)
+{
+    for (unsigned i = 0; i < 200u && set_seen != want; i++) {
+        sleep_ns(J_MS);
+    }
+    return set_seen == want;
+}
+
+static void test_set_tls(void)
+{
+    uint64_t sc = slot_new();
+    must(j_sc_create(sc, 100, 10 * J_MS, 10 * J_MS), "sc_create (set tls)");
+    /* Its own. */
+    set_slot = slot_new();
+    must(j_thread_spawn(J_ROOT_SELF, set_slot, (uint64_t)(uintptr_t)set_own_thread,
+                        (uint64_t)(uintptr_t)(set_stack[0] + sizeof set_stack[0] - 8u)),
+         "thread_spawn (set tls)");
+    must(j_sc_bind(sc, set_slot), "sc_bind (set tls)");
+    if (!set_wait(set_block[0][0])) {
+        j_puts("sched: set tls: its own: the thread saw ");
+        j_putu(set_seen);
+        j_puts("\n");
+    }
+    check(set_seen == set_block[0][0], "thread_set_tls of a thread's own base didn't take");
+    must(j_thread_kill(set_slot), "thread_kill (set tls)");
+    /* Another's: set before it runs, then while suspended. */
+    set_seen = 0;
+    uint64_t sc2 = slot_new();
+    must(j_sc_create(sc2, 100, 10 * J_MS, 10 * J_MS), "sc_create (set tls, other)");
+    uint64_t other = slot_new();
+    must(j_thread_spawn(J_ROOT_SELF, other, (uint64_t)(uintptr_t)set_other_thread,
+                        (uint64_t)(uintptr_t)(set_stack[1] + sizeof set_stack[1] - 8u)),
+         "thread_spawn (set tls, other)");
+    check(j_thread_set_tls(other, 0x0000800000000000ull) == J_E_RANGE, "a base past the user half was taken");
+    must(j_thread_set_tls(other, (uint64_t)(uintptr_t)set_block[1]), "thread_set_tls (before it runs)");
+    must(j_sc_bind(sc2, other), "sc_bind (set tls, other)");
+    int first = set_wait(set_block[1][0]);
+    must(j_thread_suspend(other), "thread_suspend (set tls)");
+    uint64_t reads = set_reads;
+    must(j_thread_set_tls(other, (uint64_t)(uintptr_t)set_block[2]), "thread_set_tls (suspended)");
+    struct j_thread_regs r;
+    must(j_thread_read_regs(other, &r), "thread_read_regs (set tls)");
+    sleep_ns(5 * J_MS);
+    int stayed = set_reads == reads && set_seen == set_block[1][0]; /* still suspended */
+    must(j_thread_resume(other), "thread_resume (set tls)");
+    int second = set_wait(set_block[2][0]);
+    if (!first || !stayed || !second || r.tls != (uint64_t)(uintptr_t)set_block[2]) {
+        j_puts("sched: set tls: another's: first ");
+        j_putu((uint64_t)first);
+        j_puts(", stayed ");
+        j_putu((uint64_t)stayed);
+        j_puts(", second ");
+        j_putu((uint64_t)second);
+        j_puts(", seen ");
+        j_putu(set_seen);
+        j_puts("\n");
+    }
+    check(first, "a base set before a thread first ran wasn't its base");
+    check(stayed, "a suspended thread ran when its base was set");
+    check(r.tls == (uint64_t)(uintptr_t)set_block[2], "the record didn't show the base set");
+    check(second, "a base set while suspended wasn't seen after resume");
+    must(j_thread_kill(other), "thread_kill (set tls, other)");
+    j_puts("sched: set tls ok\n");
+}
+
 /* 8. Each thread's FPU and SSE state is its own (the owner's choice,
  * 2026-11-07: eager FXSAVE, SSE only): two equals on one CPU, taking turns
  * hundreds of times, each find their own xmm0, xmm15 and MXCSR after every
@@ -344,6 +455,7 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     test_donation();
     test_clock(ncpus);
     test_own_tls();
+    test_set_tls();
     test_fpu();
     j_puts("sched: all ok\n");
     j_exit(0);

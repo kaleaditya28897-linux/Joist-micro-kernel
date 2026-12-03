@@ -231,3 +231,82 @@ before any code: 0010's amendment (choice 5's call, named
 2, 6 and 8), both accepted as written.
 
 ## Progress
+
+### Step 2: `thread_set_tls`, model first, then the kernel and glibc (2026-12-02 to 2026-12-03)
+
+0010's amendment of 2026-12-02 (choice 5, the call named `thread_set_tls`,
+system call 90), built as accepted by a P53 hand-off
+(`/srv/joist/handoff/p7-tls`).
+
+- **Built:** `joist_thread_set_tls(k, cs, th_slot, base)` in the kernel
+  core (`kernel/core/fault.c`): `thread_write_regs`'s checks (space, then
+  `E_RANGE`, `E_EMPTY`, `E_TYPE`, `E_RIGHTS` for CONTROL, `E_GONE`), then
+  `E_RANGE` for a base that isn't a user address, nothing changed; then
+  the thread's `regs.tls`, and nothing else: no other register, not its
+  state, queues or CPU. Unlike `write_regs` it doesn't take a thread off
+  another CPU: the way in never saves the base and the way out always
+  loads it, so nothing overwrites a set, and a thread running elsewhere
+  takes the new base at its next way out (*Questions*, Q1).
+- **One rule for a user address:** `JOIST_USER_TOP` and `JOIST_USER_ADDR`
+  in `core.h` (2^47 at the hardware's sizes); the way out's check of the
+  record's base (`run.c`, `enter()`) now uses it, and `run.c` asserts its
+  `USER_TOP` equal, so the call and the exit can't disagree.
+- **Tests:** 6 unit tests (`test_tls.c`): every error in order, the
+  whole model compared unchanged after each; the caller's own thread and
+  another; suspended (stays so); blocked waiting to be received and for
+  the reply (the record after the reply as without the set, but the base);
+  on another CPU (no hook, no change of CPU or `resched`). The property
+  executor's `thread_set_tls` compares the whole model before and after
+  each call (on success only that base differs; on failure nothing), with
+  floors for sets on running, blocked and suspended threads and for each
+  refusal. 371 tests in each of the six builds of `make -C model check`.
+  Invariants unchanged (none needed to change).
+- **Mutations:** 10 (`tls-*`): the address check dropped, the top
+  allowed, a non-user base stored as 0, a refusal that sets, CONTROL
+  dropped, another register set, the whole record set, a set that resumes,
+  one that wakes, one that takes the thread off its CPU. `make -C model
+  mutate`: 461 of 461.
+- **CBMC:** operation 36, with two threads: from any state the invariants
+  accept, any space, slot and base; success only through CONTROL on a
+  live thread and to a user address, then that thread's base is the base,
+  and the whole state (`memcmp` of the kernel struct) is otherwise
+  unchanged, on success or error. **Verified** on joist-dev2: 0 of 13 113
+  properties failed, 1 072 s, 7.5 GB (`memcmp`'s loop needs its own
+  unwinding bound, `run.sh`). Op 0 again with the changed harness: 638 s,
+  verified.
+- **The kernel:** call 90 (`kernel/sys/abi.c`): the thread slot in `RDI`,
+  the base in `RSI`; out `RAX` alone. 3 host tests (`test_abi.c`: the
+  registers in and out, its own, the refusals, blocked in `Wait` and
+  suspended); 4 kernel mutations (the address check, the top, the base's
+  register, the slot's width): `make -C kernel mutate` 68 of 68.
+  `docs/abi.md` (the table, the encoding, "A thread writing its own
+  record"), `user/lib/joist.h` (`j_thread_set_tls`), `trace.py` (90).
+- **schedroot, "set tls"** (beside "own tls", which stays): a thread sets
+  its own base with the call and reads `%fs:0` through it, two refused
+  bases leaving it as it was; another's set before it first runs, and
+  again while suspended, the record showing it, seen after resume. In
+  every `sched` selftest (1, 2, 4 CPUs).
+- **glibc:** every place that sets only the TLS base goes through
+  `__thread_set_state`'s `i386_FSGS_BASE_STATE` (`tls.h`'s `_hurd_tls_new`
+  for start-up's `TLS_INIT_TP`, `_hurd_tls_fork`, htl's `pt-setup.c`);
+  `RPC_thread_set_state.c` makes it the one call 90. No path writes a
+  thread's own record any more, so the flag for the second arrival is
+  gone. The Hurd's code unchanged. glibc rebuilt on the P53 and the
+  programs with it (`~/joist-p5s10/p7tls-wg`, `p7tls-bins`).
+- **Measured** (joist-dev2, 1 CPU under KVM, TSC cycles, the median of 5
+  boots' medians; `glibctest tlsbench`, one kernel, glibctest linked with
+  the exit's glibc or the new one): setting the own base through glibc
+  **1 766 → 316** (5.6 times less; the bare calls 1 732-1 734 the old way,
+  296-300 call 90); htl's `pthread_create` **17 132 → 16 474** (3.8 % less);
+  create and join 42 856 → 42 780, inside the spread between boots.
+- **Runs:** `make -C model check` (371 tests in each of six builds),
+  `mutate` 461 of 461, `refine` 10 000 seeds under plain, ASan and
+  UBSan and 1 000 under MSan and TSan; `make -C kernel test` 64,
+  `mutate` 68 of 68; `make -C glibc/test check`, `mutate` 51 of 51;
+  libports' test seeds 1-7 on 1, 2 and 4 CPUs, 21 of 21; `make -C kernel
+  check` on joist-dev2 with GLIBCTEST, HELLO and PAGERTR from the rebuild:
+  exit 0, 117 selftests, 35 artifacts reproducible.
+- **The owner's answer (2026-12-03):** Q1, a thread running on another
+  CPU when its base is set, keeps the old base until it next enters the
+  kernel: kept as built. `FSGSBASE` stays off, to be revisited with a
+  measurement (the amendment).

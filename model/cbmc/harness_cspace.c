@@ -17,7 +17,9 @@
  * ("A failed operation changes nothing" is left to the property tests, which
  * compare the whole state against shadow models after every step; a
  * byte-wise comparison of the kernel struct costs CBMC more than everything
- * else here.)
+ * else here. Operation 36, thread_set_tls, is the exception: the call is so
+ * small that the comparison is affordable, and "nothing but the base
+ * changes" is what its proof is for: 1 072 s, 7.5 GB, 2026-12-02.)
  *
  * CBMC also checks every array access, pointer and shift on the way, and
  * --unwinding-assertions makes it fail if any loop needed more unwinding than
@@ -26,6 +28,7 @@
 #include "joist/core.h"
 
 #include <stddef.h>
+#include <string.h>
 
 #ifndef JOIST_CBMC_STEPS
 #define JOIST_CBMC_STEPS 3
@@ -41,6 +44,9 @@ struct joist_kernel nondet_kernel(void);
 
 static struct joist_kernel k;
 static uint64_t query[JOIST_QUERY_MAX]; /* map_query's answer (op 16) */
+#if defined(JOIST_CBMC_OP) && JOIST_CBMC_OP == 36
+static struct joist_kernel k0; /* the state before thread_set_tls (op 36) */
+#endif
 
 /* Physical memory, as far as the core sees it (0020, 0021): the pages that
  * hooks.page reaches, holding the page tables' nodes. A node uses only its
@@ -433,6 +439,10 @@ int main(void)
             type0[i] = k.obj[i].type;
         }
 
+#if defined(JOIST_CBMC_OP) && JOIST_CBMC_OP == 36
+        k0 = k;
+        uint64_t base = nondet_u64();
+#endif
         switch (op) {
         case 0:
             e = joist_obj_create(&k, cs, (joist_obj_type)any(JOIST_OBJ_REPLY), b);
@@ -656,6 +666,30 @@ int main(void)
                              "0033: one identity an endpoint, one endpoint an identity");
             break;
         }
+#if defined(JOIST_CBMC_OP) && JOIST_CBMC_OP == 36
+        case 36: {
+            /* thread_set_tls (0010's amendment of 2026-12-02): any space,
+             * slot and base. It succeeds only through a thread capability
+             * with CONTROL, on a live thread, with a user address; then
+             * that thread's TLS base is the base and nothing else in the
+             * whole state differs; on any error nothing at all does. */
+            e = joist_thread_set_tls(&k, cs, a, base);
+            const struct joist_cap *tc = cs < JOIST_MAX_CSPACES ? joist__slot_c(&k0, cs, a) : NULL;
+            __CPROVER_assert(e != JOIST_OK || (tc != NULL && tc->obj != 0 && tc->type == JOIST_OBJ_THREAD &&
+                                               (tc->rights & JOIST_R_CONTROL) != 0 &&
+                                               !k0.obj[tc->obj - 1u].dead && JOIST_USER_ADDR(base)),
+                             "0010: set_tls only through CONTROL on a live thread, to a user address");
+            if (e == JOIST_OK) {
+                uint32_t t = k0.obj[tc->obj - 1u].target - 1u;
+                __CPROVER_assert(t < JOIST_MAX_THREADS && k.th[t].regs.tls == base,
+                                 "0010: set_tls sets the thread's base");
+                k0.th[t].regs.tls = base;
+            }
+            __CPROVER_assert(memcmp(&k0, &k, sizeof k) == 0,
+                             "0010: set_tls changes nothing but that base");
+            break;
+        }
+#endif
         default:
             e = joist_task_destroy(&k, cs, a);
             break;

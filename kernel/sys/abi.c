@@ -230,6 +230,11 @@ int abi_syscall(struct abi_env *env, uint32_t t)
     case ABI_TASK_SET_PAGER:
         e = joist_task_set_pager(k, cs, slot_arg(a0), slot_arg(a1), u32_arg(a2));
         break;
+    case ABI_THREAD_SET_TLS:
+        /* The base alone: no other register is written, so the thread
+         * needn't be resumed exactly (env->exact) as after write_regs. */
+        e = joist_thread_set_tls(k, cs, slot_arg(a0), a1);
+        break;
     case ABI_FRAME_SPLIT:
         e = joist_frame_split(k, cs, slot_arg(a0), a1, slot_arg(a2));
         break;

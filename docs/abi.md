@@ -396,6 +396,7 @@ a thread; nothing else is checked (0010).
 | Operation | Arguments | Results, in check order | Effect | Bound |
 |---|---|---|---|---|
 | `thread_read_regs` / `thread_write_regs` | thread slot, register record | `E_RANGE`/`E_DEAD` (space), `E_RANGE`, `E_EMPTY`, `E_TYPE`, `E_RIGHTS` (CONTROL), `E_GONE` | the thread's register record: one fixed record per architecture (pc, sp, the TLS base, the general registers), never a family of flavours | O(1) |
+| `thread_set_tls` (0010's amendment of 2026-12-02) | thread slot, base | as above, then `E_RANGE` (base not a user address: below 2^47, the rule every exit to user mode applies to the record's TLS base, `JOIST_USER_ADDR`) | sets the thread's TLS base and nothing else: no other register, not its state, its queues or its CPU (a suspended thread stays suspended, a blocked one blocked, and gets its call's outputs when it wakes). For the caller's own thread in effect when the call returns; for another, the next time the kernel puts it into user mode, on whichever CPU (a thread running now on another CPU goes on with its old base until it next enters the kernel). The record's TLS base is the same field: `thread_read_regs` shows it, `thread_write_regs` sets it too | O(1) |
 | `thread_abort` | thread slot | as above | a thread blocked in `Call`, `Recv` or `Wait`, or waiting for a reply, wakes with `E_ABORTED` (glibc's `EINTR`); a caller that stops waiting leaves the server's reply capability stale (its `Reply` gets `E_PEER`). A running or suspended thread is left alone | O(1) |
 | `thread_suspend` | thread slot | as above | aborts a blocking operation first, then stops the thread; twice is not an error | O(1) |
 | `thread_resume` | thread slot | as above, then `E_STATE` (not suspended) | the thread runs again | O(1) |
@@ -414,12 +415,16 @@ thread, that the pc is in the user half, the flags are user flags and the
 TLS base is a user address. A thread blocked in a call still gets that
 call's outputs when it wakes, over what was written.
 
-**A thread writing its own record** (glibc sets its TLS base so, 0010)
-resumes at the record's pc with every register as written, the call's
+**A thread writing its own record** (how glibc set its TLS base in Phase
+5-6; since Phase 7 step 2 it uses `thread_set_tls`, one call that changes
+nothing else) resumes at the record's pc with every register as written, the call's
 outputs (`RAX`) written after. A record it read of itself holds the pc that
 read returns to, so it goes back there: code that reads, changes and writes
 its own record keeps a flag in memory, which no register write restores, to
-tell the second arrival from the first (`user/schedroot`, "own tls").
+tell the second arrival from the first (`user/schedroot`, "own tls"; still
+allowed, and still tested). `thread_set_tls` has none of this: it returns
+to its caller like any call, `RAX` the result and every other register as
+it was (`user/schedroot`, "set tls").
 
 **The FPU and SSE registers** (x86_64; the owner's choice, 2026-11-07:
 eager FXSAVE, SSE only; Phase 5 step 7, glibc's first run) are a thread's
@@ -632,7 +637,9 @@ notifications, 70-71 a thread's registers (`thread_read_regs`,
 `RDX`, `region_map` takes the virtual page in `R8` and the permissions in
 `R9`), 86-88 bulk data (`thread_window`, `reply_read`,
 `reply_write`: decision 0032; the bytes copied in `RDX`), 89 `task_set_pager`
-(decision 0027). `thread_spawn` takes the new thread's pc and sp, so it
+(decision 0027), 90 `thread_set_tls` (0010's amendment of 2026-12-02:
+the thread slot in `RDI`, the base in `RSI`; out, `RAX` the result alone,
+`RDX` and every other register the caller's). `thread_spawn` takes the new thread's pc and sp, so it
 starts where its creator says; `cap_read` also returns a frame's size in
 pages, or an endpoint's identity (0033), in `R10`; `cap_copy_batch` takes its flags in `R8` and returns `done`
 in `RDX` and `skipped` in `R8`. A slot argument wider than 32 bits is out of range, never

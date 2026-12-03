@@ -478,6 +478,140 @@ JT_TEST(abi_thread_regs_own)
     JT_CHECK(clean());
 }
 
+/* ---- Phase 7 step 2: thread_set_tls (0010's amendment of 2026-12-02) ---- */
+
+/* A task (root's slot 2) with a thread *bp (root's slot 3) whose registers
+ * are all set to something; *a is the root's acting thread. */
+static void tls_world(joist_thread *a, uint32_t *bp)
+{
+    *bp = 0;
+    JT_REQUIRE(joist_thread_create(&k, root, a) == JOIST_OK);
+    JT_REQUIRE(sys(*a, ABI_TASK_CREATE, 10, 2, 0, 0) == ABI_DONE &&
+               k.th[*a].regs.r[ABI_RAX] == JOIST_OK);
+    JT_REQUIRE(sys(*a, ABI_THREAD_SPAWN, 2, 3, 0x401000, 0x7000) == ABI_DONE &&
+               k.th[*a].regs.r[ABI_RAX] == JOIST_OK);
+    uint32_t b = k.obj[k.cs[root].slot[3].obj - 1u].target - 1u;
+    *bp = b;
+    for (unsigned i = 0; i < JOIST_REGS; i++) {
+        k.th[b].regs.r[i] = 0x100u + i;
+    }
+    k.th[b].regs.tls = 0x5000;
+    k.th[b].regs.flags = 0x246;
+    memset(env.exact, 0, sizeof env.exact);
+}
+
+/* RDI the thread slot, RSI the base; out, RAX the result and nothing else:
+ * RDX and every other register as the caller had them. The thread set has
+ * its TLS base changed, and nothing else; it isn't marked to be resumed
+ * exactly (no register of its is written that the way out could clobber). */
+JT_TEST(abi_thread_set_tls)
+{
+    setup();
+    joist_thread a;
+    uint32_t b;
+    tls_world(&a, &b);
+    struct joist_regs bw = k.th[b].regs;
+    k.th[a].regs.r[ABI_R8] = 0x88;
+    k.th[a].regs.r[ABI_R12] = 0x1212;
+    JT_CHECK(sys(a, ABI_THREAD_SET_TLS, 3, 0x7f0000001000ull, 0xdd, 0x10) == ABI_DONE);
+    JT_CHECK(k.th[a].regs.r[ABI_RAX] == JOIST_OK && k.th[a].regs.r[ABI_RDX] == 0xdd &&
+             k.th[a].regs.r[ABI_RDI] == 3 && k.th[a].regs.r[ABI_RSI] == 0x7f0000001000ull &&
+             k.th[a].regs.r[ABI_R10] == 0x10 && k.th[a].regs.r[ABI_R8] == 0x88 &&
+             k.th[a].regs.r[ABI_R12] == 0x1212);
+    bw.tls = 0x7f0000001000ull;
+    JT_CHECK(memcmp(&k.th[b].regs, &bw, sizeof bw) == 0);
+    JT_CHECK(env.exact[b] == 0 && env.exact[a] == 0);
+    /* Its own: b, through its capability to itself (slot 0 of its task). */
+    JT_REQUIRE(sys(a, ABI_CAP_GIVE, 2, 3, 0, JOIST_R_CONTROL | JOIST_R_GRANT) == ABI_DONE &&
+               k.th[a].regs.r[ABI_RAX] == JOIST_OK);
+    bw = k.th[b].regs;
+    JT_CHECK(sys(b, ABI_THREAD_SET_TLS, 0, 0x602000, 0, 0) == ABI_DONE);
+    JT_CHECK(k.th[b].regs.r[ABI_RAX] == JOIST_OK && k.th[b].regs.tls == 0x602000);
+    bw.tls = 0x602000;
+    bw.r[ABI_RAX] = JOIST_OK;
+    bw.r[ABI_RDI] = 0;
+    bw.r[ABI_RSI] = 0x602000;
+    bw.r[ABI_RDX] = 0;
+    bw.r[ABI_R10] = 0;
+    JT_CHECK(memcmp(&k.th[b].regs, &bw, sizeof bw) == 0); /* pc, sp, flags: as they were */
+    /* The last user address, and 0, are bases. */
+    JT_CHECK(sys(a, ABI_THREAD_SET_TLS, 3, 0x00007fffffffffffull, 0, 0) == ABI_DONE &&
+             k.th[a].regs.r[ABI_RAX] == JOIST_OK && k.th[b].regs.tls == 0x00007fffffffffffull);
+    JT_CHECK(sys(a, ABI_THREAD_SET_TLS, 3, 0, 0, 0) == ABI_DONE &&
+             k.th[a].regs.r[ABI_RAX] == JOIST_OK && k.th[b].regs.tls == 0);
+    JT_CHECK(clean());
+}
+
+JT_TEST(abi_thread_set_tls_refusals)
+{
+    setup();
+    joist_thread a;
+    uint32_t b;
+    tls_world(&a, &b);
+    JT_REQUIRE(sys(a, ABI_CAP_DERIVE, 3, 5, JOIST_R_GRANT, 0) == ABI_DONE &&
+               k.th[a].regs.r[ABI_RAX] == JOIST_OK);
+    struct joist_regs bw = k.th[b].regs;
+    /* The capability's errors first, whatever the base; then the base:
+     * not a user address (the way out's rule, JOIST_USER_ADDR). */
+    struct {
+        uint64_t slot, base;
+        joist_err want;
+    } c[] = {
+        {4, 0x6000, JOIST_E_EMPTY},
+        {4, UINT64_MAX, JOIST_E_EMPTY},
+        {1ull << 32 | 3u, 0x6000, JOIST_E_RANGE}, /* a slot wider than 32 bits */
+        {JOIST_CSPACE_SLOTS, 0x6000, JOIST_E_RANGE},
+        {2, 0x6000, JOIST_E_TYPE},                /* the task */
+        {5, 0x6000, JOIST_E_RIGHTS},              /* no CONTROL */
+        {5, UINT64_MAX, JOIST_E_RIGHTS},
+        {3, 0x0000800000000000ull, JOIST_E_RANGE}, /* the first that isn't */
+        {3, 0xffff800000000000ull, JOIST_E_RANGE}, /* the kernel half */
+        {3, 0x0000800000001000ull, JOIST_E_RANGE},
+        {3, UINT64_MAX, JOIST_E_RANGE},
+    };
+    for (unsigned i = 0; i < sizeof c / sizeof c[0]; i++) {
+        JT_CHECK(sys(a, ABI_THREAD_SET_TLS, c[i].slot, c[i].base, 0, 0) == ABI_DONE &&
+                 k.th[a].regs.r[ABI_RAX] == c[i].want);
+        JT_CHECK(memcmp(&k.th[b].regs, &bw, sizeof bw) == 0);
+    }
+    JT_CHECK(JOIST_USER_TOP == 0x0000800000000000ull); /* run.c's USER_TOP */
+    /* A dead thread. */
+    JT_REQUIRE(sys(a, ABI_THREAD_KILL, 3, 0, 0, 0) == ABI_DONE && k.th[a].regs.r[ABI_RAX] == JOIST_OK);
+    JT_CHECK(sys(a, ABI_THREAD_SET_TLS, 3, 0x6000, 0, 0) == ABI_DONE &&
+             k.th[a].regs.r[ABI_RAX] == JOIST_E_GONE);
+    JT_CHECK(clean());
+}
+
+/* A thread blocked in Wait, its base set meanwhile: it stays blocked, and
+ * when it wakes its call's outputs are written as ever (RAX, RDX the bits),
+ * with the new base; suspended, it stays suspended. */
+JT_TEST(abi_thread_set_tls_blocked_and_suspended)
+{
+    setup();
+    joist_thread a;
+    uint32_t b;
+    tls_world(&a, &b);
+    joist_cspace child = k.obj[k.cs[root].slot[2].obj - 1u].target - 1u;
+    JT_REQUIRE(joist_obj_create(&k, child, JOIST_OBJ_NOTIFICATION, 1) == JOIST_OK &&
+               joist_cap_mint(&k, child, 1, 4, JOIST_R_SEND, 0x8) == JOIST_OK);
+    JT_REQUIRE(sys(b, ABI_WAIT, 1, JOIST_FOREVER, 0, 0) == ABI_WAITING);
+    JT_CHECK(sys(a, ABI_THREAD_SET_TLS, 3, 0x603000, 0, 0) == ABI_DONE &&
+             k.th[a].regs.r[ABI_RAX] == JOIST_OK);
+    JT_CHECK(k.th[b].state == JOIST_T_BLOCKED_WAIT && env.pending[b] == 1);
+    uint32_t c;
+    JT_REQUIRE(joist_thread_create(&k, child, &c) == JOIST_OK);
+    JT_REQUIRE(joist_signal(&k, c, 4) == JOIST_OK);
+    abi_complete(&env, b);
+    JT_CHECK(k.th[b].regs.r[ABI_RAX] == JOIST_OK && k.th[b].regs.r[ABI_RDX] == 0x8 &&
+             k.th[b].regs.tls == 0x603000 && k.th[b].regs.pc == 0x401000);
+    JT_REQUIRE(sys(a, ABI_THREAD_SUSPEND, 3, 0, 0, 0) == ABI_DONE);
+    JT_CHECK(sys(a, ABI_THREAD_SET_TLS, 3, 0x604000, 0, 0) == ABI_DONE &&
+             k.th[a].regs.r[ABI_RAX] == JOIST_OK);
+    JT_CHECK(k.th[b].state == JOIST_T_SUSPENDED && k.th[b].regs.tls == 0x604000);
+    JT_CHECK(sys(a, ABI_THREAD_RESUME, 3, 0, 0, 0) == ABI_DONE && k.th[b].state == JOIST_T_RUNNING);
+    JT_CHECK(clean());
+}
+
 JT_TEST(abi_thread_regs_refusals)
 {
     setup();

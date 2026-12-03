@@ -496,3 +496,17 @@ seq32-compared @@ ../kernel/core/ipc.c @@ if (k->th[c].state != JOIST_T_BLOCKED_
 seq32-reused @@ ../kernel/core/ipc.c @@ uint64_t seq = r->call_seq; @@ uint64_t seq = (uint32_t)r->call_seq;
 seq32-destroyed @@ ../kernel/core/ipc.c @@ uint64_t seq = r->call_seq + 1u; @@ uint64_t seq = (uint32_t)(r->call_seq + 1u);
 seq32-task-thread @@ ../kernel/core/task.c @@ uint64_t seq = r->call_seq; /* survives slot reuse (see ipc.c) */ @@ uint64_t seq = (uint32_t)r->call_seq;
+
+# thread_set_tls (0010's amendment of 2026-12-02; Phase 7 step 2): the user
+# address check, CONTROL, another register changed, the thread resumed,
+# woken or taken off its CPU, a refusal that changes the base.
+tls-user-address-unchecked @@ ../kernel/core/fault.c @@     if (!JOIST_USER_ADDR(base)) { @@     if (0) {
+tls-user-top-allowed @@ ../kernel/core/fault.c @@     if (!JOIST_USER_ADDR(base)) { @@     if (base > JOIST_USER_TOP) {
+tls-non-user-as-zero @@ ../kernel/core/fault.c @@     if (!JOIST_USER_ADDR(base)) { @@     if (!JOIST_USER_ADDR(base)) { base = 0; } if (0) {
+tls-refusal-sets @@ ../kernel/core/fault.c @@ return JOIST_E_RANGE; /* as the way out would refuse it: nothing changes */ @@ k->th[t].regs.tls = base; return JOIST_E_RANGE;
+tls-control-unchecked @@ ../kernel/core/fault.c @@ joist_err e = thread_of(k, cs, th_slot, &t); /* CONTROL, as write_regs */ @@ joist_err e = thread_of(k, cs, th_slot, &t); if (e == JOIST_E_RIGHTS) { const struct joist_cap *mc = joist__slot_c(k, cs, th_slot); t = k->obj[mc->obj - 1u].target - 1u; e = k->obj[mc->obj - 1u].dead ? JOIST_E_GONE : JOIST_OK; }
+tls-sets-another-register @@ ../kernel/core/fault.c @@     k->th[t].regs.tls = base; @@     k->th[t].regs.tls = base; k->th[t].regs.r[JOIST_REGS - 1u] = base;
+tls-sets-the-whole-record @@ ../kernel/core/fault.c @@     k->th[t].regs.tls = base; @@     k->th[t].regs = (struct joist_regs){.tls = base};
+tls-resumes @@ ../kernel/core/fault.c @@     k->th[t].regs.tls = base; @@     k->th[t].regs.tls = base; if (k->th[t].state == JOIST_T_SUSPENDED) { k->th[t].state = JOIST_T_RUNNING; joist__rq_sync(k, t); }
+tls-wakes @@ ../kernel/core/fault.c @@     k->th[t].regs.tls = base; @@     k->th[t].regs.tls = base; { uint8_t st_ = k->th[t].state; if (st_ == JOIST_T_BLOCKED_SEND || st_ == JOIST_T_BLOCKED_RECV || st_ == JOIST_T_BLOCKED_REPLY || st_ == JOIST_T_BLOCKED_WAIT) { joist__cancel(k, t, JOIST_E_ABORTED); } }
+tls-off-cpu @@ ../kernel/core/fault.c @@     k->th[t].regs.tls = base; @@     joist__off_cpu(k, t); k->th[t].regs.tls = base;

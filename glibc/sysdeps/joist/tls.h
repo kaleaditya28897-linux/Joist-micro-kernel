@@ -23,7 +23,9 @@
    capability, its notification, its IPC buffer), and the first thread's
    record, used before TLS exists, moves into its TCB when TLS is set up.
    The TLS base itself is set as the Hurd sets it, through
-   thread_set_state, which Joist's Mach layer gives (RPC_thread_set_state.c).  */
+   thread_set_state, which Joist's Mach layer gives (RPC_thread_set_state.c:
+   since Phase 7 step 2, its i386_FSGS_BASE_STATE is the one system call
+   thread_set_tls, 0010's amendment of 2026-12-02).  */
 
 #ifndef _X86_64_TLS_H
 #define _X86_64_TLS_H

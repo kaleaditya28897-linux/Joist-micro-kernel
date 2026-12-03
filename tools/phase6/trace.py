@@ -31,7 +31,7 @@ SYS = {1: 'debug_write', 2: 'exit', 3: 'debug_counters', 10: 'call', 11: 'recv',
        65: 'request_deadname', 70: 'thread_read_regs', 71: 'thread_write_regs',
        72: 'ipc_buffer', 80: 'region_create', 81: 'region_add', 82: 'region_map',
        83: 'region_unmap', 84: 'region_protect', 86: 'thread_window', 87: 'reply_read',
-       88: 'reply_write', 89: 'task_set_pager'}
+       88: 'reply_write', 89: 'task_set_pager', 90: 'thread_set_tls'}
 ENTRY, EXIT, IDLE, WAKE, IRQ, TIMER = 1, 2, 3, 4, 5, 6
 FOREVER = (1 << 64) - 1
 SYSCALL, TIMER_VECTOR = 256, 32

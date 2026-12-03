@@ -39,6 +39,7 @@
 
 #define USER_LO          0x400000ull
 #define USER_TOP         0x0000800000000000ull
+_Static_assert(USER_TOP == JOIST_USER_TOP, "one rule for a user address: the TLS base's (0010)");
 #define USER_STACK_PAGES 8u
 #ifndef ROOT_BUDGET
 #define ROOT_BUDGET      4096u /* the root task's quota of objects */
@@ -1565,7 +1566,7 @@ static __attribute__((noreturn)) void enter(struct cpu *c, uint32_t t, int hande
     }
     /* The TLS base: written only when it changes (the write is slow, and
      * a thread can't change it behind the kernel's back: FSGSBASE is off). */
-    uint64_t tls = r->tls < USER_TOP ? r->tls : 0;
+    uint64_t tls = JOIST_USER_ADDR(r->tls) ? r->tls : 0; /* thread_set_tls's rule (core.h) */
     if (tls != c->cur_tls) {
         wrmsr(MSR_FS_BASE, tls);
         c->cur_tls = tls;

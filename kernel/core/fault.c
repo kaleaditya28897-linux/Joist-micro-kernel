@@ -60,6 +60,26 @@ joist_err joist_thread_write_regs(struct joist_kernel *k, joist_cspace cs, joist
     return e;
 }
 
+/* 0010's amendment of 2026-12-02: the TLS base alone, no read-modify-write
+ * of the record. Not taken off its CPU (as write_regs takes it, to keep
+ * the record whole): the base is in no saved register (the way in never
+ * writes it, the way out loads it), so nothing of the thread's can
+ * overwrite this, and its state, queues and CPU stay as they are. */
+joist_err joist_thread_set_tls(struct joist_kernel *k, joist_cspace cs, joist_slot th_slot,
+                               uint64_t base)
+{
+    uint32_t t;
+    joist_err e = thread_of(k, cs, th_slot, &t); /* CONTROL, as write_regs */
+    if (e != JOIST_OK) {
+        return e;
+    }
+    if (!JOIST_USER_ADDR(base)) {
+        return JOIST_E_RANGE; /* as the way out would refuse it: nothing changes */
+    }
+    k->th[t].regs.tls = base;
+    return JOIST_OK;
+}
+
 static int blocked(const struct joist_thread_rec *r)
 {
     return r->state == JOIST_T_BLOCKED_SEND || r->state == JOIST_T_BLOCKED_RECV ||

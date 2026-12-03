@@ -142,10 +142,16 @@ for arg in "$@"; do
     unwind=4
     unwindset=""
     sizes=$(printf '%s' "$SIZES" | sed 's/@SPACES@/2/')
-    # 0025's operations (17-21) need two threads, for a loan to stand.
-    case $op in 1[7-9]|2[01])
+    # 0025's operations (17-21) need two threads, for a loan to stand;
+    # thread_set_tls (36, 0010's amendment of 2026-12-02) two, so the
+    # thread set may be the caller's own or another.
+    case $op in 1[7-9]|2[01]|36)
         sizes=$(printf '%s' "$sizes" | sed 's/-DJOIST_MAX_THREADS=1u/-DJOIST_MAX_THREADS=2u/') ;;
     esac
+    # 36 compares the whole state before and after (memcmp of the kernel
+    # struct, 2028 bytes at these sizes): CBMC's memcmp loop gets a bound
+    # above that (a constant count, so it unrolls only as far as it runs).
+    case $op in 36) unwindset="--unwindset memcmp.0:8192" ;; esac
     # Receiving, waiting and the timer's wake-ups (19-21) exhaust 12 GB with
     # two spaces: one space, one capability a message, and no IPC buffers.
     case $op in 19|2[01])
