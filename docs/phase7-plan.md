@@ -190,9 +190,10 @@ phase and gives it its own exit criterion so that an overrun shows.
 2. **`set_tls_base`**, model first, then the kernel.
 3. **Locks as critical sections** in Joist's glibc files, so a thread can
    be aborted mid-call; then `thread_abort` on a blocked RPC.
-4. **`stubfs` and `procstub`**, with glibc's file calls against them
-   (`open`, `read`, `write`, `stat`, directories), `fd-read.c`'s loop.
-5. **Signals:** the signal thread as exception handler, `kill` through the
+4. **`stubfs`**, with glibc's file calls against it (`open`, `read`,
+   `write`, `stat`, directories), `fd-read.c`'s loop. (`procstub` moved
+   to step 5: the owner, 2026-12-08.)
+5. **`procstub` and signals:** the signal thread as exception handler, `kill` through the
    message port, `sigaction`, handlers, `SA_RESTART`, `pager_memcpy`'s
    recovery.
 6. **`fork`:** `mm`'s clone with file mappings, the capability copy,
@@ -613,3 +614,76 @@ item 2 is now built as written.
   thread's fault keeps it stopped into its second fault call: confirmed.
   Q2, `waittime` 0 becomes 1 ns (a Joist Call can't have 0): confirmed.
   The two CBMC failures were the proof's (above), fixed by the owner.
+
+### Step 4: the design of the stub filesystem (2026-12-08, accepted)
+
+Accepted by the owner, 2026-12-08, as written: `procstub` moves to step
+5 (item 1, the order of work changed), `stubfs` as items 2-7; built by a
+P53 hand-off.
+
+0034 decided the three stub servers; this settles what step 4 builds of
+them and how a program meets them.
+
+**1. `stubfs` in step 4, `procstub` with signals (step 5).** A program
+given a process server's port (`INIT_PORT_PROC`) runs the Hurd's
+`_hurd_proc_init`: it starts the signal thread and registers its message
+port (`proc_setmsgport`), and the signal thread's loop needs the message
+port and `mach_msg` that step 5 brings (Phase 5 left `mach_msg`
+unprovided). So step 4 builds `stubfs` and glibc's file calls against it,
+with programs started as now (no proc port; the pid from the bootstrap
+port), and `procstub` moves to step 5, where the signal thread first
+needs it; `fork`'s and `wait`'s parts follow in step 6. *(changes the
+plan's order of work: step 4 was "stubfs and procstub")*
+
+**2. What `stubfs` is.** A glibc program on libports (Phase 5's, ported),
+one port per open (the Hurd's *peropen*: its offset and open modes), each
+naming a node; serving `fs.defs` and `io.defs` through joistmig, and
+`io_map` through libpager as `pagertr` does (Phase 6). Nodes: a fixed
+table (128, 0034); directories as lists of names; file data in pages from
+a pool (4 MiB writable, 0034), the read-only part's data in the boot
+module's pages, not copied. Single-threaded first (libports' one thread):
+a second thread only if a test needs one.
+
+**3. The read-only part: a `ustar` archive** as a boot module (the
+programs, later `ld.so` and `libc.so`): standard, made by `tar --format
+ustar` with no new tool, a header a file, easy to check. Read once at
+start-up into the node table; a malformed archive stops `stubfs` with
+the reason.
+
+**4. Routines in step 4** (each with a test; any other `MIG_BAD_ID`, 0034):
+- `fs.defs`: `dir_lookup` (paths of several components, `.` and `..`
+  within the tree, `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_DIRECTORY`; no
+  symlinks or translators: `ENOENT`/`ENOTDIR` as POSIX),
+  `dir_mkdir`, `dir_rmdir`, `dir_unlink`, `dir_rename` (within the tree),
+  `dir_readdir`, `file_set_size`, `file_chmod` (mode bits only);
+- `io.defs`: `io_read`, `io_write`, `io_seek`, `io_stat` (with `st_gen`
+  per node: the recovery record of step 8), `io_map` (read-only and
+  writable objects), `io_get_openmodes`/`set_all_openmodes`,
+  `io_duplicate`, `io_identity`.
+Permissions: one user, the mode bits glibc and the tests check;
+`EACCES` for a write to the read-only part.
+
+**5. How a program meets it.** A test root (`stubroot`, after
+`glibcroot`, which plays the exec server as now) starts `mm`, then
+`stubfs` with the archive, gets its root (`fsys_getroot`), and starts the
+glibc program with it as `INIT_PORT_CRDIR` and `INIT_PORT_CWDIR`, the
+console as its descriptors 0-2.
+
+**6. glibc:** Phase 5's carried items on the file path: `fd-read.c` loops
+for a regular file past the windows' 8 MiB (`JOIST_MIG_WINDOW_MAX`), and
+`fd-write.c`'s 4 KiB cap raised to the window's size; `opendir`/
+`readdir` over `dir_readdir`.
+
+**7. Tests:** glibctest's `files` mode on Joist: create, write, read
+back, seek, stat, truncate, rename, unlink, directories made, listed and
+removed; a file past 8 MiB read in one `read`; `mmap` of a `stubfs` file,
+private and shared, written and `msync`ed; `ENOSPC` past the pool,
+`EACCES` on the read-only part, `ENOENT`/`ENOTDIR`/`EEXIST`/`ENOTEMPTY`.
+A client killed mid-request doesn't stop `stubfs` serving another (as
+`pageroot`'s hung pager). Selftests on 1, 2 and 4 CPUs, emulated and
+under KVM, in `kernel check`. glibc's own `io/`, `dirent/` and `stdio-common/`
+tests with `stubfs` under them, against Phase 5's figures (where Phase 5
+had no filesystem, its "no filesystem" failures should now pass or fail
+for a named reason). Mutations: `stubfs` serving a write on the
+read-only part; `fd-read.c` not looping; `dir_lookup` letting `..` out of
+the root.
