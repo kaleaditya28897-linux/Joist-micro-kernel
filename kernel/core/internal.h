@@ -243,6 +243,10 @@ unsigned joist__check_task(const struct joist_kernel *k, char *msg, unsigned msg
 /* Structural invariants of IPC and of notifications/lifetime events.
  * Each returns the number of violations and writes the first into msg if
  * msg_free. */
+/* Thread t was stopped (thread_suspend) before an operation that woke it
+ * and went on at once with another wait (a pager's PASS, 0027): stopped
+ * again, blocked or suspended as it now is (0010, amended 2026-12-03). */
+void joist__stop_again(struct joist_kernel *k, uint32_t t);
 unsigned joist__check_ipc(const struct joist_kernel *k, char *msg, unsigned msglen, int msg_free);
 unsigned joist__check_notify(const struct joist_kernel *k, char *msg, unsigned msglen,
                              int msg_free);

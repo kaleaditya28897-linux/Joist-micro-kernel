@@ -42,7 +42,8 @@ __pthread_block (struct __pthread *thread)
   if (__joist_thread_wait (t, JOIST_BIT_HTL, JG_FOREVER) == 2)
     return EINTR;
 #else
-  /* Aborted (a suspend, say): again, as Mach's mach_msg does.  */
+  /* Aborted (thread_abort: the signal thread's, say): again, as Mach's
+     mach_msg does.  (A suspend aborts nothing: 0010, amended 2026-12-03.)  */
   while (__joist_thread_wait (t, JOIST_BIT_HTL, JG_FOREVER) == 2)
     ;
 #endif

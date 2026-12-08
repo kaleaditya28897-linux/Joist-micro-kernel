@@ -395,11 +395,11 @@ a thread; nothing else is checked (0010).
 
 | Operation | Arguments | Results, in check order | Effect | Bound |
 |---|---|---|---|---|
-| `thread_read_regs` / `thread_write_regs` | thread slot, register record | `E_RANGE`/`E_DEAD` (space), `E_RANGE`, `E_EMPTY`, `E_TYPE`, `E_RIGHTS` (CONTROL), `E_GONE` | the thread's register record: one fixed record per architecture (pc, sp, the TLS base, the general registers), never a family of flavours | O(1) |
+| `thread_read_regs` / `thread_write_regs` | thread slot, register record | `E_RANGE`/`E_DEAD` (space), `E_RANGE`, `E_EMPTY`, `E_TYPE`, `E_RIGHTS` (CONTROL), `E_GONE` | the thread's register record: one fixed record per architecture (pc, sp, the TLS base, the general registers), never a family of flavours. A call of the thread's that has ended (it is suspended or ready, and hasn't run since) is settled into the record first; a read shows the thread's state in the spare word, a write ignores it (0010's amendment of 2026-12-03; below) | O(1) |
 | `thread_set_tls` (0010's amendment of 2026-12-02) | thread slot, base | as above, then `E_RANGE` (base not a user address: below 2^47, the rule every exit to user mode applies to the record's TLS base, `JOIST_USER_ADDR`) | sets the thread's TLS base and nothing else: no other register, not its state, its queues or its CPU (a suspended thread stays suspended, a blocked one blocked, and gets its call's outputs when it wakes). For the caller's own thread in effect when the call returns; for another, the next time the kernel puts it into user mode, on whichever CPU (a thread running now on another CPU goes on with its old base until it next enters the kernel). The record's TLS base is the same field: `thread_read_regs` shows it, `thread_write_regs` sets it too | O(1) |
-| `thread_abort` | thread slot | as above | a thread blocked in `Call`, `Recv` or `Wait`, or waiting for a reply, wakes with `E_ABORTED` (glibc's `EINTR`); a caller that stops waiting leaves the server's reply capability stale (its `Reply` gets `E_PEER`). A running or suspended thread is left alone | O(1) |
-| `thread_suspend` | thread slot | as above | aborts a blocking operation first, then stops the thread; twice is not an error | O(1) |
-| `thread_resume` | thread slot | as above, then `E_STATE` (not suspended) | the thread runs again | O(1) |
+| `thread_abort` | thread slot | as above | a thread blocked in `Call`, `Recv` or `Wait`, or waiting for a reply, wakes with `E_ABORTED` (glibc's `EINTR`); a caller that stops waiting leaves the server's reply capability stale (its `Reply` gets `E_PEER`). A stopped thread (below) is then suspended, not ready. A running or suspended thread is left alone. The one way to end a wait from outside | O(1) |
+| `thread_suspend` | thread slot | as above | stops the thread, **never aborting** (0010's amendment of 2026-12-03; Mach's `thread_suspend`). A running or ready thread is suspended (and taken off its CPU). A blocked one (in `Call`, waiting for a reply, `Recv`, `Wait`) stays in its wait, on its queue, and is marked **stopped**: its operation goes on (the Call is received and answered, the bits arrive, the deadline passes, the peer dies, it is aborted) and when it ends the thread is suspended instead of ready, the call's result in its record. Twice is not an error and changes nothing | O(1) |
+| `thread_resume` | thread slot | as above, then `E_STATE` (neither suspended nor stopped) | a suspended thread runs again; a stopped one loses its mark and stays in its wait, to run when it ends | O(1) |
 | `thread_set_fault` / `task_set_fault` | thread (or task) slot, handler slot, flags | as above for the capability, then `E_RANGE` (handler past the table, or an unknown flag) | names the fault handler: a slot in the thread's (or task's) own space, or none. Nothing is checked until a fault. Flag `NO_THREAD_CAP` (1): page faults to this handler bring no thread capability (Phase 4: the badge names the task, and the reply alone resumes the thread), saving the handler a delete per fault | O(1) |
 | `task_set_pager` (0027) | task slot, pager slot, flags | as `task_set_fault` (a task capability with CONTROL; a thread's is `E_TYPE`) | names the task's **pager**: a slot in the task's own space, or none. Page faults go to it before the exception handler; nothing else does. Checked when a fault happens, as the handlers are. Flag `NO_THREAD_CAP` as above (`mm` sets it) | O(1) |
 
@@ -412,8 +412,36 @@ caller's user memory (writable, for a read) is `E_RANGE` and nothing is
 read or written, never a part. Any values may be written: the kernel
 trusts none of them and checks on every exit to user mode, for every
 thread, that the pc is in the user half, the flags are user flags and the
-TLS base is a user address. A thread blocked in a call still gets that
-call's outputs when it wakes, over what was written.
+TLS base is a user address.
+
+**A call's outputs** (`RAX`, `RDX`, `R9`, `R12`-`R15`) reach a thread's
+record when its call ends and the thread next runs. A read or write of a
+thread whose call has ended but which hasn't run since (suspended, a
+stopped thread whose wait ended, or ready) first writes them into its record
+(0010's amendment of 2026-12-03, item 2): a read shows the call's result
+(`E_ABORTED` after an abort, the answer after a reply), and a write replaces
+it, so a signal handler's registers aren't overwritten at the resume (Mach's
+`thread_get_state`/`thread_set_state` after `thread_abort`). A thread still
+in its call keeps them pending: it gets that call's outputs when its call
+ends, over what was written.
+
+**The spare word** (the 20th, after `R15`) is filled by `thread_read_regs`
+with the thread's state (item 3), as the Hurd's signal code reads the pc in
+the message trap, to know whether the thread is still in its call:
+
+| Bits | Value | The thread |
+|---|---|---|
+| 0-7 | 1 `RUNNING` | running, or ready to |
+| | 2 `BLOCKED_SEND` | in a `Call` not yet received |
+| | 3 `BLOCKED_RECV` | in a `Recv` (or a `ReplyRecv`'s receive) |
+| | 4 `BLOCKED_REPLY` | in a `Call` received, waiting for the reply |
+| | 5 `BLOCKED_WAIT` | in a `Wait` |
+| | 6 `SUSPENDED` | suspended (by `thread_suspend`, or a fault nobody resolved) |
+| 8 | `STOPPED` (0x100) | blocked, and stopped: suspended when its wait ends |
+
+(`core.h`: `JOIST_RS_*`, the model's thread states.) Other bits are 0.
+`thread_write_regs` ignores the word: the record keeps its own (nothing
+the kernel uses).
 
 **A thread writing its own record** (how glibc set its TLS base in Phase
 5-6; since Phase 7 step 2 it uses `thread_set_tls`, one call that changes
@@ -580,7 +608,8 @@ running:
 
 - `thread_suspend`, `thread_kill`, destroying its task, and reading or
   writing its registers take effect before the call returns: the thread is
-  off its CPU, its registers in its record. Whatever it was in the middle
+  off its CPU, its registers in its record (a thread blocked in a call is
+  on no CPU; a suspend leaves it in its call, stopped). Whatever it was in the middle
   of entering the kernel for at that instant is undone, not lost: a system
   call it had not begun is made again when it next runs, and a fault
   happens again.
@@ -673,7 +702,7 @@ nothing else.
 | `E_PEER` | 11 | the other end of a call is gone: the reply capability died unused, or the caller stopped waiting |
 | `E_NOREPLY` | 12 | no reply capability to use (I6) |
 | `E_STATE` | 13 | the thread isn't running, or holds an unused reply capability |
-| `E_ABORTED` | 14 | the blocking operation was cancelled by `thread_abort` or `thread_suspend` (glibc's `EINTR`) |
+| `E_ABORTED` | 14 | the blocking operation was cancelled by `thread_abort` (glibc's `EINTR`; `thread_suspend` never cancels one since 0010's amendment of 2026-12-03) |
 | `BLOCKED` | 15 | not an error: the thread sleeps until woken |
 
 ## Open, before Phase 3 builds on this (as of Phase 1; status updated through Phase 3)

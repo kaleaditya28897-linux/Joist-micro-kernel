@@ -187,7 +187,10 @@ for arg in "$@"; do
     # the faulting task's own space, which the kernel treats no
     # differently; OP/r1, /r2, /r3 split 31 by the route its fault takes
     # (pager, exception handler, the root's with nowhere to go).
-    case $op in 3[0-4])
+    # 37 and 38 (thread_suspend and thread_resume, 0010's amendment of
+    # 2026-12-03) are 34's (thread_abort) sizes: two threads, so the one
+    # stopped may be blocked in a call to the other.
+    case $op in 3[0-4]|3[78])
         sizes=$(printf '%s' "$sizes" | sed "s/-DJOIST_MAX_THREADS=1u/-DJOIST_MAX_THREADS=2u/")
         case $op in 3[1-3]) sizes=$(printf '%s' "$sizes" | sed 's/-DJOIST_MAX_CSPACES=2u/-DJOIST_MAX_CSPACES=1u/') ;; esac
         sizes="$sizes -DJOIST_MSG_CAPS=1u"

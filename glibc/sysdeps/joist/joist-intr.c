@@ -20,21 +20,32 @@
 /* The signal thread is Phase 7 step 5's; these are what it will call,
    usable now by a test's thread playing it (user/glibctest's "abort").
 
-   The design's item 2 (interrupt a blocked RPC first, abort it only if
-   the server doesn't answer in time) is not built here: on this kernel
-   thread_suspend aborts the blocking operation of the thread it stops
-   (kernel/core/fault.c), so a thread found blocked in a Call after the
-   suspend never is: its Call has already ended, JOIST_E_ABORTED, the
-   reply capability dead.  The owner's question (the hand-off's
-   findings.md, Q1).  __joist_thread_interrupt says so in its result.  */
+   Since 0010's amendment of 2026-12-03 (part 2 of step 3) thread_suspend
+   aborts nothing: a thread blocked in a call stays in it, stopped, and
+   the call goes on (it is received, answered, its reply delivered into
+   the thread's record); the thread stops when it ends.  thread_read_regs
+   says where the thread is (the record's spare word, JR_STATE), and
+   settles a call that has ended into the record.  So the design's item 2
+   is built as written: suspend; read; in a critical section, mark and
+   resume; blocked in a Call, interrupt_operation to the server first and
+   thread_abort only if no answer comes; else leave it stopped.  */
 
 #include <pt-internal.h>
 #include <ldsodefs.h>
 #include <mach.h>
 #include <tls.h>
 #include <errno.h>
+#include <time.h>
+#include <sched.h>
+#include <hurd/interrupt.h>
 #include "joist-ports.h"
+#include "joist-state.h"
 #include "joist-intr.h"
+
+/* The Hurd's interrupt timeout (hurd/hurdsig.c), in milliseconds: how
+   long interrupt_operation may take, and then how long the thread's own
+   Call is given to be answered before it is aborted.  */
+extern mach_msg_timeout_t _hurdsig_interrupt_timeout;
 
 struct joist_thread *
 __joist_pthread_record (pthread_t id, thread_t *kthread)
@@ -47,30 +58,108 @@ __joist_pthread_record (pthread_t id, thread_t *kthread)
   return &p->tcb->joist;
 }
 
+/* THREAD's state word (JR_STATE): where it is, as the kernel says; 0 if
+   it can't be read.  */
+static uint64_t
+state_of (thread_t thread)
+{
+  struct joist_regs j;
+  if (joist_regs_read (thread, &j) != KERN_SUCCESS)
+    return 0;
+  return j.r[JR_STATE];
+}
+
+static int
+in_call (uint64_t w)
+{
+  return JOIST_RS_STATE (w) == JOIST_RS_BLOCKED_SEND
+	 || JOIST_RS_STATE (w) == JOIST_RS_BLOCKED_REPLY;
+}
+
+static uint64_t
+now_ns (void)
+{
+  struct timespec t;
+  __clock_gettime (CLOCK_MONOTONIC, &t);
+  return (uint64_t) t.tv_sec * 1000000000u + (uint64_t) t.tv_nsec;
+}
+
+/* Wait up to MS milliseconds for THREAD (stopped in its Call) to leave
+   the Call: 1 if it has (answered: it is suspended with the answer in its
+   record), 0 if it is still in it.  The thread is stopped, so nothing
+   but the Call's end can change its state meanwhile.  Its state polled:
+   first between yields (a server answers an interrupt at once, usually),
+   then every millisecond.  */
+static int
+answered_within (thread_t thread, unsigned int ms)
+{
+  uint64_t end = now_ns () + (uint64_t) ms * 1000000u;
+  for (unsigned int i = 0;; i++)
+    {
+      if (!in_call (state_of (thread)))
+	return 1;
+      if (now_ns () >= end)
+	return 0;
+      if (i < 64)
+	__sched_yield ();
+      else
+	{
+	  struct timespec t = { 0, 1000000L };
+	  (void) __clock_nanosleep (CLOCK_MONOTONIC, 0, &t, NULL);
+	}
+    }
+}
+
 int
 __joist_thread_interrupt (thread_t thread, struct joist_thread *rec,
 			  uint32_t *port)
 {
+  /* Stopped: off its CPU, or if it is in a wait, marked to stop when the
+     wait ends, the wait going on.  */
   if (__thread_suspend (thread) != KERN_SUCCESS)
     return -1;
-  /* Suspended: its record is still (the kernel's entry ordered its last
-     writes before this read).  */
-  if (__atomic_load_n (&rec->crit, __ATOMIC_RELAXED) != 0)
+  /* Its record is still (the kernel's entry ordered its last writes
+     before this read), or it is blocked in a call, where it writes
+     nothing of it.  */
+  uint64_t w = state_of (thread);
+  uint32_t crit = __atomic_load_n (&rec->crit, __ATOMIC_RELAXED);
+  uint32_t p = __atomic_load_n (&rec->intr_port, __ATOMIC_RELAXED);
+  if (port != NULL)
+    *port = p;
+  if (crit != 0)
     {
-      /* In a critical section: marked, and let go on; it calls
+      /* In a critical section: marked, and let go on (its wait, if it is
+	 in one, goes on as if nothing had happened); it calls
 	 __joist_crit_pending as it leaves the last (joist-thread.h).  */
       __atomic_store_n (&rec->crit_pending, 1, __ATOMIC_RELAXED);
       (void) __thread_resume (thread);
       return JOIST_INTR_DEFERRED;
     }
-  uint32_t p = __atomic_load_n (&rec->intr_port, __ATOMIC_RELAXED);
-  if (port != NULL)
-    *port = p;
-  /* Left suspended, for the caller to run a handler on it, then resume
-     it.  In an RPC (its port recorded): if it was blocked in the Call,
-     the suspend ended it (the Call returns EINTR when the thread runs
-     again); if it was about to make it, or had just come back, nothing
-     was ended.  */
+  if (p != 0 && in_call (w))
+    {
+      /* Blocked in an RPC's Call, sent or waiting for the reply: the
+	 server is asked to end it (the Hurd's _hurdsig_abort_rpcs), and
+	 its answer, EINTR or what it finished, is the RPC's.  Only if none
+	 comes is the Call aborted (EINTR, the server's late answer lost).
+	 Resumed either way: the RPC returns, as on the Hurd before the
+	 handler runs.  */
+      int r;
+      kern_return_t ir = __interrupt_operation (p, _hurdsig_interrupt_timeout);
+      if (answered_within (thread, ir == KERN_SUCCESS
+				   ? _hurdsig_interrupt_timeout : 0))
+	r = JOIST_INTR_ANSWERED;
+      else
+	{
+	  (void) __thread_abort (thread);
+	  r = JOIST_INTR_ABORTED;
+	}
+      (void) __thread_resume (thread);
+      return r;
+    }
+  /* Left suspended (or stopped in a wait that isn't an RPC's: a lock, a
+     sleep, a receive), for the caller to run a handler on it, then
+     resume it.  JOIST_INTR_IN_RPC: about to make an RPC or just back
+     from one (its port recorded, but not in the Call).  */
   return p != 0 ? JOIST_INTR_IN_RPC : JOIST_INTR_STOPPED;
 }
 
@@ -94,24 +183,31 @@ record_of (thread_t thread)
    blocking call of THREAD, a thread of this task in the middle of an
    RPC, ended (thread_abort), where Phase 5 set its cancel flag only: so
    a server waiting in a call of its own, a condition or a sleep answers
-   now (EINTR, or what it has done).  Not while it is in a critical
-   section: there its wait is for a Joist lock (a lock's wait goes on
-   after an abort anyway) or a Call to mm, which an abort would end with
-   mm's work done and the caller told it failed; its flag, which the
-   caller has set, is seen at its next hurd_check_cancel.  The count is
-   read without stopping the thread (a suspend would abort the very
-   Call it guards: Q1), so a thread that enters a critical section
-   between the read and the abort can still be aborted in it: Q1's
-   remaining case.  0 aborted (or not blocked: nothing to end), 1 left
-   to its flag (in a critical section), ESRCH not one of htl's.  */
+   now (EINTR, or what it has done).  The Hurd's hurd_thread_cancel's
+   order: suspended (which ends nothing: 0010, amended 2026-12-03), its
+   count read while it can't change, aborted unless it is in a critical
+   section, resumed.  In one, its wait is for a Joist lock (a lock's wait
+   goes on after an abort anyway) or a Call to mm, which an abort would
+   end with mm's work done and the caller told it failed: left to its
+   flag, which the caller has set, seen at its next hurd_check_cancel.
+   Part 1's race (the count read with the thread running, which could
+   enter a critical section and Call mm before the abort) is gone.  0
+   aborted (or not blocked: nothing to end), 1 left to its flag (in a
+   critical section, or the calling thread itself), ESRCH not one of
+   htl's.  */
 int
 __joist_thread_cancel (thread_t thread)
 {
   struct joist_thread *rec = record_of (thread);
   if (rec == NULL)
     return ESRCH;
-  if (__atomic_load_n (&rec->crit, __ATOMIC_RELAXED) != 0)
-    return 1;
-  (void) __thread_abort (thread);
-  return 0;
+  if (rec == __joist_thread_self ())
+    return 1;			/* (hurd_thread_cancel: the flag alone) */
+  if (__thread_suspend (thread) != KERN_SUCCESS)
+    return ESRCH;
+  int crit = __atomic_load_n (&rec->crit, __ATOMIC_RELAXED) != 0;
+  if (!crit)
+    (void) __thread_abort (thread);
+  (void) __thread_resume (thread);
+  return crit;
 }

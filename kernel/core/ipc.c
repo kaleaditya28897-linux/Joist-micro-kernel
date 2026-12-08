@@ -41,11 +41,33 @@ void joist__wake(struct joist_kernel *k, uint32_t t, joist_err result)
         r->fault_route = 0;
         r->state = JOIST_T_SUSPENDED;
     }
+    /* A stopped thread (thread_suspend while it waited; 0010, amended
+     * 2026-12-03): its wait is over, its result in its record, and it
+     * stops here instead of becoming ready. Every way out of a wait comes
+     * through here; a direct hand-over to it then finds it not running
+     * (joist_sched_handed) and switches to no one. */
+    if (r->stopped) {
+        r->stopped = 0;
+        r->state = JOIST_T_SUSPENDED;
+    }
     /* Woken with no context (a passive thread's Recv timed out or was
      * aborted; a passive caller's loan came back empty): its fallback, if
      * it has one (0025). A Call delivered to it next replaces it. */
     joist__sc_fallback(k, t);
     joist__rq_sync(k, t); /* ready: on its queue (or not, if it stopped) */
+}
+
+void joist__stop_again(struct joist_kernel *k, uint32_t t)
+{
+    struct joist_thread_rec *r = &k->th[t];
+    if (r->state == JOIST_T_BLOCKED_SEND || r->state == JOIST_T_BLOCKED_RECV ||
+        r->state == JOIST_T_BLOCKED_REPLY || r->state == JOIST_T_BLOCKED_WAIT) {
+        r->stopped = 1; /* still in a wait: stopped when it ends */
+    } else if (r->state == JOIST_T_RUNNING) {
+        joist__off_cpu(k, t);
+        r->state = JOIST_T_SUSPENDED; /* (a wait that ended at once) */
+        joist__rq_sync(k, t);
+    }
 }
 
 /* ---- endpoint queues: doubly linked through thread records, O(1) ---- */
@@ -679,8 +701,16 @@ static joist_err deliver_reply(struct joist_kernel *k, uint32_t from, uint64_t f
         k->th[c].badge = 0;
         k->th[c].faulting = 0;
         k->th[c].fault_route = 0;
+        /* A stopped thread's fault isn't over: it goes on to its second
+         * call still stopped (0010, amended 2026-12-03), and stops when
+         * that ends, as it would have at the end of the first. */
+        uint8_t stopped = k->th[c].stopped;
+        k->th[c].stopped = 0;
         joist__wake(k, c, JOIST_OK);
         joist__fault_pass(k, c, m->r[1]);
+        if (stopped) {
+            joist__stop_again(k, c);
+        }
         return JOIST_OK;
     }
     deliver(k, from, from_buf, c, m);
@@ -948,6 +978,9 @@ unsigned joist__check_ipc(const struct joist_kernel *k, char *msg, unsigned msgl
     for (uint32_t t = 0; t < JOIST_MAX_THREADS; t++) {
         const struct joist_thread_rec *r = &k->th[t];
         if (r->state == JOIST_T_FREE) {
+            if (r->stopped != 0) {
+                VIOLATION("0010: free thread %u is marked stopped", t);
+            }
             continue;
         }
         if (r->cs >= JOIST_MAX_CSPACES || !k->cs[r->cs].live) {
@@ -958,6 +991,16 @@ unsigned joist__check_ipc(const struct joist_kernel *k, char *msg, unsigned msgl
         if (queued != (seen_in_queue[t] == 1) || seen_in_queue[t] > 1) {
             VIOLATION("IPC: thread %u state %u but found in %u queue(s)", t, r->state,
                       seen_in_queue[t]);
+        }
+        /* 0010, amended 2026-12-03: the stopped mark is on a blocked thread
+         * only (never a running, ready or suspended one). That a stopped or
+         * suspended thread is on no run queue is I14's (joist__check_sched:
+         * queued exactly when it can run, which needs JOIST_T_RUNNING), not
+         * repeated here: the split proofs' .h pieces havoc the queue fields
+         * and check IPC's invariants without the scheduler's. */
+        if (r->stopped > 1u || (r->stopped && !queued && r->state != JOIST_T_BLOCKED_REPLY)) {
+            VIOLATION("0010: thread %u is marked stopped (%u) in state %u, not blocked", t,
+                      r->stopped, r->state);
         }
         if ((r->state == JOIST_T_BLOCKED_RECV || r->state == JOIST_T_BLOCKED_WAIT) &&
             r->reply_to != 0) {

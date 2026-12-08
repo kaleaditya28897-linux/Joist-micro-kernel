@@ -256,6 +256,18 @@ int joist_mig_call(uint32_t port, struct joist_mig_msg *m)
     return 0;
 }
 
+/* A routine with a waittime (Phase 7 step 3, part 2): its Call bounded by
+ * it, in milliseconds. The transport answers at once; it records the
+ * bound, for directed() to check what the stub passed. */
+static unsigned long timed_calls;
+static uint64_t timed_ms;
+int joist_mig_call_timed(uint32_t port, struct joist_mig_msg *m, uint64_t ms)
+{
+    timed_calls++;
+    timed_ms = ms;
+    return joist_mig_call(port, m);
+}
+
 void *joist_mig_allocate(size_t bytes)
 {
     return malloc(bytes != 0 ? bytes : 1u);
@@ -298,6 +310,8 @@ static void expect(const char *what, int got, int want)
 
 static void windows(void);
 
+kern_return_t io_select(io_t io_object, mach_port_t reply, natural_t timeout, int *select_type);
+
 /* Spoilt messages the demuxers must refuse, and an array no call can carry,
  * refused before anything is sent; then the windows' edges. */
 static void directed(void)
@@ -305,7 +319,18 @@ static void directed(void)
     loff_t pos;
     vm_size_t amount;
     jt_out_seed = 1;
+    /* A routine's waittime (io_select's, interrupt_operation's) bounds its
+     * Call, and only such a routine's: the stub passes it on. */
+    unsigned long t0 = timed_calls;
     expect("io_seek, as sent", io_seek(7, 1, 0, &pos), KERN_SUCCESS);
+    expect("io_seek: no waittime, an untimed call", (int)(timed_calls - t0), 0);
+    int sel = 1;
+    timed_ms = 0;
+    expect("io_select", io_select(7, 9, 1234, &sel), KERN_SUCCESS);
+    expect("io_select: its waittime, a timed call", (int)(timed_calls - t0), 1);
+    expect("io_select: the waittime passed", (int)timed_ms, 1234);
+    expect("io_select, waittime 0", io_select(7, 9, 0, &sel), KERN_SUCCESS);
+    expect("io_select: the waittime 0 passed", (int)timed_ms, 0);
     jt_tamper = T_EXTRA;
     expect("io_seek, a word too many", io_seek(7, 1, 0, &pos), JOIST_MIG_BAD_ARGUMENTS);
     jt_tamper = T_LEN;

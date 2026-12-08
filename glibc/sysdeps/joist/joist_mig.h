@@ -73,11 +73,19 @@ typedef void (*joist_mig_routine_t) (struct joist_mig_msg *in,
 /* The runtime's (joist-mig.c), under glibc's reserved names: generated
    code says joist_mig_*, which a program may use for itself.  */
 #define joist_mig_call __joist_mig_call
+#define joist_mig_call_timed __joist_mig_call_timed
 #define joist_mig_allocate __joist_mig_allocate
 #define joist_mig_deallocate __joist_mig_deallocate
 
 /* A call on the port named PORT, the reply in *M; 0 or a Mach error.  */
 extern int joist_mig_call (uint32_t port, struct joist_mig_msg *m);
+/* The same for a routine with a waittime (MIG's, in milliseconds): the
+   whole Call bounded by it (the kernel's Call timeout); one that runs out
+   ends as an aborted one does (its reply capability dead, a late answer
+   lost) and returns MACH_RCV_TIMED_OUT.  0, Mach's "don't wait", still
+   sends: the shortest timeout the kernel has (1 ns).  */
+extern int joist_mig_call_timed (uint32_t port, struct joist_mig_msg *m,
+				 uint64_t ms);
 /* Memory for what MIG would have sent out of line, and its release.  */
 extern void *joist_mig_allocate (size_t size);
 extern void joist_mig_deallocate (void *p, size_t size);

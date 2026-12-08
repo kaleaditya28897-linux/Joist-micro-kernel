@@ -113,6 +113,18 @@ JT_TEST(props_all_invariants_hold)
     fprintf(stderr, "  coverage tls           %lu bases set on a running thread, %lu on a blocked one, "
                     "%lu on a suspended one\n",
             st.tls_set[0], st.tls_set[1], st.tls_set[2]);
+    fprintf(stderr, "  coverage control       (running/ready, suspended, blocked, stopped)");
+    for (unsigned o = 0; o < 3; o++) {
+        fprintf(stderr, " %s %lu/%lu/%lu/%lu;", o == 0 ? "suspend" : o == 1 ? "resume" : "abort",
+                st.control[o][0], st.control[o][1], st.control[o][2], st.control[o][3]);
+    }
+    fprintf(stderr, "\n  coverage stopped ends  ");
+    for (unsigned e = 0; e < JX_RESULTS; e++) {
+        if (st.stop_ends[e] != 0) {
+            fprintf(stderr, " %s=%lu", joist_err_name((joist_err)e), st.stop_ends[e]);
+        }
+    }
+    fprintf(stderr, "\n");
     fprintf(stderr, "  coverage memory        %lu steps with a mapping standing, %lu with page tables, "
                     "%lu with a frame dying while mapped\n",
             st.mapped, st.tables, st.frames_dying);
@@ -126,6 +138,19 @@ JT_TEST(props_all_invariants_hold)
         JT_CHECK(st.faults_paged > 50 && st.passes > 10 && st.passes_fatal > 2 &&
                  st.pass_refused > 10); /* 0027's routes */
         JT_CHECK(st.mapped > 1000 && st.tables > 1000 && st.frames_dying > 100);
+        /* 0010, amended 2026-12-03: suspends of blocked and stopped threads,
+         * resumes and aborts of stopped ones, and stopped threads' waits
+         * ended each way (answered or received, timed out, the object gone,
+         * the peer gone, aborted). */
+        /* (Floors that hold with room in all six builds: the small one,
+         * with its tiny tables, had 113/36 suspends of blocked/stopped
+         * threads, 13 resumes and 10 aborts of stopped ones, and stopped
+         * ends OK 17, E_TIMEOUT 27, E_GONE 6, E_PEER 3, E_ABORTED 10.) */
+        JT_CHECK(st.control[0][2] > 80 && st.control[0][3] > 20 && st.control[1][3] > 6 &&
+                 st.control[2][3] > 5 && st.control[0][0] > 30 && st.control[1][1] > 30);
+        JT_CHECK(st.stop_ends[JOIST_OK] > 8 && st.stop_ends[JOIST_E_TIMEOUT] > 8 &&
+                 st.stop_ends[JOIST_E_GONE] > 2 && st.stop_ends[JOIST_E_PEER] > 0 &&
+                 st.stop_ends[JOIST_E_ABORTED] > 5);
         JT_CHECK(st.result[JX_MAP][0] > 200 && st.result[JX_UNMAP][0] > 200 &&
                  st.result[JX_PROTECT][0] > 200 && st.result[JX_DONATE][0] > 50 &&
                  st.result[JX_MAP_QUERY][0] > 200);

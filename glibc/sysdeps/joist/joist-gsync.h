@@ -54,8 +54,9 @@
 /* Signal: never blocks.  */
 extern void __joist_gsync_signal (uint64_t notif);
 /* Wait: 0 when signalled (or a bit was pending), 1 when TIMEOUT
-   nanoseconds passed first, 2 when the wait was aborted (thread_abort or
-   thread_suspend, Phase 7 step 3); TIMEOUT JG_FOREVER waits for good.  */
+   nanoseconds passed first, 2 when the wait was aborted (thread_abort,
+   Phase 7 step 3; a suspend aborts none since 0010's amendment of
+   2026-12-03); TIMEOUT JG_FOREVER waits for good.  */
 extern int __joist_gsync_wait (uint64_t notif, uint64_t timeout);
 /* The monotonic time, in nanoseconds.  */
 extern uint64_t __joist_gsync_now (void);

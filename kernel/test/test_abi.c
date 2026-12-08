@@ -428,18 +428,206 @@ JT_TEST(abi_thread_regs_read_and_write)
     k.th[b].regs.sp = 0x7000;
     k.th[b].regs.tls = 0x5000;
     struct joist_regs want = k.th[b].regs;
+    want.r[JOIST_RS_WORD] = JOIST_RS_RUNNING; /* the spare word: where it is (0010) */
     JT_CHECK(sys(a, ABI_THREAD_READ_REGS, 3, UPAGE + 8, 0, 0) == ABI_DONE &&
              k.th[a].regs.r[ABI_RAX] == JOIST_OK);
     JT_CHECK(memcmp(mem + 8, &want, sizeof want) == 0);
-    /* Write: what the caller's memory holds becomes the record, whole. */
+    JT_CHECK(k.th[b].regs.r[JOIST_RS_WORD] == 0x100u + JOIST_RS_WORD); /* the record's own */
+    /* Write: what the caller's memory holds becomes the record, whole, but
+     * the spare word, which the record keeps. */
     struct joist_regs in = want;
     in.pc = 0x402000;
     in.tls = 0xffff800000000000ull; /* anything is accepted here; the exit checks */
     in.r[ABI_R15] = 77;
+    in.r[JOIST_RS_WORD] = 0xdead;
     memcpy(mem + 100, &in, sizeof in);
     JT_CHECK(sys(a, ABI_THREAD_WRITE_REGS, 3, UPAGE + 100, 0, 0) == ABI_DONE &&
              k.th[a].regs.r[ABI_RAX] == JOIST_OK);
+    in.r[JOIST_RS_WORD] = 0x100u + JOIST_RS_WORD;
     JT_CHECK(memcmp(&k.th[b].regs, &in, sizeof in) == 0);
+    JT_CHECK(clean());
+}
+
+/* ---- Phase 7 step 3, part 2 (0010, amended 2026-12-03): items 2 and 3 ---- */
+
+/* A world for them: tls_world's (below) thread b in a task (root's slot 3),
+ * a notification in the task's slot 1 that b waits on, its sending
+ * capability in slot 4, an endpoint in slot 5 (with a sending capability
+ * in 6) and a thread c of the task to signal and serve. */
+static void tls_world(joist_thread *a, uint32_t *bp);
+static joist_cspace stop_world(joist_thread *a, uint32_t *b, uint32_t *c)
+{
+    tls_world(a, b);
+    joist_cspace child = k.obj[k.cs[root].slot[2].obj - 1u].target - 1u;
+    if (joist_obj_create(&k, child, JOIST_OBJ_NOTIFICATION, 1) != JOIST_OK ||
+        joist_cap_mint(&k, child, 1, 4, JOIST_R_SEND, 0x8) != JOIST_OK ||
+        joist_obj_create(&k, child, JOIST_OBJ_ENDPOINT, 5) != JOIST_OK ||
+        joist_cap_derive(&k, child, 5, 6, JOIST_R_SEND) != JOIST_OK ||
+        joist_thread_create(&k, child, c) != JOIST_OK) {
+        abort();
+    }
+    return child;
+}
+
+static struct joist_regs read_b(uint8_t *mem, joist_thread a)
+{
+    struct joist_regs r;
+    memset(mem + 8, 0xee, sizeof r);
+    if (sys(a, ABI_THREAD_READ_REGS, 3, UPAGE + 8, 0, 0) != ABI_DONE ||
+        k.th[a].regs.r[ABI_RAX] != JOIST_OK) {
+        memset(&r, 0xff, sizeof r);
+        return r;
+    }
+    memcpy(&r, mem + 8, sizeof r);
+    return r;
+}
+
+/* Item 3: the spare word in each state: running, blocked in each way,
+ * stopped in each, suspended. The record itself is never changed by it. */
+JT_TEST(abi_thread_read_regs_shows_the_state)
+{
+    setup();
+    uint8_t *mem = with_user_memory();
+    joist_thread a;
+    uint32_t b;
+    uint32_t c;
+    joist_cspace child = stop_world(&a, &b, &c);
+    (void)child;
+    JT_CHECK(read_b(mem, a).r[JOIST_RS_WORD] == JOIST_RS_RUNNING);
+    /* A Wait; stopped in it; resumed (the mark cleared, still waiting). */
+    JT_REQUIRE(sys(b, ABI_WAIT, 1, JOIST_FOREVER, 0, 0) == ABI_WAITING);
+    JT_CHECK(read_b(mem, a).r[JOIST_RS_WORD] == JOIST_RS_BLOCKED_WAIT);
+    JT_REQUIRE(sys(a, ABI_THREAD_SUSPEND, 3, 0, 0, 0) == ABI_DONE &&
+               k.th[a].regs.r[ABI_RAX] == JOIST_OK);
+    JT_CHECK(read_b(mem, a).r[JOIST_RS_WORD] == (JOIST_RS_BLOCKED_WAIT | JOIST_RS_STOPPED));
+    JT_REQUIRE(sys(a, ABI_THREAD_RESUME, 3, 0, 0, 0) == ABI_DONE &&
+               k.th[a].regs.r[ABI_RAX] == JOIST_OK);
+    JT_CHECK(read_b(mem, a).r[JOIST_RS_WORD] == JOIST_RS_BLOCKED_WAIT);
+    JT_CHECK(env.pending[b] == 1); /* still in its call: nothing settled */
+    JT_REQUIRE(sys(a, ABI_THREAD_ABORT, 3, 0, 0, 0) == ABI_DONE);
+    abi_complete(&env, b);
+    /* A Recv, stopped. */
+    JT_REQUIRE(sys(b, ABI_RECV, 5, JOIST_FOREVER, 0, 0) == ABI_WAITING);
+    JT_REQUIRE(sys(a, ABI_THREAD_SUSPEND, 3, 0, 0, 0) == ABI_DONE);
+    JT_CHECK(read_b(mem, a).r[JOIST_RS_WORD] == (JOIST_RS_BLOCKED_RECV | JOIST_RS_STOPPED));
+    JT_REQUIRE(sys(a, ABI_THREAD_ABORT, 3, 0, 0, 0) == ABI_DONE);
+    JT_CHECK(read_b(mem, a).r[JOIST_RS_WORD] == JOIST_RS_SUSPENDED);
+    JT_REQUIRE(sys(a, ABI_THREAD_RESUME, 3, 0, 0, 0) == ABI_DONE);
+    abi_complete(&env, b);
+    /* A Call queued (nobody receives), stopped; received: waiting for the
+     * reply, still stopped. */
+    k.th[b].regs.r[ABI_R9] = 0;
+    JT_REQUIRE(sys(b, ABI_CALL, 6, JOIST_FOREVER, 0, 0) == ABI_WAITING);
+    JT_CHECK(read_b(mem, a).r[JOIST_RS_WORD] == JOIST_RS_BLOCKED_SEND);
+    JT_REQUIRE(sys(a, ABI_THREAD_SUSPEND, 3, 0, 0, 0) == ABI_DONE);
+    JT_CHECK(read_b(mem, a).r[JOIST_RS_WORD] == (JOIST_RS_BLOCKED_SEND | JOIST_RS_STOPPED));
+    JT_REQUIRE(sys(c, ABI_RECV, 5, JOIST_FOREVER, 0, 0) == ABI_DONE);
+    JT_CHECK(read_b(mem, a).r[JOIST_RS_WORD] == (JOIST_RS_BLOCKED_REPLY | JOIST_RS_STOPPED));
+    JT_CHECK(k.th[b].regs.r[JOIST_RS_WORD] == 0x100u + JOIST_RS_WORD); /* the record's own */
+    JT_CHECK(clean());
+}
+
+/* Item 2: a call that ended while its thread was stopped is in the record
+ * when read (RAX the result, RDX and R12-R15 the answer, R9 its counts),
+ * not the call's number; the pending outputs are gone, so the thread, when
+ * resumed, runs with what the record holds. */
+JT_TEST(abi_thread_read_regs_settles_an_ended_call)
+{
+    setup();
+    uint8_t *mem = with_user_memory();
+    joist_thread a;
+    uint32_t b;
+    uint32_t c;
+    (void)stop_world(&a, &b, &c);
+    k.th[b].regs.r[ABI_R9] = 0;
+    JT_REQUIRE(sys(c, ABI_RECV, 5, JOIST_FOREVER, 0, 0) == ABI_WAITING);
+    JT_REQUIRE(sys(b, ABI_CALL, 6, JOIST_FOREVER, 0, 0) == ABI_WAITING);
+    abi_complete(&env, c);
+    JT_REQUIRE(sys(a, ABI_THREAD_SUSPEND, 3, 0, 0, 0) == ABI_DONE);
+    struct joist_regs r = read_b(mem, a);
+    JT_CHECK(r.r[ABI_RAX] == ABI_CALL && env.pending[b] == 1); /* still in its call */
+    /* The server answers; b is suspended with the answer pending. */
+    k.th[c].regs.r[ABI_R12] = 0x1212;
+    k.th[c].regs.r[ABI_R15] = 0x1515;
+    k.th[c].regs.r[ABI_R9] = 0;
+    JT_REQUIRE(sys(c, ABI_REPLY, 0, 0, 0, 0) == ABI_DONE && k.th[c].regs.r[ABI_RAX] == JOIST_OK);
+    JT_CHECK(k.th[b].state == JOIST_T_SUSPENDED && env.pending[b] == 1);
+    r = read_b(mem, a);
+    JT_CHECK(r.r[ABI_RAX] == JOIST_OK && r.r[ABI_R12] == 0x1212 && r.r[ABI_R15] == 0x1515 &&
+             r.r[ABI_RDX] == 0 && r.r[ABI_R9] == 0);
+    JT_CHECK(r.r[JOIST_RS_WORD] == JOIST_RS_SUSPENDED);
+    JT_CHECK(env.pending[b] == 0 && k.th[b].regs.r[ABI_RAX] == JOIST_OK);
+    /* Resumed and run: what the record holds, nothing written over it. */
+    struct joist_regs rec = k.th[b].regs;
+    JT_REQUIRE(sys(a, ABI_THREAD_RESUME, 3, 0, 0, 0) == ABI_DONE);
+    abi_complete(&env, b);
+    JT_CHECK(memcmp(&k.th[b].regs, &rec, sizeof rec) == 0);
+    /* An aborted wait reads as E_ABORTED. */
+    JT_REQUIRE(sys(b, ABI_WAIT, 1, JOIST_FOREVER, 0, 0) == ABI_WAITING);
+    JT_REQUIRE(sys(a, ABI_THREAD_SUSPEND, 3, 0, 0, 0) == ABI_DONE);
+    JT_REQUIRE(sys(a, ABI_THREAD_ABORT, 3, 0, 0, 0) == ABI_DONE);
+    JT_CHECK(read_b(mem, a).r[ABI_RAX] == JOIST_E_ABORTED);
+    JT_CHECK(clean());
+}
+
+/* Item 2: a register write to a thread whose call ended replaces the
+ * call's outputs (the handler's registers survive the resume); to a thread
+ * still in its call, they come over what was written, as before. */
+JT_TEST(abi_thread_write_regs_settles_an_ended_call)
+{
+    setup();
+    uint8_t *mem = with_user_memory();
+    joist_thread a;
+    uint32_t b;
+    uint32_t c;
+    (void)stop_world(&a, &b, &c);
+    JT_REQUIRE(sys(b, ABI_WAIT, 1, JOIST_FOREVER, 0, 0) == ABI_WAITING);
+    JT_REQUIRE(sys(a, ABI_THREAD_SUSPEND, 3, 0, 0, 0) == ABI_DONE);
+    JT_REQUIRE(sys(c, ABI_SIGNAL, 4, 0, 0, 0) == ABI_DONE && k.th[c].regs.r[ABI_RAX] == JOIST_OK);
+    JT_CHECK(k.th[b].state == JOIST_T_SUSPENDED && env.pending[b] == 1);
+    struct joist_regs in = k.th[b].regs;
+    in.pc = 0x403000;
+    for (unsigned i = 0; i < JOIST_REGS - 1u; i++) {
+        in.r[i] = 0x7700u + i;
+    }
+    memcpy(mem + 300, &in, sizeof in);
+    JT_REQUIRE(sys(a, ABI_THREAD_WRITE_REGS, 3, UPAGE + 300, 0, 0) == ABI_DONE &&
+               k.th[a].regs.r[ABI_RAX] == JOIST_OK);
+    JT_CHECK(env.pending[b] == 0);
+    JT_REQUIRE(sys(a, ABI_THREAD_RESUME, 3, 0, 0, 0) == ABI_DONE);
+    abi_complete(&env, b);
+    JT_CHECK(memcmp(&k.th[b].regs, &in, sizeof in) == 0); /* as written, RAX and R12-R15 too */
+    /* Still in its call: written, then the call's outputs over it. */
+    JT_REQUIRE(sys(b, ABI_WAIT, 1, JOIST_FOREVER, 0, 0) == ABI_WAITING);
+    JT_REQUIRE(sys(a, ABI_THREAD_SUSPEND, 3, 0, 0, 0) == ABI_DONE);
+    memcpy(mem + 300, &in, sizeof in);
+    JT_REQUIRE(sys(a, ABI_THREAD_WRITE_REGS, 3, UPAGE + 300, 0, 0) == ABI_DONE &&
+               k.th[a].regs.r[ABI_RAX] == JOIST_OK);
+    JT_CHECK(env.pending[b] == 1);
+    JT_REQUIRE(sys(c, ABI_SIGNAL, 4, 0, 0, 0) == ABI_DONE);
+    JT_REQUIRE(sys(a, ABI_THREAD_RESUME, 3, 0, 0, 0) == ABI_DONE);
+    abi_complete(&env, b);
+    JT_CHECK(k.th[b].regs.r[ABI_RAX] == JOIST_OK && k.th[b].regs.r[ABI_RDX] == 0x8 &&
+             k.th[b].regs.pc == 0x403000 && k.th[b].regs.r[ABI_RBX] == 0x7700u + ABI_RBX);
+    JT_CHECK(clean());
+}
+
+/* Item 2: a thread woken and ready but not yet run (not suspended) is
+ * settled too; one that has run has nothing pending. */
+JT_TEST(abi_thread_regs_settle_a_ready_thread)
+{
+    setup();
+    uint8_t *mem = with_user_memory();
+    joist_thread a;
+    uint32_t b;
+    uint32_t c;
+    (void)stop_world(&a, &b, &c);
+    JT_REQUIRE(sys(b, ABI_WAIT, 1, JOIST_FOREVER, 0, 0) == ABI_WAITING);
+    JT_REQUIRE(sys(c, ABI_SIGNAL, 4, 0, 0, 0) == ABI_DONE);
+    JT_CHECK(k.th[b].state == JOIST_T_RUNNING && env.pending[b] == 1);
+    struct joist_regs r = read_b(mem, a);
+    JT_CHECK(r.r[ABI_RAX] == JOIST_OK && r.r[ABI_RDX] == 0x8 && env.pending[b] == 0);
+    JT_CHECK(r.r[JOIST_RS_WORD] == JOIST_RS_RUNNING);
     JT_CHECK(clean());
 }
 

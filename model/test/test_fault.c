@@ -89,11 +89,12 @@ JT_TEST(fault_suspend_and_resume)
     JT_REQUIRE(joist_thread_resume(&k, root, R_W) == JOIST_OK);
     JT_CHECK(k.th[w].state == JOIST_T_RUNNING);
     JT_CHECK(joist_thread_resume(&k, root, R_W) == JOIST_E_STATE);
-    /* Suspending a blocked thread takes it off its queue first. */
+    /* Suspending a blocked thread leaves it in its wait, on its queue,
+     * marked stopped (0010, amended 2026-12-03; test_stop.c has the rest). */
     JT_REQUIRE(joist_recv(&k, h, FEP, JOIST_FOREVER) == JOIST_BLOCKED);
     JT_REQUIRE(joist_thread_suspend(&k, root, R_H) == JOIST_OK);
-    JT_CHECK(k.th[h].state == JOIST_T_SUSPENDED && k.th[h].result == JOIST_E_ABORTED);
-    JT_CHECK(k.obj[k.cs[T].slot[FEP].obj - 1u].qhead == 0);
+    JT_CHECK(k.th[h].state == JOIST_T_BLOCKED_RECV && k.th[h].stopped);
+    JT_CHECK(k.obj[k.cs[T].slot[FEP].obj - 1u].qhead == h + 1u);
     JT_CHECK(clean());
 }
 

@@ -223,7 +223,7 @@ __joist_thread_wait (struct joist_thread *t, uint64_t bit, uint64_t timeout)
       if (e == JOIST_E_STATE && reply_save (t) == 0)
 	continue;		/* serving a call: its reply saved, again */
       if (e == JOIST_E_ABORTED)
-	return 2;		/* thread_abort or thread_suspend */
+	return 2;		/* thread_abort (a suspend never aborts) */
       if (e != JOIST_OK)
 	return 1;		/* E_TIMEOUT; anything else ends it too */
       t->kept |= bits & ~bit;
@@ -395,8 +395,7 @@ __joist_gsync_wait_call (mach_port_t task, vm_offset_t addr, unsigned int val1,
 			 quad, timeout);
       if (r != JG_ABORTED)
 	return r == JG_TIMEOUT ? KERN_TIMEDOUT : KERN_SUCCESS;
-      /* Aborted (thread_abort, or a suspend; Phase 7 step 3, the design's
-	 item 3).  gsync_wait_intr (sem_wait's, RPC_gsync_wait.c): Mach's
+      /* Aborted (thread_abort; Phase 7 step 3, the design's item 3).  gsync_wait_intr (sem_wait's, RPC_gsync_wait.c): Mach's
 	 KERN_INTERRUPTED, the caller's EINTR.  gsync_wait, a lock's: the
 	 word checked again and the wait made again, for the time left,
 	 never EINTR (Mach's mach_msg retries an interrupted receive the

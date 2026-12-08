@@ -10,7 +10,10 @@
  * charged to the faulting thread's context like any Call (0009). The
  * handler's reply resumes or terminates the thread (ipc.c, deliver_reply);
  * a fault call that ends any other way leaves it suspended (ipc.c,
- * joist__wake), so nothing is destroyed from inside a wake-up. All O(1),
+ * joist__wake), so nothing is destroyed from inside a wake-up. A suspend
+ * stops a thread without ending its wait (0010, amended 2026-12-03): a
+ * blocked thread is marked stopped and becomes SUSPENDED when the wait
+ * ends (joist__wake). All O(1),
  * except terminating a task, which is task destruction.
  *
  * Two roles a task (0027): a page fault goes to the task's pager first, if
@@ -96,6 +99,10 @@ joist_err joist_thread_abort(struct joist_kernel *k, joist_cspace cs, joist_slot
     return e;
 }
 
+/* 0010's amendment of 2026-12-03: a suspend never aborts (Mach's). A
+ * blocked thread is marked stopped and left in its wait, on its queue: its
+ * operation goes on, and joist__wake makes it SUSPENDED, not ready, when it
+ * ends. Any other is stopped now. */
 joist_err joist_thread_suspend(struct joist_kernel *k, joist_cspace cs, joist_slot th_slot)
 {
     uint32_t t;
@@ -103,10 +110,11 @@ joist_err joist_thread_suspend(struct joist_kernel *k, joist_cspace cs, joist_sl
     if (e != JOIST_OK) {
         return e;
     }
-    if (blocked(&k->th[t])) {
-        joist__cancel(k, t, JOIST_E_ABORTED);
-    }
     joist__off_cpu(k, t); /* stopped means not on a CPU either */
+    if (blocked(&k->th[t])) {
+        k->th[t].stopped = 1; /* its wait goes on; it stops when that ends */
+        return JOIST_OK;
+    }
     k->th[t].state = JOIST_T_SUSPENDED;
     joist__rq_sync(k, t); /* stopped: off the queues */
     return JOIST_OK;
@@ -118,6 +126,10 @@ joist_err joist_thread_resume(struct joist_kernel *k, joist_cspace cs, joist_slo
     joist_err e = thread_of(k, cs, th_slot, &t);
     if (e != JOIST_OK) {
         return e;
+    }
+    if (k->th[t].stopped) {
+        k->th[t].stopped = 0; /* still blocked: it is ready when its wait ends */
+        return JOIST_OK;
     }
     if (k->th[t].state != JOIST_T_SUSPENDED) {
         return JOIST_E_STATE;

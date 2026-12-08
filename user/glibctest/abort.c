@@ -20,18 +20,28 @@
  *     threads of the test's on one port, the second serving
  *     interrupt_operation by aborting the first's blocking call with
  *     glibc's __joist_thread_cancel, as libports' does): a client blocked
- *     in its RPC gets the server's answer, a partial result (the time
- *     slept), through interrupt_operation, the abort not needed; and when
- *     the server doesn't answer (it waits on a mutex: a lock's wait goes on
- *     after an abort), EINTR by thread_abort after the timeout (the Hurd's
+ *     in its RPC is suspended without losing its Call (Phase 7 step 3,
+ *     part 2: a suspend aborts nothing; the record says where it is, and
+ *     the answer comes while it is suspended); then glibc's own
+ *     __joist_thread_interrupt (the design's item 2): the client gets the
+ *     server's answer, a partial result (the time slept), through
+ *     interrupt_operation, the abort not needed; and when the server
+ *     doesn't answer (it waits on a mutex: a lock's wait goes on after an
+ *     abort), EINTR by thread_abort after the timeout (the Hurd's
  *     _hurdsig_interrupt_timeout, 1000 ms; not shortened), its write
  *     window's slice freed, and the server's late reply_write lands
  *     nowhere (refused; the slice's memory as the client left it).
- *     The test plays design item 2's order itself (interrupt_then_abort,
- *     below): glibc's function can't yet (the hand-off's Q1).
+ *     interrupt_operation's own waittime: on a port nobody serves, it
+ *     returns MACH_RCV_TIMED_OUT when its time is up (joistmig's timed
+ *     call).
  *  4. waits after an abort: gsync_wait (a lock's) waits again and returns
  *     only when woken; sem_wait (gsync_wait_intr) returns EINTR;
  *     clock_nanosleep returns EINTR with the time left.
+ *  5. Calls to mm inside critical sections (the break's growth and mm's
+ *     view: sbrk, vm_allocate): a thread making them is suspended again
+ *     and again, found in mm's Call with its count raised, held stopped,
+ *     resumed; and through __joist_thread_interrupt (deferred). Every one
+ *     of its Calls to mm completes: none fails, the break never sticks.
  *
  * GT_NO_ABORT: built against a glibc without step 3's functions (the
  * measurement's "before"): this mode then only says so. */
@@ -61,6 +71,7 @@ int abort_mode(void)
 #include <hurd/interrupt.h>
 #include "joist_mig.h"
 #include "joist-intr.h"
+#include "joist-state.h"
 
 /* glibc's Joist runtime (sysdeps/joist, GLIBC_PRIVATE). */
 extern int __joist_mig_call(uint32_t port, struct joist_mig_msg *m);
@@ -327,29 +338,14 @@ static void *rpc_looper(void *arg)
 /* The "handler", run on the looping thread by rewriting its registers. It
  * never returns: the test puts the thread's registers back.
  *
- * Its entry, handler_entry, first saves RAX, RDX, R9 and R12-R15: a call
- * the thread was blocked in when it was suspended (the suspend aborted
- * it) gets its outputs written into those registers when the thread next
- * runs, over what the test wrote (docs/abi.md: "A thread blocked in a
- * call still gets that call's outputs when it wakes, over what was
- * written"), and the record read after the suspend doesn't show them yet
- * (RAX still the call's number). So what arrives here is either those
- * outputs or what the test wrote (the saved values): either way what the
- * thread must have when it goes back (the hand-off's Q2). */
-uint64_t h_entry_regs[7]; /* RAX, RDX, R9, R12, R13, R14, R15 */
-void handler_entry(void);
-__asm__(".text\n"
-        ".globl handler_entry\n"
-        "handler_entry:\n"
-        "    movq %rax, h_entry_regs+0(%rip)\n"
-        "    movq %rdx, h_entry_regs+8(%rip)\n"
-        "    movq %r9, h_entry_regs+16(%rip)\n"
-        "    movq %r12, h_entry_regs+24(%rip)\n"
-        "    movq %r13, h_entry_regs+32(%rip)\n"
-        "    movq %r14, h_entry_regs+40(%rip)\n"
-        "    movq %r15, h_entry_regs+48(%rip)\n"
-        "    jmp handler\n");
-
+ * Part 1 had to save RAX, RDX, R9 and R12-R15 at the handler's entry: a
+ * call the thread had been in got its outputs written over the handler's
+ * registers when it next ran, and the record read after the suspend didn't
+ * show them (the hand-off's Q2). Since 0010's amendment of 2026-12-03 the
+ * kernel settles a call that has ended into the record on a register read
+ * or write, so the state read is the thread's whole, and putting it back
+ * is enough: no entry stub. (A thread still in a wait is aborted first, as
+ * the Hurd's abort_thread does, so its call has ended.) */
 void __attribute__((noreturn, used)) handler(uint64_t round);
 void __attribute__((noreturn, used)) handler(uint64_t round)
 {
@@ -377,11 +373,20 @@ static void test_handler_rpc(void)
     }
     thread_t kt = MACH_PORT_NULL;
     struct joist_thread *rec = __joist_pthread_record(a, &kt);
-    int stopped = 0, in_rpc = 0, deferred = 0, hung = 0, refused = 0;
+    int stopped = 0, in_rpc = 0, deferred = 0, hung = 0, refused = 0, answered = 0, n_aborted = 0, waited = 0;
     sleep_ms(20);
     for (int round = 1; round <= H_ROUNDS && !hung && rec != NULL; round++) {
         uint32_t fired = __atomic_load_n(&rec->crit_fired, __ATOMIC_SEQ_CST);
         int r = __joist_thread_interrupt(kt, rec, NULL);
+        if (r == JOIST_INTR_ANSWERED || r == JOIST_INTR_ABORTED) {
+            /* It was in its echo RPC's Call: interrupted (the server
+             * answers it), resumed; the RPC returns. Again. */
+            answered += r == JOIST_INTR_ANSWERED;
+            n_aborted += r == JOIST_INTR_ABORTED;
+            round--;
+            sleep_ms(1);
+            continue;
+        }
         if (r == JOIST_INTR_DEFERRED) {
             deferred++;
             /* The mark fires as it leaves; then try again. */
@@ -400,6 +405,14 @@ static void test_handler_rpc(void)
         }
         stopped += r == JOIST_INTR_STOPPED;
         in_rpc += r == JOIST_INTR_IN_RPC;
+        /* Stopped in a wait (not an RPC's: that was interrupted above)?
+         * Ended first (the Hurd's abort_thread), so the state read is
+         * settled: a lock's wait goes round again when it is resumed. */
+        struct joist_regs jr;
+        if (joist_regs_read(kt, &jr) == KERN_SUCCESS && JOIST_RS_STATE(jr.r[JR_STATE]) != JOIST_RS_SUSPENDED) {
+            waited++;
+            (void)thread_abort(kt);
+        }
         struct i386_thread_state saved, h;
         mach_msg_type_number_t n = i386_THREAD_STATE_COUNT;
         if (thread_get_state(kt, i386_THREAD_STATE, (thread_state_t)&saved, &n) != KERN_SUCCESS) {
@@ -410,7 +423,7 @@ static void test_handler_rpc(void)
         h = saved;
         /* Below its stack (past the red zone), aligned as at a call. */
         h.ursp = h.rsp = ((saved.ursp - 1024u) & ~(uint64_t)15) - 8u;
-        h.rip = (uint64_t)(uintptr_t)handler_entry;
+        h.rip = (uint64_t)(uintptr_t)handler;
         h.rdi = (uint64_t)round;
         __atomic_store_n(&h_done, 0, __ATOMIC_SEQ_CST);
         if (thread_set_state(kt, i386_THREAD_STATE, (thread_state_t)&h, i386_THREAD_STATE_COUNT) !=
@@ -433,15 +446,8 @@ static void test_handler_rpc(void)
             hung = 1;
             break;
         }
-        /* Back where it was, with the outputs its entry found (above). */
+        /* Back where it was: the state read (settled: 0010, amended). */
         (void)thread_suspend(kt);
-        saved.rax = h_entry_regs[0];
-        saved.rdx = h_entry_regs[1];
-        saved.r9 = h_entry_regs[2];
-        saved.r12 = h_entry_regs[3];
-        saved.r13 = h_entry_regs[4];
-        saved.r14 = h_entry_regs[5];
-        saved.r15 = h_entry_regs[6];
         (void)thread_set_state(kt, i386_THREAD_STATE, (thread_state_t)&saved, i386_THREAD_STATE_COUNT);
         (void)thread_resume(kt);
         sleep_ms(1 + round % 3);
@@ -453,15 +459,19 @@ static void test_handler_rpc(void)
     if (!hung) {
         pthread_join(a, NULL);
     }
-    char line[220];
+    char line[300];
     (void)snprintf(line, sizeof line,
-                   "abort: handler rpc: %d handlers run (%d stopped outside an RPC, %d in one), %d deferred, "
-                   "the thread's loop %lu rounds (%lu RPCs ended by a suspend, %lu wrong)\n",
-                   stopped + in_rpc, stopped, in_rpc, deferred, (unsigned long)a_iters, (unsigned long)a_eintr,
-                   (unsigned long)a_bad);
+                   "abort: handler rpc: %d handlers run (%d stopped outside an RPC, %d about to make one or "
+                   "back, %d in a wait, ended), %d deferred, %d in an RPC's Call interrupted (%d answered, %d "
+                   "aborted); the thread's loop %lu rounds (%lu RPCs EINTR, %lu wrong)\n",
+                   stopped + in_rpc, stopped, in_rpc, waited, deferred, answered + n_aborted, answered, n_aborted,
+                   (unsigned long)a_iters, (unsigned long)a_eintr, (unsigned long)a_bad);
     note(line);
     check(!hung && refused == 0 && stopped + in_rpc == H_ROUNDS && h_bad == 0 && a_bad == 0 && it1 > it0,
           "handler rpc: never a deadlock, the thread goes on");
+    /* No RPC of the loop's is ended by a stop any more (part 1: 25-38 a
+     * run): only one an interrupt found unanswered may be. */
+    check((unsigned long)a_eintr <= (unsigned long)n_aborted, "handler rpc: no RPC ended by a suspend");
 }
 
 /* ---- 3. a slow server: interrupt first, abort as the fallback ---- */
@@ -503,18 +513,19 @@ static void *client(void *arg)
     return NULL;
 }
 
-/* Design item 2's order, played by the test (glibc's own can't yet: Q1):
- * interrupt_operation on the port the client is blocked on; the
- * client's answer awaited for the Hurd's interrupt timeout; only then
- * thread_abort. 1 if it had to abort. */
-static int interrupt_then_abort(thread_t kt, mach_port_t port, volatile int *done, kern_return_t *ir)
+/* The thread's state word (thread_read_regs, 0010 amended 2026-12-03). */
+static uint64_t state_word(thread_t kt)
 {
-    *ir = interrupt_operation(port, INTERRUPT_TIMEOUT_MS);
-    if (wait_for(done, INTERRUPT_TIMEOUT_MS)) {
-        return 0;
-    }
-    (void)thread_abort(kt);
-    return 1;
+    struct joist_regs j;
+    return joist_regs_read(kt, &j) == KERN_SUCCESS ? j.r[JR_STATE] : 0;
+}
+
+/* glibc's own (the design's item 2), as the signal thread will call it:
+ * 1 if it had to abort, 0 if the server answered; -1 anything else. */
+static int interrupt_then_abort(thread_t kt, struct joist_thread *rec, uint32_t *port)
+{
+    int r = __joist_thread_interrupt(kt, rec, port);
+    return r == JOIST_INTR_ABORTED ? 1 : r == JOIST_INTR_ANSWERED ? 0 : -1;
 }
 
 static void test_slow_server(void)
@@ -526,6 +537,34 @@ static void test_slow_server(void)
         check(0, "slow server: threads");
         return;
     }
+    /* (0) Suspended in its RPC, it stays in its Call (the record's state
+     * word: waiting for the reply, stopped); the server's answer comes
+     * while it is suspended (the state word: suspended), whole, not
+     * EINTR; resumed, the RPC returns it. */
+    struct client a0 = {.id = ID_SLOW, .ms = 300};
+    pthread_t ca0;
+    __atomic_store_n(&slow_in, 0, __ATOMIC_SEQ_CST);
+    pthread_create(&ca0, NULL, client, &a0);
+    thread_t kta0 = MACH_PORT_NULL;
+    (void)__joist_pthread_record(ca0, &kta0);
+    int in0 = wait_for(&slow_in, 3000);
+    sleep_ms(20);
+    (void)thread_suspend(kta0);
+    uint64_t w0 = state_word(kta0);
+    sleep_ms(500); /* the server answers meanwhile */
+    uint64_t w1 = state_word(kta0);
+    int held = !__atomic_load_n(&a0.done, __ATOMIC_SEQ_CST);
+    (void)thread_resume(kta0);
+    pthread_join(ca0, NULL);
+    char line0[200];
+    (void)snprintf(line0, sizeof line0,
+                   "abort: suspended in its RPC: state 0x%llx, then 0x%llx; answered %d (code %d), %llu of %d ms\n",
+                   (unsigned long long)w0, (unsigned long long)w1, a0.e, a0.code, (unsigned long long)a0.v, a0.ms);
+    note(line0);
+    check(in0 && w0 == (JOIST_RS_BLOCKED_REPLY | JOIST_RS_STOPPED) && w1 == JOIST_RS_SUSPENDED && held &&
+              a0.e == 0 && a0.code == 0 && a0.v == 300,
+          "slow server: suspended without losing the Call, the answer delivered meanwhile");
+
     /* (a) the server answers the interrupt: a partial result. */
     struct client a = {.id = ID_SLOW, .ms = 3000};
     pthread_t ca;
@@ -536,9 +575,9 @@ static void test_slow_server(void)
     struct joist_thread *reca = __joist_pthread_record(ca, &kta);
     int in = wait_for(&slow_in, 3000);
     sleep_ms(50);
-    uint32_t port = reca != NULL ? __atomic_load_n(&reca->intr_port, __ATOMIC_SEQ_CST) : 0;
-    kern_return_t ir = -1;
-    int aborted = in ? interrupt_then_abort(kta, slow_port, &a.done, &ir) : 1;
+    uint32_t port = 0;
+    int ir = 0;
+    int aborted = in && reca != NULL ? interrupt_then_abort(kta, reca, &port) : -1;
     pthread_join(ca, NULL);
     uint64_t took = (now_ns() - t0) / 1000000u;
     char line[240];
@@ -548,7 +587,7 @@ static void test_slow_server(void)
                    port == slow_port ? "recorded" : "NOT recorded", ir, a.e, a.code, (unsigned long long)a.v, a.ms,
                    (unsigned long long)took, aborted ? ", ABORTED" : "");
     note(line);
-    check(in && port == slow_port && ir == 0 && !aborted && a.e == 0 && a.code == 0 && a.v >= 40 && a.v < 2000 &&
+    check(in && port == slow_port && aborted == 0 && a.e == 0 && a.code == 0 && a.v >= 40 && a.v < 2000 &&
               a.port_after == 0,
           "slow server: the answer through interrupt_operation");
 
@@ -562,10 +601,10 @@ static void test_slow_server(void)
     t0 = now_ns();
     pthread_create(&cb, NULL, client, &b);
     thread_t ktb = MACH_PORT_NULL;
-    (void)__joist_pthread_record(cb, &ktb);
+    struct joist_thread *recb = __joist_pthread_record(cb, &ktb);
     in = wait_for(&slow_in, 3000);
     sleep_ms(50);
-    aborted = in ? interrupt_then_abort(ktb, slow_port, &b.done, &ir) : 0;
+    aborted = in && recb != NULL ? interrupt_then_abort(ktb, recb, &port) : -1;
     pthread_join(cb, NULL);
     took = (now_ns() - t0) / 1000000u;
     int interrupted = __atomic_load_n(&interrupts, __ATOMIC_SEQ_CST) > i0;
@@ -587,7 +626,7 @@ static void test_slow_server(void)
                    ir, interrupted, aborted ? "aborted" : "NOT aborted", (unsigned long long)took, b.e, rw_result,
                    rw_done, untouched ? "untouched" : "WRITTEN");
     note(line);
-    check(in && interrupted && aborted && b.e == EINTR && took >= INTERRUPT_TIMEOUT_MS,
+    check(in && interrupted && aborted == 1 && b.e == EINTR && took >= INTERRUPT_TIMEOUT_MS,
           "no answer: EINTR by the abort after the timeout");
     check(same, "no answer: the call's window slice freed");
     check(late && rw_result != 0 && rw_done == 0 && untouched, "no answer: the late reply_write lands nowhere");
@@ -595,6 +634,19 @@ static void test_slow_server(void)
     uint64_t v = 0;
     int code = -1;
     check(rpc(slow_port, ID_ECHO, 41, &v, &code) == 0 && code == 0 && v == 42, "no answer: the server goes on");
+
+    /* (c) interrupt_operation's waittime (joistmig's timed call; the
+     * owner, 2026-12-03): to a port nobody serves, it returns
+     * MACH_RCV_TIMED_OUT when its time is up, not never. */
+    mach_port_t lonely = new_port();
+    t0 = now_ns();
+    kern_return_t tr = lonely != MACH_PORT_NULL ? interrupt_operation(lonely, 200) : KERN_FAILURE;
+    took = (now_ns() - t0) / 1000000u;
+    (void)snprintf(line, sizeof line, "abort: interrupt_operation to nobody, waittime 200 ms: %d after %llu ms\n",
+                   tr, (unsigned long long)took);
+    note(line);
+    check(tr == MACH_RCV_TIMED_OUT && took >= 195 && took < 1500, "waittime: a timed RPC ends when its time is up");
+    (void)ir;
 }
 
 /* ---- 4. waits after an abort ---- */
@@ -680,6 +732,101 @@ static void test_waits(void)
     check(ns_r == EINTR && left >= 1000 && left <= 1950 && took < 500, "clock_nanosleep: EINTR with the time left");
 }
 
+/* ---- 5. Calls to mm inside critical sections ---- */
+
+static volatile int m_stop;
+static volatile unsigned long m_rounds, m_fail, m_brk_fail, m_brk;
+
+static void *mm_looper(void *arg)
+{
+    (void)arg;
+    for (unsigned long i = 0; !__atomic_load_n(&m_stop, __ATOMIC_SEQ_CST); i++) {
+        /* The break grown (its region's growth: a Call to mm under the
+         * break's lock), now and then, 1 MiB in all (the selftests' pool
+         * is 8 MiB); mm's view (vm_allocate and vm_deallocate: Calls to
+         * mm under its lock), every time. */
+        if (i % 64u == 0 && i < 64u * 64u) {
+            if (sbrk(16384) == (void *)-1) {
+                __atomic_add_fetch(&m_brk_fail, 1, __ATOMIC_SEQ_CST);
+            } else {
+                __atomic_add_fetch(&m_brk, 1, __ATOMIC_SEQ_CST);
+            }
+        }
+        vm_address_t va = 0;
+        vm_size_t sz = (vm_size_t)(4096u << (i % 6u));
+        if (vm_allocate(mach_task_self(), &va, sz, 1) != KERN_SUCCESS) {
+            __atomic_add_fetch(&m_fail, 1, __ATOMIC_SEQ_CST);
+        } else {
+            ((volatile char *)va)[0] = 1;
+            if (vm_deallocate(mach_task_self(), va, sz) != KERN_SUCCESS) {
+                __atomic_add_fetch(&m_fail, 1, __ATOMIC_SEQ_CST);
+            }
+        }
+        __atomic_add_fetch(&m_rounds, 1, __ATOMIC_SEQ_CST);
+    }
+    return NULL;
+}
+
+static void test_mm_crit(void)
+{
+    pthread_t l;
+    if (pthread_create(&l, NULL, mm_looper, NULL) != 0) {
+        check(0, "mm: a thread");
+        return;
+    }
+    thread_t kt = MACH_PORT_NULL;
+    struct joist_thread *rec = __joist_pthread_record(l, &kt);
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int stops = 0, in_crit = 0, in_mm = 0, deferred = 0, bad = 0;
+    uint64_t t0 = now_ns();
+    sleep_ms(5);
+    /* Stop it again and again, for 3 s, or once found in mm's Call 20
+     * times: held stopped a while (its Call goes on, and mm answers), then
+     * resumed. Every fourth time through glibc's function instead
+     * (deferred while it is in a critical section). */
+    while (rec != NULL && now_ns() - t0 < 3000000000ull && in_mm < 20) {
+        if (stops % 4 == 3) {
+            int r = __joist_thread_interrupt(kt, rec, NULL);
+            deferred += r == JOIST_INTR_DEFERRED;
+            if (r == JOIST_INTR_STOPPED || r == JOIST_INTR_IN_RPC) {
+                (void)thread_resume(kt);
+            }
+            bad += r < 0;
+        } else if (thread_suspend(kt) == KERN_SUCCESS) {
+            uint64_t w = state_word(kt);
+            uint32_t crit = __atomic_load_n(&rec->crit, __ATOMIC_SEQ_CST);
+            int call = JOIST_RS_STATE(w) == JOIST_RS_BLOCKED_SEND || JOIST_RS_STATE(w) == JOIST_RS_BLOCKED_REPLY;
+            in_crit += crit != 0;
+            in_mm += crit != 0 && call && (w & JOIST_RS_STOPPED) != 0;
+            if (crit != 0 && call) {
+                sleep_ms(2); /* mm answers while it is stopped */
+            }
+            (void)thread_resume(kt);
+        } else {
+            bad++;
+        }
+        stops++;
+        sched_yield();
+    }
+    unsigned long r0 = __atomic_load_n(&m_rounds, __ATOMIC_SEQ_CST);
+    sleep_ms(30);
+    unsigned long r1 = __atomic_load_n(&m_rounds, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&m_stop, 1, __ATOMIC_SEQ_CST);
+    pthread_join(l, NULL);
+    char line[260];
+    (void)snprintf(line, sizeof line,
+                   "abort: mm: %d stops (%d in a critical section, %d of them in mm's Call; %d deferred), "
+                   "%lu rounds of Calls to mm, %lu failed; the break grown %lu times, %lu failed; %ld CPUs\n",
+                   stops, in_crit, in_mm, deferred, r1, (unsigned long)m_fail, (unsigned long)m_brk,
+                   (unsigned long)m_brk_fail, ncpu);
+    note(line);
+    check(bad == 0 && m_fail == 0 && m_brk_fail == 0 && m_brk > 0 && r1 > r0,
+          "mm: every Call to mm inside a critical section completes");
+    /* On one CPU the stopper runs only when the looper is preempted, which
+     * is rarely inside mm's Call; with more it is found there often. */
+    check(ncpu < 2 || in_mm > 0, "mm: a thread found stopped in mm's Call, in a critical section");
+}
+
 int abort_mode(void)
 {
     note("abort: start\n");
@@ -687,6 +834,7 @@ int abort_mode(void)
     test_handler_rpc();
     test_slow_server();
     test_waits();
+    test_mm_crit();
     gt_say(failed ? "abort: FAILED\n" : "abort: all ok\n");
     return failed;
 }

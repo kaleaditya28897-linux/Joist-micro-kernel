@@ -600,7 +600,19 @@ static void client_landing(void)
  * MACH_SEND_INVALID_DEST (the server gone) or MACH_SEND_INTERRUPTED (any
  * other), never 0. */
 #define HELLO_CALL_NS (10u * 1000u * J_MS)
+static int call_ns(uint32_t port, struct joist_mig_msg *m, uint64_t ns);
 int joist_mig_call(uint32_t port, struct joist_mig_msg *m)
+{
+    return call_ns(port, m, HELLO_CALL_NS);
+}
+/* A routine's waittime (milliseconds): the Call's timeout, never more than
+ * the root's own bound (and at least a nanosecond: 0 still sends). */
+int joist_mig_call_timed(uint32_t port, struct joist_mig_msg *m, uint64_t ms)
+{
+    uint64_t ns = ms >= HELLO_CALL_NS / J_MS ? HELLO_CALL_NS : ms * J_MS;
+    return call_ns(port, m, ns != 0 ? ns : 1u);
+}
+static int call_ns(uint32_t port, struct joist_mig_msg *m, uint64_t ns)
 {
     struct j_msg c = {0};
     for (unsigned i = 0; i < 4u; i++) {
@@ -621,7 +633,7 @@ int joist_mig_call(uint32_t port, struct joist_mig_msg *m)
         c.caps |= (uint64_t)m->cap[i] << (2u + 20u * i) | mask << (18u + 20u * i);
     }
     client_landing();
-    uint64_t e = j_call(port, &c, HELLO_CALL_NS);
+    uint64_t e = j_call(port, &c, ns);
     if (e != J_OK && e != J_E_PEER && e != J_E_GONE) {
         j_puts("hello: the kernel refused a call: ");
         j_putu(e);
@@ -663,6 +675,11 @@ int joist_mig_call(uint32_t port, struct joist_mig_msg *m)
     (void)port;
     (void)m;
     return 1;
+}
+int joist_mig_call_timed(uint32_t port, struct joist_mig_msg *m, uint64_t ms)
+{
+    (void)ms;
+    return joist_mig_call(port, m);
 }
 #endif
 void *joist_mig_allocate(size_t bytes)
@@ -994,7 +1011,9 @@ static __attribute__((unused)) void hello_run(uint64_t task, uint64_t thread) /*
         }
         serve_one(J_MS);
     }
-    /* hello's one serving thread stopped: the call waits in its queue. */
+    /* hello's one serving thread stopped (in its receive: a suspend ends
+     * no wait, 0010 amended 2026-12-03): the call is delivered to it, and
+     * waits for a reply that never comes; the task's end ends it. */
     must(j_thread_suspend(thread), "thread_suspend (hello)");
     phase = 2;
     sleep_ns(50u * J_MS);

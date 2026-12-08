@@ -497,3 +497,119 @@ built. No kernel change.
   passes a routine's `waittime` to the Call's timeout. These are part 2
   (0010's amendment first, for the owner's acceptance); part 1, built
   here, is committed as it is.
+
+### Step 3, part 2: a suspend that doesn't abort, and the interrupt before the abort (2026-12-03 to 2026-12-07)
+
+0010's amendment of 2026-12-03 (items 1-3, accepted by the owner, model
+first) and the owner's answers to part 1's Q1 and Q2 and its `waittime`
+note, built by a P53 hand-off (`/srv/joist/handoff/p7-suspend`). Design
+item 2 is now built as written.
+
+- **The model (item 1):** a *stopped* mark, a field of the thread record
+  (`stopped`), not a state: a stopped thread is in its wait (its queue, its
+  deadline, the reply capability naming it, a server's windows on it), so
+  every invariant and path keyed on the four blocked states holds as it
+  was. `thread_suspend` of a blocked thread marks it and leaves it on its
+  queue; of any other, SUSPENDED as before (off its CPU either way). Every
+  way out of a wait goes through `joist__wake`, which now makes a stopped
+  thread SUSPENDED, its result in its record: a Call delivered to a
+  stopped receiver, a reply (held or saved) to a stopped caller, a fault's
+  verdict, a notification's bits, a deadline, a server's or an object's
+  death, an abort; the kill paths free the record, the mark with it; the
+  fallback context (0025) is given as before; the direct switch
+  (`joist_sched_handed`) already refused a `to` not RUNNING, so it switches
+  to no one (`run.c` unchanged). A pager's PASS keeps the mark into the
+  second fault call (`joist__stop_again`; Q1 below). `thread_resume`
+  clears a mark (the thread stays blocked) or readies a SUSPENDED thread,
+  else E_STATE; `thread_abort` of a stopped thread: E_ABORTED, SUSPENDED.
+  Invariants: the mark 0 or 1, only on a blocked thread (so never RUNNING,
+  SUSPENDED or FREE); that a stopped or suspended thread is on no run
+  queue is I14's (queued exactly when it can run). A
+  stopped caller's loan stays with its server (its Call goes on).
+- **Tests:** `test_stop.c` (16: each way a wait ends while stopped, the
+  direct switch to no one, a fault's verdict, a PASS, the invariants);
+  `test_fault.c` and `test_sched.c`'s suspend tests rewritten, a stopped
+  passive receiver on its fallback; the executor checks suspend, resume and
+  abort against a shadow over every state and, after every step, that a
+  stopped thread is still marked while it waits and SUSPENDED when its wait
+  ends; the direct switch's differential test suspends and resumes at
+  random. 388 tests in each of the six builds. 16 mutations (`stop-*`:
+  the suspend that aborts, a wake (and the Call's, the reply's, the
+  tick's, the signal's) ignoring the mark, the direct switch to a
+  suspended thread, resume running a blocked thread or keeping or refusing
+  the mark, abort leaving a stopped thread ready, the PASS losing it, the
+  invariants dropped). `mm`'s refinement test doesn't use suspend.
+- **The kernel (items 2, 3):** `thread_read_regs` and `thread_write_regs`
+  first write a non-blocked thread's pending outputs into its record
+  (`kernel/sys/abi.c`, `settle`); a read fills the spare (20th) word with
+  the thread's state (`JOIST_RS_*` in `core.h`, the model's state values in
+  bits 0-7, `JOIST_RS_STOPPED` 0x100; `docs/abi.md`'s table), a write
+  ignores it. 4 host tests, 9 mutations.
+- **CBMC:** the state now has the mark and its invariants (the harness
+  takes any state the invariants accept); new operations 37
+  (`thread_suspend`) and 38 (`thread_resume`), and 34 (`thread_abort`)
+  asserting what each does to the thread named. All 33 operations, and the
+  split pieces of 31-33 (94 held, 94 unheld), verify. The first run found
+  two faults of the proof, not of the kernel (the owner's review,
+  2026-12-07): the harness's `ctl` didn't require the caller's space
+  usable, so ops 34, 37 and 38 met the kernel's `JOIST_E_DEAD` and failed
+  "never refuses a live thread" (`joist__usable` added to `ctl`); and an
+  invariant line of mine, "a stopped or suspended thread is on no run
+  queue", repeated I14 and failed in the 11 unheld `.h` pieces of group 2,
+  whose stand-ins havoc the queue fields (the line dropped from
+  `joist__check_ipc`; I14 says it). Peak memory 19.9 GB for one piece
+  (`op33-split-u-v2-g5`), 26 GB on container 100.
+- **glibc (item 2 of the design):** `__joist_thread_interrupt`: suspend;
+  read the state word, the count and `intr_port`; in a critical section,
+  mark and resume; blocked in an RPC's Call (send or reply), the Hurd's
+  `interrupt_operation` with 1 000 ms, the Call's answer awaited as long
+  (the thread stays stopped; its state word polled), `thread_abort` only if
+  none comes, resume; else left suspended. libports' cancel
+  (`__joist_thread_cancel`) is the Hurd's sequence (suspend, read, abort
+  or flag, resume): part 1's race gone. The waits' comments that said a
+  suspend aborts them: corrected (none relied on it).
+- **`waittime`:** joistmig gives a routine with one (`interrupt_operation`,
+  `io_select`, `startup_dosync`) `joist_mig_call_timed`, the Call's own
+  timeout (0 → 1 ns: Q2); a Call that runs out ends as an abort does and
+  returns `MACH_RCV_TIMED_OUT`. MIG's test checks the value passed; 2
+  mutations.
+- **On Joist:** glibctest's `abort` mode uses glibc's function: a client
+  suspended mid-RPC keeps its Call (state word: waiting for the reply,
+  stopped) and gets the whole answer while suspended; the slow server's
+  answer through `interrupt_operation`; EINTR by the abort after 1 000 ms
+  with no answer; `interrupt_operation`'s waittime on a port nobody serves;
+  a thread making Calls to `mm` inside critical sections (the break's
+  growth, `vm_allocate`) stopped in them again and again, none failing; the
+  handler test without part 1's register-saving stub, no RPC ended by a
+  suspend. schedroot's "stop" (items 1-3 on the kernel) and "set tls"
+  strict again (its `J_E_ABORTED` case gone). On main's kernel the new test
+  fails (the Call lost, 51 RPCs restored wrong). Part 1's three mutants
+  rebuilt on this glibc, the abort-before-interrupt one in glibc's own
+  function: each caught.
+- **Measured** (joist-dev2, 1 CPU under KVM, median of 5 boots' medians,
+  main's kernel and this one, the same programs): a Call/Reply round trip
+  1 916 → 1 920 cycles, one address space 1 436 → 1 440; a notification's
+  signal and wait (a new ipcbench ping-pong) 3 544 → 3 544; the signal
+  thread's function on a thread blocked in an RPC, suspend to resume,
+  11 030 TSC counts.
+- **Runs:** `make -C model check` exit 0 (388 tests in each of the six
+  builds), `mutate` 477 of 477, `refine` 10 000 seeds under plain, ASan and
+  UBSan and 1 000 under MSan and TSan; `make -C kernel test` exit 0 (68
+  tests), `mutate` 77 of 77; `make -C glibc/test check` exit 0, `mutate`
+  62 of 62; MIG's `test` and `fuzz` exit 0 (2 671 582 fuzz runs), `mutate`
+  36 of 36; CBMC on container 100: 33 of 33 operations, 94 of 94 split
+  pieces held and 94 of 94 unheld; libports' test seeds 1-7 on 1, 2 and 4
+  CPUs 21 of 21; `make -C kernel check` on joist-dev2 with GLIBCTEST, HELLO
+  and PAGERTR from the rebuild: exit 0, 123 selftests, 35 artifacts
+  reproducible. The model's and kernel's check, test and mutate rerun
+  after the owner's two proof fixes (2026-12-07), and CBMC's 34, 37, 38
+  and every split piece: all pass.
+- **For step 5:** a thread found in an RPC's Call is resumed with its
+  answer, so the handler runs after the RPC returns; one stopped in
+  another wait must be aborted before its registers are rewritten (the
+  kernel can't settle a call still going on). A stopped caller's loan
+  stays with its server (its Call goes on, on the caller's time).
+- **The owner's answers (2026-12-07):** Q1, a pager's PASS of a stopped
+  thread's fault keeps it stopped into its second fault call: confirmed.
+  Q2, `waittime` 0 becomes 1 ns (a Joist Call can't have 0): confirmed.
+  The two CBMC failures were the proof's (above), fixed by the owner.

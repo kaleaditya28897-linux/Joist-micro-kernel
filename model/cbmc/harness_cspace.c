@@ -642,8 +642,61 @@ int main(void)
             break;
         }
         case 34:
-            e = joist_thread_abort(&k, cs, a);
+        case 37:
+        case 38: {
+            /* thread_abort (34), and 0010's amendment of 2026-12-03:
+             * thread_suspend (37) and thread_resume (38), any space and
+             * slot, the thread named in any state the invariants accept
+             * (running, ready, on a CPU, blocked each way, stopped,
+             * suspended, faulting). What each does to it: */
+            const struct joist_cap *tc = cs < JOIST_MAX_CSPACES ? joist__slot_c(&k, cs, a) : NULL;
+            uint32_t ct = tc != NULL && tc->obj != 0 && tc->obj <= JOIST_MAX_OBJECTS &&
+                                  tc->type == JOIST_OBJ_THREAD
+                              ? k.obj[tc->obj - 1u].target
+                              : 0;
+            /* (The caller's space usable too: thread_of's first check,
+             * JOIST_E_DEAD/E_RANGE for the space, before the capability's.) */
+            int ctl = tc != NULL && joist__usable(&k, cs) && tc->obj != 0 &&
+                      tc->type == JOIST_OBJ_THREAD &&
+                      (tc->rights & JOIST_R_CONTROL) != 0 && !k.obj[tc->obj - 1u].dead &&
+                      ct != 0 && ct <= JOIST_MAX_THREADS;
+            const struct joist_thread_rec *r = ctl ? &k.th[ct - 1u] : &k.th[0];
+            uint8_t st0 = r->state;
+            uint8_t stop0 = r->stopped;
+            uint8_t fault0 = r->faulting;
+            uint32_t ep0 = r->ep;
+            joist_err res0 = r->result;
+            int blocked0 = st0 == JOIST_T_BLOCKED_SEND || st0 == JOIST_T_BLOCKED_RECV ||
+                           st0 == JOIST_T_BLOCKED_REPLY || st0 == JOIST_T_BLOCKED_WAIT;
+            e = op == 34 ? joist_thread_abort(&k, cs, a)
+                : op == 37 ? joist_thread_suspend(&k, cs, a)
+                           : joist_thread_resume(&k, cs, a);
+            __CPROVER_assert((e != JOIST_OK && e != JOIST_E_STATE) || ctl,
+                             "0010: thread control only through CONTROL on a live thread");
+            if (ctl && op == 37) {
+                __CPROVER_assert(e == JOIST_OK, "0010: suspend never refuses a live thread");
+                __CPROVER_assert(blocked0 ? r->state == st0 && r->stopped && r->ep == ep0 &&
+                                                r->result == res0
+                                          : r->state == JOIST_T_SUSPENDED && !r->stopped,
+                                 "0010: suspend stops a blocked thread in its wait, any other now");
+            }
+            if (ctl && op == 38) {
+                __CPROVER_assert(stop0 ? e == JOIST_OK && r->state == st0 && !r->stopped &&
+                                             r->ep == ep0 && r->result == res0
+                                 : st0 == JOIST_T_SUSPENDED ? e == JOIST_OK && r->state == JOIST_T_RUNNING
+                                                            : e == JOIST_E_STATE && r->state == st0,
+                                 "0010: resume clears a mark, readies a suspended thread, else E_STATE");
+            }
+            if (ctl && op == 34) {
+                __CPROVER_assert(e == JOIST_OK, "0010: abort never refuses a live thread");
+                __CPROVER_assert(!blocked0 ? r->state == st0 && r->stopped == stop0
+                                           : r->result == JOIST_E_ABORTED && !r->stopped &&
+                                                 r->state == (stop0 || fault0 ? JOIST_T_SUSPENDED
+                                                                              : JOIST_T_RUNNING),
+                                 "0010: abort ends a wait; a stopped thread is then suspended");
+            }
             break;
+        }
 #endif
         case 35: {
             /* cap_read's identity (0033): slot a of cs and slot b of to.

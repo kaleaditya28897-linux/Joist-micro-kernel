@@ -136,8 +136,9 @@ typedef enum {
                          capability, or the caller stopped waiting (I6, I10) */
     JOIST_E_NOREPLY,  /* Reply without a reply capability (I6: single use) */
     JOIST_E_STATE,    /* thread is not running, or holds an unused reply capability */
-    JOIST_E_ABORTED,  /* the blocking operation was cancelled by thread_abort or
-                         thread_suspend (0010): glibc's EINTR */
+    JOIST_E_ABORTED,  /* the blocking operation was cancelled by thread_abort
+                         (0010; a suspend never cancels, amended 2026-12-03):
+                         glibc's EINTR */
     JOIST_BLOCKED     /* not an error: the thread is now blocked; the outcome is
                          left in its record when it wakes */
 } joist_err;
@@ -500,6 +501,13 @@ typedef uint32_t joist_thread;
 
 struct joist_thread_rec {
     uint8_t state;  /* joist_thread_state */
+    /* Stopped (0010's amendment of 2026-12-03): thread_suspend of a blocked
+     * thread. It stays in its blocked state and on its queue, its operation
+     * goes on, and when that ends (joist__wake) it becomes SUSPENDED, not
+     * RUNNING, its result in its record. Set only on a blocked thread; a
+     * field, not a state, so that every blocked state keeps its queue, its
+     * deadline and its invariants as they are. */
+    uint8_t stopped;
     uint32_t cs;    /* owning capability space (task stand-in) */
     uint32_t ep;    /* while queued: endpoint object index plus one */
     uint32_t qprev; /* queue links: thread index plus one */
@@ -1354,6 +1362,27 @@ joist_err joist_task_set_mcp(struct joist_kernel *k, joist_cspace cs, joist_slot
  * JOIST_E_GONE for the capability. */
 
 /* Read or write the thread's register record. */
+/* The register record's spare word (r[JOIST_REGS - 1], the 20th word) as
+ * the kernel's thread_read_regs fills it (0010's amendment of 2026-12-03,
+ * item 3; docs/abi.md): the thread's state in bits 0-7 (JOIST_RS_*, the
+ * joist_thread_state values), JOIST_RS_STOPPED if it is blocked and
+ * stopped. thread_write_regs ignores the word. The model's record is
+ * unchanged: the kernel's ABI layer fills it. */
+#define JOIST_RS_WORD          (JOIST_REGS - 1u)
+#define JOIST_RS_RUNNING       1u /* running, or ready to */
+#define JOIST_RS_BLOCKED_SEND  2u /* in a Call not yet received */
+#define JOIST_RS_BLOCKED_RECV  3u /* in a Recv (or a ReplyRecv's receive) */
+#define JOIST_RS_BLOCKED_REPLY 4u /* in a Call received, waiting for the reply */
+#define JOIST_RS_BLOCKED_WAIT  5u /* in a Wait on a notification */
+#define JOIST_RS_SUSPENDED     6u
+#define JOIST_RS_STATE(w)      ((w) & 0xffu)
+#define JOIST_RS_STOPPED       0x100u
+_Static_assert(JOIST_RS_RUNNING == JOIST_T_RUNNING && JOIST_RS_BLOCKED_SEND == JOIST_T_BLOCKED_SEND &&
+                   JOIST_RS_BLOCKED_RECV == JOIST_T_BLOCKED_RECV &&
+                   JOIST_RS_BLOCKED_REPLY == JOIST_T_BLOCKED_REPLY &&
+                   JOIST_RS_BLOCKED_WAIT == JOIST_T_BLOCKED_WAIT &&
+                   JOIST_RS_SUSPENDED == JOIST_T_SUSPENDED,
+               "the state word is the thread's state");
 joist_err joist_thread_read_regs(struct joist_kernel *k, joist_cspace cs, joist_slot th_slot,
                                  struct joist_regs *out);
 joist_err joist_thread_write_regs(struct joist_kernel *k, joist_cspace cs, joist_slot th_slot,
@@ -1375,11 +1404,19 @@ joist_err joist_thread_set_tls(struct joist_kernel *k, joist_cspace cs, joist_sl
 /* Cancel the thread's blocking operation, if it is in one: it wakes with
  * JOIST_E_ABORTED (glibc's EINTR, 0010's abort). A caller waiting for its
  * reply stops waiting (the server's reply then gets JOIST_E_PEER). A
+ * stopped thread (joist_thread_suspend) becomes SUSPENDED, not ready. A
  * running or suspended thread is left as it is. */
 joist_err joist_thread_abort(struct joist_kernel *k, joist_cspace cs, joist_slot th_slot);
 
-/* Stop the thread (aborting a blocking operation first) / let it run again
- * (JOIST_E_STATE unless suspended). Suspending twice is not an error. */
+/* Stop the thread (0010, amended 2026-12-03: a suspend never aborts). A
+ * running or ready thread becomes SUSPENDED (and is taken off its CPU); a
+ * blocked one (send, receive, reply, wait) stays blocked and on its queue,
+ * marked stopped: its operation goes on (a Call is received and answered, a
+ * wait's bits arrive, a deadline passes, it is aborted), and when it would
+ * become ready it becomes SUSPENDED instead, its result in its record.
+ * Suspending twice changes nothing.
+ * Resume: a stopped blocked thread loses its mark (it stays blocked); a
+ * SUSPENDED one is ready again; JOIST_E_STATE for any other. */
 joist_err joist_thread_suspend(struct joist_kernel *k, joist_cspace cs, joist_slot th_slot);
 joist_err joist_thread_resume(struct joist_kernel *k, joist_cspace cs, joist_slot th_slot);
 

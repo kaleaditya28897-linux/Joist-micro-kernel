@@ -499,6 +499,16 @@ static void user_slices(FILE *f, const routine_t *rt)
     }
 }
 
+/* The message argument of a user stub's call, and for a routine with a
+ * waittime, its value in milliseconds. */
+static void user_waittime(FILE *f, const routine_t *rt, int timed)
+{
+    fprintf(f, ", &jm_m");
+    if (timed) {
+        fprintf(f, ", (uint64_t)(%s)", rt->rtWaitTime->argVarName);
+    }
+}
+
 static void write_user_routine(FILE *f, const routine_t *rt)
 {
     fprintf(f, "\n/* Routine %s */\nmig_external %s %s\n(\n", rt->rtName, ReturnTypeStr(rt), rt->rtUserName);
@@ -536,15 +546,22 @@ static void write_user_routine(FILE *f, const routine_t *rt)
         }
     }
     fprintf(f, "\tjm_m.r[0] = %u;\n\tjoist_mig_send(&jm_m, &jm_b);\n", SubsystemBase + rt->rtNumber);
+    /* A routine's waittime (MIG's, in milliseconds: an argument, or the
+     * .defs' global WaitTime) bounds its Call (Phase 7 step 3, part 2):
+     * joist_mig_call_timed, the kernel's Call timeout. */
+    int timed = rt->rtWaitTime != argNULL;
+    const char *call = timed ? "joist_mig_call_timed" : "joist_mig_call";
     if (win) {
         /* The windows set just before the call, cleared just after it. */
-        fprintf(f, "\t{\n\t\tint jm_e = joist_mig_win_open(&jm_w);\n\t\tif (jm_e == 0)\n\t\t\tjm_e = joist_mig_call((uint32_t)");
+        fprintf(f, "\t{\n\t\tint jm_e = joist_mig_win_open(&jm_w);\n\t\tif (jm_e == 0)\n\t\t\tjm_e = %s((uint32_t)", call);
         uval(f, rt->rtRequestPort);
-        fprintf(f, ", &jm_m);\n\t\tjoist_mig_win_close(&jm_w);\n\t\tif (jm_e != 0)\n\t\t\treturn jm_e;\n\t}\n");
+        user_waittime(f, rt, timed);
+        fprintf(f, ");\n\t\tjoist_mig_win_close(&jm_w);\n\t\tif (jm_e != 0)\n\t\t\treturn jm_e;\n\t}\n");
     } else {
-        fprintf(f, "\t{\n\t\tint jm_e = joist_mig_call((uint32_t)");
+        fprintf(f, "\t{\n\t\tint jm_e = %s((uint32_t)", call);
         uval(f, rt->rtRequestPort);
-        fprintf(f, ", &jm_m);\n\t\tif (jm_e != 0)\n\t\t\treturn jm_e;\n\t}\n");
+        user_waittime(f, rt, timed);
+        fprintf(f, ");\n\t\tif (jm_e != 0)\n\t\t\treturn jm_e;\n\t}\n");
     }
     for (const argument_t *a = rt->rtArgs; a != argNULL; a = a->argNext) {
         if (is_in(a)) {

@@ -79,6 +79,36 @@ void abi_complete(struct abi_env *env, uint32_t t)
     }
 }
 
+/* 0010's amendment of 2026-12-03, item 2: thread t's call has ended (it is
+ * ready, or suspended: a thread stopped in its wait, or one whose fault
+ * call ended) but it hasn't run since, so the call's outputs aren't in its
+ * record yet: they are written now, before its registers are read or
+ * written through a thread control capability. A read then shows the
+ * call's result; a write replaces it (Mach's thread_get_state and
+ * thread_set_state after thread_abort). A thread still blocked keeps them
+ * pending: its call hasn't ended. */
+static void settle(struct abi_env *env, uint32_t t)
+{
+    const struct joist_thread_rec *th = &env->k->th[t];
+    if (env->pending[t] && (th->state == JOIST_T_RUNNING || th->state == JOIST_T_SUSPENDED)) {
+        outputs(env->k, t, th->result);
+        env->pending[t] = 0;
+    }
+}
+
+/* The thread a thread capability in cs's slot names (checked already). */
+static uint32_t target_of(const struct joist_kernel *k, uint32_t cs, joist_slot slot)
+{
+    return k->obj[joist__slot_c(k, cs, slot)->obj - 1u].target - 1u;
+}
+
+/* Item 3: the record's spare word, as thread_read_regs shows it: the
+ * thread's state and whether it is stopped (core.h, JOIST_RS_*). */
+static uint64_t state_word(const struct joist_thread_rec *th)
+{
+    return (uint64_t)th->state | (th->stopped ? JOIST_RS_STOPPED : 0u);
+}
+
 int abi_syscall(struct abi_env *env, uint32_t t)
 {
     struct joist_kernel *k = env->k;
@@ -399,26 +429,41 @@ int abi_syscall(struct abi_env *env, uint32_t t)
     }
     case ABI_THREAD_READ_REGS: {
         /* The capability first, then the caller's memory: a record that
-         * can't be written whole is E_RANGE and nothing is written. */
+         * can't be written whole is E_RANGE and nothing is written. A call
+         * that has ended is settled into the record first, and the spare
+         * word shows where the thread is (0010, amended 2026-12-03). */
         struct joist_regs regs;
         e = joist_thread_read_regs(k, cs, slot_arg(a0), &regs);
-        if (e == JOIST_OK &&
-            copy_to_user(env->space_of(env->ctx, cs), a1, &regs, sizeof regs) != KERR_OK) {
-            e = JOIST_E_RANGE;
+        if (e == JOIST_OK) {
+            uint32_t rt = target_of(k, cs, slot_arg(a0));
+            settle(env, rt);
+            regs = k->th[rt].regs;
+            regs.r[JOIST_RS_WORD] = state_word(&k->th[rt]);
+            if (copy_to_user(env->space_of(env->ctx, cs), a1, &regs, sizeof regs) != KERR_OK) {
+                e = JOIST_E_RANGE;
+            }
         }
         break;
     }
     case ABI_THREAD_WRITE_REGS: {
         /* Any values at all: the way out to user mode trusts none of them
          * (flags, the TLS base and the pc are checked there, for every
-         * thread, every time). A thread blocked in a call still gets that
-         * call's outputs when it wakes, over what is written here. */
+         * thread, every time). A call that has ended is settled first, so
+         * what is written replaces its outputs (0010, amended 2026-12-03);
+         * a thread still blocked in a call gets that call's outputs when it
+         * wakes, over what is written here. The spare word is ignored: the
+         * record keeps its own. */
         struct joist_regs regs;
         e = joist_thread_read_regs(k, cs, slot_arg(a0), &regs); /* the capability's checks */
         if (e == JOIST_OK) {
-            e = copy_from_user(env->space_of(env->ctx, cs), &regs, a1, sizeof regs) == KERR_OK
-                    ? joist_thread_write_regs(k, cs, slot_arg(a0), &regs)
-                    : JOIST_E_RANGE;
+            uint32_t wt = target_of(k, cs, slot_arg(a0));
+            settle(env, wt);
+            if (copy_from_user(env->space_of(env->ctx, cs), &regs, a1, sizeof regs) == KERR_OK) {
+                regs.r[JOIST_RS_WORD] = k->th[wt].regs.r[JOIST_RS_WORD];
+                e = joist_thread_write_regs(k, cs, slot_arg(a0), &regs);
+            } else {
+                e = JOIST_E_RANGE;
+            }
         }
         if (e == JOIST_OK) {
             /* All of them count from here, RCX and R11 too. */

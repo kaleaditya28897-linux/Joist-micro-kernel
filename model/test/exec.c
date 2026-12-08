@@ -81,7 +81,7 @@ static const uint8_t weight[JX_OPS] = {
     [JX_DEADNAME] = 3,     [JX_COLLECT] = 3,       [JX_REAP] = 2,        [JX_DESCENDANT] = 2,
     [JX_SAVE] = 3,         [JX_SAVED] = 3,         [JX_GROW] = 2,        [JX_SHRINK] = 2,
     [JX_RECV_SLOTS] = 3,   [JX_SC_CREATE] = 3,     [JX_SC_BIND] = 4,     [JX_SC_UNBIND] = 2,
-    [JX_SET_MCP] = 1,      [JX_REGS] = 2,          [JX_ABORT] = 2,       [JX_SUSPEND] = 1,
+    [JX_SET_MCP] = 1,      [JX_REGS] = 2,          [JX_ABORT] = 2,       [JX_SUSPEND] = 3,
     [JX_RESUME] = 2,       [JX_SET_FAULT] = 3,     [JX_FAULT] = 2,       [JX_SPLIT] = 2,
     [JX_MAP] = 5,          [JX_UNMAP] = 2,         [JX_PROTECT] = 2,     [JX_DONATE] = 2,
     [JX_MAP_QUERY] = 3,
@@ -178,6 +178,29 @@ static uint32_t pick_slot(const struct joist_kernel *k, struct jx_source *src, u
     }
     struct slot_want w = {cs, type, 0};
     return pick_where(src, JOIST_CSPACE_SLOTS, 4, slot_ok, k, &w);
+}
+
+/* A thread capability with CONTROL in cs whose thread is blocked (0010's
+ * suspend of a thread in a wait), 3 times in 4 if there is one. */
+static int blocked_slot_ok(const struct joist_kernel *k, uint32_t i, const void *arg)
+{
+    const uint32_t *cs = arg;
+    const struct joist_cap *c = joist__slot_c(k, *cs, i);
+    if (c == NULL || c->obj == 0 || c->type != JOIST_OBJ_THREAD ||
+        (c->rights & JOIST_R_CONTROL) == 0 || k->obj[c->obj - 1u].dead ||
+        k->obj[c->obj - 1u].target == 0) {
+        return 0;
+    }
+    uint8_t st = k->th[k->obj[c->obj - 1u].target - 1u].state;
+    return st != JOIST_T_FREE && st != JOIST_T_RUNNING && st != JOIST_T_SUSPENDED;
+}
+
+static uint32_t pick_blocked_slot(const struct joist_kernel *k, struct jx_source *src, uint32_t cs)
+{
+    if (cs >= JOIST_MAX_CSPACES) {
+        return ch(src, JOIST_CSPACE_SLOTS + 1u);
+    }
+    return pick_where(src, JOIST_CSPACE_SLOTS, 4, blocked_slot_ok, k, &cs);
 }
 
 /* A free slot 3 times in 4. */
@@ -732,6 +755,9 @@ struct last {
     uint32_t rcs[2];  /* CAP_READ: two capabilities to read (space, slot) */
     uint32_t rslot[2];
     uint8_t tls_state; /* SET_TLS: the thread's state, when done */
+    uint32_t ctl;      /* SUSPEND, RESUME, ABORT: the thread named, plus one (0 none) */
+    uint8_t ctl_state; /* ... its state before, and whether it was stopped */
+    uint8_t ctl_stopped;
 };
 
 /* A slot of any live space naming object obj (plus one), chosen among them
@@ -805,6 +831,119 @@ static int has_pager(const struct joist_kernel *k, uint32_t t)
     const struct joist_cap *c = slot1 == 0 ? NULL : joist__slot_c(k, cs, slot1 - 1u);
     return c != NULL && c->obj != 0 && c->type == JOIST_OBJ_ENDPOINT &&
            (c->rights & JOIST_R_SEND) != 0 && !k->obj[c->obj - 1u].dead;
+}
+
+static int is_blocked(uint8_t state)
+{
+    return state == JOIST_T_BLOCKED_SEND || state == JOIST_T_BLOCKED_RECV ||
+           state == JOIST_T_BLOCKED_REPLY || state == JOIST_T_BLOCKED_WAIT;
+}
+
+/* Is k as `before` but for what a hold on the run queues notes (a thread
+ * noted to be filed at the settle: the kernel holds them across a call)? */
+static int same_but_noted(struct joist_kernel *before, const struct joist_kernel *k)
+{
+    before->rq_npend = k->rq_npend;
+    memcpy(before->rq_pend, k->rq_pend, sizeof before->rq_pend);
+    for (uint32_t t = 0; t < JOIST_MAX_THREADS; t++) {
+        before->th[t].rq_dirty = k->th[t].rq_dirty;
+    }
+    return memcmp(before, k, sizeof *k) == 0;
+}
+
+/* thread_abort, thread_suspend, thread_resume (0010, amended 2026-12-03)
+ * against a shadow: the thread named (any state: running, ready, on a CPU,
+ * blocked in each way, stopped, suspended), what each must do to it, and
+ * nothing else changed where nothing may change. */
+static joist_err thread_control(struct joist_kernel *k, struct jx_source *src, unsigned op,
+                                uint32_t cs, struct last *ls, char *why, unsigned whylen, int *bad)
+{
+    static struct joist_kernel before;
+    /* A suspend, half the time, of a thread in a wait: the case 0010's
+     * amendment changes. */
+    uint32_t s = op == JX_SUSPEND && ch(src, 2) == 0 ? pick_blocked_slot(k, src, cs)
+                                                     : pick_slot(k, src, cs, JOIST_OBJ_THREAD);
+    memcpy(&before, k, sizeof *k);
+    joist_err e = op == JX_ABORT     ? joist_thread_abort(k, cs, s)
+                  : op == JX_SUSPEND ? joist_thread_suspend(k, cs, s)
+                                     : joist_thread_resume(k, cs, s);
+    const struct joist_cap *c = cs < JOIST_MAX_CSPACES ? joist__slot_c(&before, cs, s) : NULL;
+    if (e != JOIST_OK && e != JOIST_E_STATE) {
+        if (memcmp(&before, k, sizeof *k) != 0) {
+            (void)snprintf(why, whylen, "0010: %s refused (%s) but changed the model",
+                           jx_op_name[op], joist_err_name(e));
+            *bad = 1;
+        }
+        return e;
+    }
+    if (c == NULL || c->obj == 0 || c->type != JOIST_OBJ_THREAD ||
+        (c->rights & JOIST_R_CONTROL) == 0) {
+        (void)snprintf(why, whylen, "0010: %s through slot %u succeeded without CONTROL",
+                       jx_op_name[op], s);
+        *bad = 1;
+        return e;
+    }
+    uint32_t t = before.obj[c->obj - 1u].target - 1u;
+    ls->ctl = t + 1u;
+    ls->ctl_state = before.th[t].state;
+    ls->ctl_stopped = before.th[t].stopped;
+    const struct joist_thread_rec *b = &before.th[t];
+    const struct joist_thread_rec *a = &k->th[t];
+    const char *wrong = NULL;
+    if (op == JX_SUSPEND) {
+        /* A blocked thread stays in its wait, marked; any other stops. */
+        if (e != JOIST_OK) {
+            wrong = "refused";
+        } else if (is_blocked(b->state)) {
+            if (a->state != b->state || !a->stopped || a->ep != b->ep || a->result != b->result ||
+                a->deadline != b->deadline || a->cpu != 0) {
+                wrong = "ended or left a blocked thread's wait";
+            } else if (b->stopped && b->cpu == 0 && !same_but_noted(&before, k)) {
+                wrong = "changed something, suspending twice";
+            }
+        } else if (a->state != JOIST_T_SUSPENDED || a->stopped || a->cpu != 0) {
+            wrong = "left a running or ready thread able to run";
+        } else if (b->state == JOIST_T_SUSPENDED && b->cpu == 0 && !same_but_noted(&before, k)) {
+            wrong = "changed something, suspending twice";
+        }
+    } else if (op == JX_RESUME) {
+        /* A stopped thread loses its mark and stays blocked; a suspended one
+         * is ready; anything else is refused with nothing changed. */
+        before.th[t].stopped = 0; /* (ls->ctl_stopped keeps what it was) */
+        if (ls->ctl_stopped) {
+            if (e != JOIST_OK || !same_but_noted(&before, k)) {
+                wrong = "did more than clear a stopped thread's mark";
+            }
+        } else if (b->state == JOIST_T_SUSPENDED) {
+            if (e != JOIST_OK || a->state != JOIST_T_RUNNING || a->stopped) {
+                wrong = "left a suspended thread stopped";
+            }
+        } else if (e != JOIST_E_STATE || !same_but_noted(&before, k)) {
+            wrong = "acted on a thread neither suspended nor stopped";
+        }
+    } else {
+        /* Abort ends a wait: a stopped (or faulting) thread then suspended,
+         * any other ready; a thread in no wait is left as it is. */
+        if (e != JOIST_OK) {
+            wrong = "refused";
+        } else if (is_blocked(b->state)) {
+            uint8_t want = b->stopped || b->faulting ? JOIST_T_SUSPENDED : JOIST_T_RUNNING;
+            if (a->state != want || a->stopped || a->result != JOIST_E_ABORTED || a->ep != 0) {
+                wrong = "didn't end a wait as it must";
+            }
+        } else if (!same_but_noted(&before, k)) {
+            wrong = "changed a thread in no wait";
+        }
+    }
+    if (wrong != NULL) {
+        (void)snprintf(why, whylen,
+                       "0010: %s of thread %u (state %u, stopped %u) -> %s %s (now state %u, "
+                       "stopped %u)",
+                       jx_op_name[op], t, b->state, ls->ctl_stopped, joist_err_name(e), wrong,
+                       a->state, a->stopped);
+        *bad = 1;
+    }
+    return e;
 }
 
 static joist_err apply(struct joist_kernel *k, struct jx_source *src, unsigned op,
@@ -1047,11 +1186,9 @@ static joist_err apply(struct joist_kernel *k, struct jx_source *src, unsigned o
         return e;
     }
     case JX_ABORT:
-        return joist_thread_abort(k, cs, pick_slot(k, src, cs, JOIST_OBJ_THREAD));
     case JX_SUSPEND:
-        return joist_thread_suspend(k, cs, pick_slot(k, src, cs, JOIST_OBJ_THREAD));
     case JX_RESUME:
-        return joist_thread_resume(k, cs, pick_slot(k, src, cs, JOIST_OBJ_THREAD));
+        return thread_control(k, src, op, cs, ls, why, whylen, bad);
     case JX_SET_FAULT: {
         /* A handler slot that usually holds an endpoint, sometimes not. */
         joist_slot hs = ch(src, 8) == 0 ? JOIST_SLOT_NONE : pick_slot(k, src, cs, JOIST_OBJ_ENDPOINT);
@@ -1345,10 +1482,12 @@ int jx_step(struct joist_kernel *k, struct jx_source *src, struct jx_stats *st, 
 
     /* Remember each thread's state, to see how each wake-up ended. */
     uint8_t before[JOIST_MAX_THREADS];
+    uint8_t stopped_before[JOIST_MAX_THREADS];
     uint8_t route_before[JOIST_MAX_THREADS];
     static struct joist_msg msg_before[JOIST_MAX_THREADS];
     for (uint32_t t = 0; t < JOIST_MAX_THREADS; t++) {
         before[t] = k->th[t].state;
+        stopped_before[t] = k->th[t].stopped;
         route_before[t] = k->th[t].fault_route;
         msg_before[t] = k->th[t].msg;
     }
@@ -1493,11 +1632,38 @@ int jx_step(struct joist_kernel *k, struct jx_source *src, struct jx_stats *st, 
     st->chains += (unsigned long)any_chain;
     int delivered = 0; /* SIGNAL: a waiter woke with every signalled bit */
     for (uint32_t t = 0; t < JOIST_MAX_THREADS; t++) {
-        if (before[t] >= JOIST_T_BLOCKED_SEND && k->th[t].state == JOIST_T_RUNNING) {
-            st->wakeups[bucket(k->th[t].result)]++;
-            delivered |= before[t] == JOIST_T_BLOCKED_WAIT && k->th[t].result == JOIST_OK &&
-                         (k->th[t].badge & ls.bits) == ls.bits;
+        const struct joist_thread_rec *r = &k->th[t];
+        /* 0010, amended 2026-12-03: a stopped thread keeps its mark while it
+         * waits (but for a resume of it), and when its wait ends it is
+         * suspended, never ready: whatever ended it (a wake, a direct
+         * hand-over, a deadline, a death, an abort, a fault's verdict). */
+        if (stopped_before[t] && r->state != JOIST_T_FREE) {
+            int resumed = op == JX_RESUME && ls.ctl == t + 1u;
+            if (is_blocked(r->state) ? r->stopped == resumed : r->state != JOIST_T_SUSPENDED) {
+                (void)snprintf(why, whylen,
+                               "0010: stopped thread %u (state %u) is now in state %u, stopped "
+                               "%u (after %s)",
+                               t, before[t], r->state, r->stopped, jx_op_name[op]);
+                return 0;
+            }
+            if (!is_blocked(r->state)) {
+                st->stop_ends[bucket(r->result)]++;
+            }
         }
+        int woke = r->state == JOIST_T_RUNNING ||
+                   (stopped_before[t] && r->state == JOIST_T_SUSPENDED);
+        if (before[t] >= JOIST_T_BLOCKED_SEND && before[t] != JOIST_T_SUSPENDED && woke) {
+            st->wakeups[bucket(r->result)]++;
+            delivered |= before[t] == JOIST_T_BLOCKED_WAIT && r->result == JOIST_OK &&
+                         (r->badge & ls.bits) == ls.bits;
+        }
+    }
+    if ((op == JX_SUSPEND || op == JX_RESUME || op == JX_ABORT) && ls.ctl != 0) {
+        unsigned col = ls.ctl_state == JOIST_T_RUNNING ? 0u
+                     : ls.ctl_state == JOIST_T_SUSPENDED ? 1u
+                     : ls.ctl_stopped                    ? 3u
+                                                         : 2u;
+        st->control[op == JX_SUSPEND ? 0 : op == JX_RESUME ? 1 : 2][col]++;
     }
     /* I2, directly: a signal's bits are pending, or a waiter received them,
      * and no bit that was already pending is lost. */
@@ -1517,8 +1683,11 @@ int jx_step(struct joist_kernel *k, struct jx_source *src, struct jx_stats *st, 
                        ls.caller);
         return 0;
     }
+    uint8_t woken = ls.caller != 0 && ls.caller <= JOIST_MAX_THREADS && stopped_before[ls.caller - 1u]
+                        ? JOIST_T_SUSPENDED
+                        : JOIST_T_RUNNING; /* a stopped caller stops with its answer (0010) */
     if (op == JX_SAVED && e == JOIST_OK && !terminated && !passed &&
-        (ls.caller == 0 || k->th[ls.caller - 1u].state != JOIST_T_RUNNING ||
+        (ls.caller == 0 || k->th[ls.caller - 1u].state != woken ||
          k->th[ls.caller - 1u].result != JOIST_OK || k->th[ls.caller - 1u].faulting ||
          k->th[ls.caller - 1u].msg.r[0] != ls.r0)) {
         (void)snprintf(why, whylen, "I6: saved reply by thread %u missed caller %u", ls.t,
@@ -1527,7 +1696,7 @@ int jx_step(struct joist_kernel *k, struct jx_source *src, struct jx_stats *st, 
     }
     if (op == JX_REPLY && e == JOIST_OK && !terminated && !passed &&
         (k->th[ls.t].reply_to != 0 || ls.caller == 0 ||
-         k->th[ls.caller - 1u].state != JOIST_T_RUNNING ||
+         k->th[ls.caller - 1u].state != woken ||
          k->th[ls.caller - 1u].result != JOIST_OK || k->th[ls.caller - 1u].faulting ||
          k->th[ls.caller - 1u].msg.r[0] != ls.r0)) {
         (void)snprintf(why, whylen,
