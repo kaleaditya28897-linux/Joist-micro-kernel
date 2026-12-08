@@ -687,3 +687,87 @@ had no filesystem, its "no filesystem" failures should now pass or fail
 for a named reason). Mutations: `stubfs` serving a write on the
 read-only part; `fd-read.c` not looping; `dir_lookup` letting `..` out of
 the root.
+
+### Step 5: the design of signals and `procstub` (2026-12-08, accepted)
+
+Accepted by the owner, 2026-12-08, as written: the FPU and SSE registers
+saved in user mode (item 4), the rest as proposed; built after step 4 is
+committed.
+
+What step 5 builds: the Hurd's signal machinery (`hurd/hurdsig.c`,
+`sysdeps/mach/hurd/x86/trampoline.c`, `x86_64/sigreturn.c`) running on
+Joist, with `procstub` (0034) under it. Steps 2-3 built the pieces it
+stands on: `thread_set_tls`, the critical sections, a suspend that doesn't
+abort, the interrupt before the abort (`__joist_thread_interrupt`), and
+MIG's `waittime`.
+
+**1. The signal thread's loop.** Joist's `msgportdemux.c` (today a fatal
+stub) becomes a receive/reply loop on one endpoint the program makes at
+start-up, told apart by badge: the message port (`msg.defs`, joistmig's
+demuxer: `msg_sig_post` and the rest glibc serves) and the task's
+exception handler (item 2). `mach_msg` stays unprovided: nothing else in
+glibc's signal path needs it (to check).
+
+**2. Faults become signals (0027).** `_hurdsig_fault_init` makes the
+signal thread's endpoint the task's exception handler (`task_set_fault`,
+the fault badge). A fault the pager passes on, or any other fault,
+arrives as Joist's fault message with its kind and POSIX code; the signal
+thread turns it into the signal and `si_code` (`SIGSEGV`, `SIGBUS`,
+`SIGILL`, `SIGFPE`, `SIGTRAP`) and delivers it to the faulting thread, as
+the Hurd's `_S_catch_exception_raise` does through `_hurd_raise_signal`,
+then answers the fault call so the thread resumes in its handler. A fault
+in the signal thread itself, or with no handler and the default action,
+ends the task with that signal's status. (How the fault reply resumes a
+thread whose registers the signal thread rewrote: the build checks it
+against 0009 and the ABI, and stops if the kernel must change.)
+
+**3. Delivery to a thread** (`hurdsig.c`'s `post_signal`, `abort_thread`):
+the target suspended and read through `__joist_thread_interrupt` (step
+3): in a critical section, marked pending and resumed (the mark's hook,
+`__joist_crit_pending`, now posts the signal to its own message port, as
+`_hurd_critical_section_unlock` does); blocked in an RPC, interrupted
+first and aborted only without an answer, the handler then running when
+the RPC returns (`SA_RESTART` restarts it, the Hurd's `intr-msg.c`); in
+another wait (a lock, a sleep, a receive), aborted first so its record is
+settled (step 3, part 2's note). Around the handler the trampoline keeps,
+besides the registers, what an interrupted RPC holds in user space:
+the IPC buffer's words, the receive slots, `intr_port` (the Hurd's
+`sc_intr_port`), a server thread's saved reply (step 3, part 1's notes).
+
+**4. The FPU and SSE registers: saved in user mode.** The
+Hurd's trampoline reads them with `thread_get_state(i386_XFLOAT_STATE)`;
+Joist's record doesn't hold them (`docs/abi.md`). Proposed: the handler
+is entered through a small Joist stub that `fxsave`s into the
+sigcontext's area before anything else runs, and the Hurd's
+`sigreturn.c` already restores them with `fxrstor` in user mode, so no
+kernel change. Alternative: a kernel call to read and write a stopped
+thread's FXSAVE area (model first, CBMC): the Hurd's way, more kernel.
+
+**5. `procstub`, the part signals need:** `_hurd_proc_init`'s calls
+(`proc_setmsgport`, `proc_set_arg_locations`, `proc_setowner` if
+reached), the pid (`proc_getpids`, `proc_pid`), and `kill`'s
+(`proc_getmsgport` by pid, `proc_getpgrppids` and `proc_getsidport` as
+far as `kill(0, ...)` and `kill(-pgrp, ...)` need); `proc_dostop` and
+`proc_mark_stop`/`cont` for `SIGSTOP`/`SIGCONT` within a task. Each with a
+test; every other routine `MIG_BAD_ID` (0034). `fork`'s and `wait`'s parts
+(`proc_child`, `proc_wait`, `proc_mark_exit`) are step 6's. The test root
+gives programs `procstub`'s port as `INIT_PORT_PROC`, and the pid comes
+from it (the bootstrap port's `JOIST_BOOT_PID` stays for programs without
+one). Built from the owner's start (`user/procstub`, carried by step 4's
+hand-off, unwired).
+
+**6. Tests:** glibctest's `signals` mode on Joist: `raise`, `kill` of
+itself through `procstub`, `sigaction` handlers with `SA_SIGINFO` (codes
+and addresses checked), `SA_RESTART` and `EINTR` across a slow server's
+RPC, `sigprocmask`, `sigsuspend`, `pthread_kill` to a thread in a futex
+wait, in a sleep and in an RPC, a handler calling `write` while the
+interrupted thread held the names lock (step 3's case, now real),
+`SIGSEGV` and `SIGBUS` from real faults with `si_code` and `si_addr`,
+`setitimer`/`alarm`, the FPU state kept across a handler that uses SSE,
+`SIGSTOP`/`SIGCONT`, default actions ending the task with the right
+status. On 1, 2 and 4 CPUs, emulated and under KVM, in `kernel check`.
+glibc's own `signal/` and the signal tests of `posix/`, `rt/`, `htl/`,
+against Phase 5's figures. Measured: a signal from `kill` to the handler
+and back, `raise`, a fault to its handler. Mutations: the FPU not saved;
+a pending mark never posted; a signal delivered inside a critical
+section; `SA_RESTART` ignored.
