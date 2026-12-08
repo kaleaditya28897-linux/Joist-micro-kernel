@@ -222,7 +222,12 @@ tla-mutate:
 # step 2), with two threads: only through CONTROL on a live thread and to
 # a user address, and then only that thread's TLS base changes in the
 # whole state; on an error nothing does.
-CBMC_OPS  ?= 0 1 2 4 5 7 8 9 10 11 12 13 14 15 16 17 18 20 21 22 23 24 25 26 27 28 29 30 34 35 36
+# Operations 37 and 38 are thread_suspend and thread_resume (0010's
+# amendment of 2026-12-03, Phase 7 step 3 part 2: a suspend that doesn't
+# abort), with 34's sizes; 34 asserts too that an abort leaves a stopped
+# thread suspended. Every operation's state now has the stopped mark, and
+# its invariants (ipc.c).
+CBMC_OPS  ?= 0 1 2 4 5 7 8 9 10 11 12 13 14 15 16 17 18 20 21 22 23 24 25 26 27 28 29 30 34 35 36 37 38
 CBMC_JOBS ?= 1
 cbmc:
 	@mkdir -p $(BUILD)/cbmc

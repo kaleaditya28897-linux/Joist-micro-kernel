@@ -393,13 +393,29 @@ JT_TEST(sched_fallback_client_aborted)
     fb_midrequest_end(fb, JOIST_E_PEER);
 }
 
+/* A suspend doesn't take the loan back (0010, amended 2026-12-03): the
+ * client stays in its Call, stopped, and the server goes on serving on the
+ * client's context; its reply reaches the client, which takes its context
+ * back and is suspended, not ready, until it is resumed. */
 JT_TEST(sched_fallback_client_suspended)
 {
     uint32_t fb = fb_setup();
     fb_midrequest_start();
     JT_REQUIRE(joist_thread_suspend(&k, root, R_C) == JOIST_OK);
-    JT_CHECK(k.th[c].state == JOIST_T_SUSPENDED && k.th[c].run_sc == sc_obj(R_SC));
-    fb_midrequest_end(fb, JOIST_E_PEER);
+    JT_CHECK(k.th[c].state == JOIST_T_BLOCKED_REPLY && k.th[c].stopped);
+    JT_CHECK(k.th[s].run_sc == sc_obj(R_SC) && k.th[s].sc_from == c + 1u);
+    JT_CHECK(clean());
+    struct joist_msg m = {.r = {7}};
+    JT_CHECK(joist_reply(&k, s, &m) == JOIST_OK);
+    JT_CHECK(k.th[c].state == JOIST_T_SUSPENDED && !k.th[c].stopped && k.th[c].msg.r[0] == 7 &&
+             k.th[c].result == JOIST_OK && k.th[c].run_sc == sc_obj(R_SC) && k.th[c].rq_on == 0);
+    JT_CHECK(k.th[s].run_sc == fb);
+    JT_CHECK(clean());
+    JT_REQUIRE(joist_thread_resume(&k, root, R_C) == JOIST_OK);
+    JT_CHECK(k.th[c].state == JOIST_T_RUNNING && k.th[c].rq_on != 0);
+    JT_REQUIRE(joist_recv(&k, s, EP, JOIST_FOREVER) == JOIST_BLOCKED);
+    JT_CHECK(k.th[s].run_sc == 0);
+    JT_CHECK(clean());
 }
 
 JT_TEST(sched_fallback_lent_context_deleted)
@@ -539,5 +555,23 @@ JT_TEST(sched_fallback_bound_to_a_queued_borrower_keeps_its_place)
     JT_REQUIRE(joist_sc_create(&k, root, 6, 20, 1, 4) == JOIST_OK);
     JT_REQUIRE(joist_sc_bind_fallback(&k, root, 6, R_S) == JOIST_OK);
     JT_CHECK(k.th[s].run_sc == sc_obj(R_SC) && k.th[s].ready_seq < k.th[s2].ready_seq);
+    JT_CHECK(clean());
+}
+
+/* A passive server stopped in its Recv (0010, amended 2026-12-03) whose
+ * wait times out: woken with nothing, it is on its fallback (0025), but
+ * suspended, on no queue, until it is resumed. */
+JT_TEST(sched_fallback_stopped_receiver_times_out)
+{
+    uint32_t fb = fb_setup();
+    JT_REQUIRE(joist_recv(&k, s, EP, 5) == JOIST_BLOCKED);
+    JT_REQUIRE(joist_thread_suspend(&k, root, R_S) == JOIST_OK);
+    JT_CHECK(k.th[s].state == JOIST_T_BLOCKED_RECV && k.th[s].stopped && k.th[s].run_sc == 0);
+    joist_tick(&k, 10);
+    JT_CHECK(k.th[s].state == JOIST_T_SUSPENDED && !k.th[s].stopped &&
+             k.th[s].result == JOIST_E_TIMEOUT && k.th[s].run_sc == fb && k.th[s].rq_on == 0);
+    JT_CHECK(clean());
+    JT_REQUIRE(joist_thread_resume(&k, root, R_S) == JOIST_OK);
+    JT_CHECK(k.th[s].state == JOIST_T_RUNNING && k.th[s].rq_on != 0);
     JT_CHECK(clean());
 }

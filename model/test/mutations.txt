@@ -510,3 +510,21 @@ tls-sets-the-whole-record @@ ../kernel/core/fault.c @@     k->th[t].regs.tls = b
 tls-resumes @@ ../kernel/core/fault.c @@     k->th[t].regs.tls = base; @@     k->th[t].regs.tls = base; if (k->th[t].state == JOIST_T_SUSPENDED) { k->th[t].state = JOIST_T_RUNNING; joist__rq_sync(k, t); }
 tls-wakes @@ ../kernel/core/fault.c @@     k->th[t].regs.tls = base; @@     k->th[t].regs.tls = base; { uint8_t st_ = k->th[t].state; if (st_ == JOIST_T_BLOCKED_SEND || st_ == JOIST_T_BLOCKED_RECV || st_ == JOIST_T_BLOCKED_REPLY || st_ == JOIST_T_BLOCKED_WAIT) { joist__cancel(k, t, JOIST_E_ABORTED); } }
 tls-off-cpu @@ ../kernel/core/fault.c @@     k->th[t].regs.tls = base; @@     joist__off_cpu(k, t); k->th[t].regs.tls = base;
+# 0010, amended 2026-12-03 (Phase 7 step 3, part 2): a suspend that doesn't
+# abort; the stopped mark on a blocked thread, honoured by every wake path.
+stop-suspend-aborts @@ ../kernel/core/fault.c @@ k->th[t].stopped = 1; /* its wait goes on; it stops when that ends */ @@ joist__cancel(k, t, JOIST_E_ABORTED); k->th[t].state = JOIST_T_SUSPENDED; joist__rq_sync(k, t);
+stop-suspend-marks-running @@ ../kernel/core/fault.c @@     k->th[t].state = JOIST_T_SUSPENDED; @@     k->th[t].stopped = 1; k->th[t].state = JOIST_T_SUSPENDED;
+stop-wake-ignores-mark @@ ../kernel/core/ipc.c @@     if (r->stopped) { @@     if (r->stopped) { r->stopped = 0; } if (0) {
+stop-wake-keeps-mark @@ ../kernel/core/ipc.c @@     if (r->stopped) { @@     if (0) {
+stop-call-wakes-receiver-unstopped @@ ../kernel/core/ipc.c @@         joist__wake(k, r, JOIST_OK); @@         k->th[r].stopped = 0; joist__wake(k, r, JOIST_OK);
+stop-reply-wakes-caller-unstopped @@ ../kernel/core/ipc.c @@     deliver(k, from, from_buf, c, m); @@     deliver(k, from, from_buf, c, m); k->th[c].stopped = 0;
+stop-tick-ignores-mark @@ ../kernel/core/ipc.c @@         joist__wake(k, i, JOIST_E_TIMEOUT); @@         k->th[i].stopped = 0; joist__wake(k, i, JOIST_E_TIMEOUT);
+stop-signal-ignores-mark @@ ../kernel/core/notify.c @@         joist__wake(k, w, JOIST_OK); @@         k->th[w].stopped = 0; joist__wake(k, w, JOIST_OK);
+stop-handed-to-suspended @@ ../kernel/core/sched.c @@     if (r->state != JOIST_T_RUNNING || r->run_sc == 0 || r->cpu != 0) { @@     if ((r->state != JOIST_T_RUNNING && r->state != JOIST_T_SUSPENDED) || r->run_sc == 0 || r->cpu != 0) {
+stop-resume-runs-blocked @@ ../kernel/core/fault.c @@ k->th[t].stopped = 0; /* still blocked: it is ready when its wait ends */ @@ k->th[t].stopped = 0; joist__cancel(k, t, JOIST_OK);
+stop-resume-keeps-mark @@ ../kernel/core/fault.c @@ k->th[t].stopped = 0; /* still blocked: it is ready when its wait ends */ @@ (void)0;
+stop-resume-refuses-stopped @@ ../kernel/core/fault.c @@     if (k->th[t].stopped) { @@     if (0) {
+stop-abort-leaves-ready @@ ../kernel/core/fault.c @@         joist__cancel(k, t, JOIST_E_ABORTED); @@         k->th[t].stopped = 0; joist__cancel(k, t, JOIST_E_ABORTED);
+stop-pass-loses-mark @@ ../kernel/core/ipc.c @@             joist__stop_again(k, c); @@             (void)c;
+stop-invariant-mark-anywhere @@ ../kernel/core/ipc.c @@ if (r->stopped > 1u || (r->stopped && !queued && r->state != JOIST_T_BLOCKED_REPLY)) { @@ if (r->stopped > 1u) {
+stop-invariant-free-marked @@ ../kernel/core/ipc.c @@             if (r->stopped != 0) { @@             if (0) {

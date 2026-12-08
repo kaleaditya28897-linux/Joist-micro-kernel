@@ -55,6 +55,11 @@ typedef void (*joist_mig_routine_t)(struct joist_mig_msg *in, struct joist_mig_m
 /* The runtime's: a Call on the capability in slot `port`, the reply in
  * *m. 0, or the transport's error (as a kern_return_t). */
 int joist_mig_call(uint32_t port, struct joist_mig_msg *m);
+/* The same for a routine with a waittime (MIG's, in milliseconds; Phase 7
+ * step 3, part 2): the Call bounded by it, the kernel's Call timeout. A
+ * Call that runs out ends as an aborted one does (its reply capability
+ * dead); the runtime says so (glibc's: MACH_RCV_TIMED_OUT). */
+int joist_mig_call_timed(uint32_t port, struct joist_mig_msg *m, uint64_t ms);
 /* Memory for data MIG would have passed out of line (vm_allocate), and its
  * release (vm_deallocate). */
 void *joist_mig_allocate(size_t bytes);

@@ -11,11 +11,22 @@
  *        loop, __joist_mig_receive), a word each way: the names lock
  *        twice in the client and twice or more in the server.
  * Only what the glibc of Phase 7 step 2 has too, so the same program
- * links with either (the "before" and "after"). */
+ * links with either (the "before" and "after").
+ *
+ * Phase 7 step 3, part 2 (not with -DGT_NO_ABORT): the signal thread's
+ * function on a thread blocked in an RPC, suspend to resume
+ * (__joist_thread_interrupt: suspend, read, interrupt_operation to the
+ * server, the Call's answer awaited, resume): a client looping on an RPC
+ * its server serves by sleeping, a second server thread serving
+ * interrupt_operation by aborting that sleep (libports' cancel); timed
+ * from the call to its return, each time the client was found waiting
+ * for its reply, AB_INTR_N times after AB_INTR_WARM. */
 #include <mach.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <errno.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include "joist_mig.h"
@@ -79,6 +90,123 @@ static void *echo(void *arg)
     return NULL;
 }
 
+#ifndef GT_NO_ABORT
+#include <time.h>
+#include "joist-intr.h"
+#include "joist-state.h"
+
+#ifndef AB_INTR_N
+#define AB_INTR_N 400
+#endif
+#define AB_INTR_WARM 40
+#define ID_SLEEP 10
+#define ID_INTERRUPT 33000 /* interrupt_operation (the Hurd's interrupt.defs) */
+
+static thread_t sleeper_kt;
+static volatile int intr_stop;
+static volatile unsigned long intr_rounds, intr_bad;
+
+static void *intr_server(void *arg)
+{
+    mach_port_t port = (mach_port_t)(uintptr_t)arg;
+    static __thread uint64_t inbuf[JOIST_MIG_BUF_WORDS], outbuf[4];
+    struct joist_mig_msg in, out;
+    memset(&in, 0, sizeof in);
+    memset(&out, 0, sizeof out);
+    in.buf = inbuf;
+    out.buf = outbuf;
+    int answer = 0;
+    for (;;) {
+        int e = answer ? __joist_mig_reply_receive(&out, port, &in, UINT64_MAX)
+                       : __joist_mig_receive(port, &in, UINT64_MAX);
+        answer = e == 0;
+        if (e != 0) {
+            continue;
+        }
+        memset(&out, 0, sizeof out);
+        out.buf = outbuf;
+        if ((uint32_t)in.r[0] == ID_SLEEP) {
+            thread_t kt = MACH_PORT_NULL;
+            (void)__joist_pthread_record(pthread_self(), &kt);
+            __atomic_store_n(&sleeper_kt, kt, __ATOMIC_SEQ_CST);
+            struct timespec t = {10, 0};
+            out.r[1] = clock_nanosleep(CLOCK_MONOTONIC, 0, &t, &t) == EINTR; /* 1: interrupted */
+        } else if ((uint32_t)in.r[0] == ID_INTERRUPT) {
+            (void)__joist_thread_cancel(__atomic_load_n(&sleeper_kt, __ATOMIC_SEQ_CST));
+        } else {
+            out.r[0] = (uint32_t)-303;
+        }
+    }
+    return NULL;
+}
+
+static void *intr_client(void *arg)
+{
+    mach_port_t port = (mach_port_t)(uintptr_t)arg;
+    uint64_t buf[4];
+    while (!__atomic_load_n(&intr_stop, __ATOMIC_SEQ_CST)) {
+        struct joist_mig_msg msg;
+        memset(&msg, 0, sizeof msg);
+        msg.buf = buf;
+        msg.r[0] = ID_SLEEP;
+        if (__joist_mig_call(port, &msg) != 0 || (uint32_t)msg.r[0] != 0 || msg.r[1] != 1) {
+            __atomic_add_fetch(&intr_bad, 1, __ATOMIC_SEQ_CST);
+        }
+        __atomic_add_fetch(&intr_rounds, 1, __ATOMIC_SEQ_CST);
+    }
+    return NULL;
+}
+
+/* 1 if the client is waiting for its reply (a server thread asleep in it). */
+static int client_waiting(thread_t kt)
+{
+    struct joist_regs j;
+    return joist_regs_read(kt, &j) == KERN_SUCCESS && JOIST_RS_STATE(j.r[JR_STATE]) == JOIST_RS_BLOCKED_REPLY;
+}
+
+static int bench_interrupt(uint64_t *t)
+{
+    mach_port_t p = MACH_PORT_NULL;
+    pthread_t s1, s2, c;
+    int bad = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &p) != KERN_SUCCESS ||
+              mach_port_insert_right(mach_task_self(), p, p, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS;
+    bad |= !bad && (pthread_create(&s1, NULL, intr_server, (void *)(uintptr_t)p) != 0 ||
+                    pthread_create(&s2, NULL, intr_server, (void *)(uintptr_t)p) != 0 ||
+                    pthread_create(&c, NULL, intr_client, (void *)(uintptr_t)p) != 0);
+    thread_t kt = MACH_PORT_NULL;
+    struct joist_thread *rec = bad ? NULL : __joist_pthread_record(c, &kt);
+    int n = 0, other = 0;
+    for (int i = 0; rec != NULL && i < AB_INTR_WARM + AB_INTR_N && other < 1000; i++) {
+        for (int w = 0; w < 100000 && !client_waiting(kt); w++) {
+            sched_yield();
+        }
+        uint64_t t0 = tsc();
+        int r = __joist_thread_interrupt(kt, rec, NULL);
+        uint64_t t1 = tsc();
+        if (r != JOIST_INTR_ANSWERED) {
+            other++; /* not in its Call after all (between two), or deferred */
+            if (r == JOIST_INTR_STOPPED || r == JOIST_INTR_IN_RPC) {
+                (void)thread_resume(kt);
+            }
+            i--;
+            continue;
+        }
+        if (i >= AB_INTR_WARM) {
+            t[n++] = t1 - t0;
+        }
+    }
+    __atomic_store_n(&intr_stop, 1, __ATOMIC_SEQ_CST);
+    char line[200];
+    (void)snprintf(line, sizeof line,
+                   "abortbench: interrupt: %lu RPCs, %lu wrong; %d times not found in its Call\n",
+                   (unsigned long)intr_rounds, (unsigned long)intr_bad, other);
+    gt_say(line);
+    bad |= n != AB_INTR_N || intr_bad != 0;
+    report("the signal thread's function on a thread in an RPC, suspend to resume", t, n > 0 ? n : 1, bad);
+    return bad;
+}
+#endif
+
 int abortbench(void)
 {
     static uint64_t t[AB_N];
@@ -131,6 +259,9 @@ int abortbench(void)
     }
     report("an RPC's round trip (own server thread)", t, bad ? 1 : AB_N, bad);
     failed_any |= bad;
+#ifndef GT_NO_ABORT
+    failed_any |= bench_interrupt(t);
+#endif
     gt_say(failed_any ? "abortbench: FAILED\n" : "abortbench: done\n");
     return failed_any;
 }

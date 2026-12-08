@@ -31,9 +31,22 @@
 #define JOIST_SYS_THREAD_WRITE_REGS	71
 #define JOIST_SYS_THREAD_SET_TLS	90	/* 0010's amendment of 2026-12-02 */
 
-/* Joist's register record (user/lib/joist.h's struct j_thread_regs).  */
+/* Joist's register record (user/lib/joist.h's struct j_thread_regs).
+   JR_STATE, the spare word: what thread_read_regs says of the thread
+   (0010's amendment of 2026-12-03, docs/abi.md; core.h's JOIST_RS_*):
+   its state in bits 0-7, JOIST_RS_STOPPED if it is blocked and stopped
+   (a suspend while it waits: suspended when its wait ends).
+   thread_write_regs ignores it.  */
 enum { JR_RAX, JR_RBX, JR_RCX, JR_RDX, JR_RSI, JR_RDI, JR_RBP, JR_R8, JR_R9,
-       JR_R10, JR_R11, JR_R12, JR_R13, JR_R14, JR_R15, JR_N = 16 };
+       JR_R10, JR_R11, JR_R12, JR_R13, JR_R14, JR_R15, JR_STATE, JR_N = 16 };
+#define JOIST_RS_RUNNING	1	/* running, or ready to */
+#define JOIST_RS_BLOCKED_SEND	2	/* in a Call not yet received */
+#define JOIST_RS_BLOCKED_RECV	3	/* in a Recv */
+#define JOIST_RS_BLOCKED_REPLY	4	/* in a Call received, for the reply */
+#define JOIST_RS_BLOCKED_WAIT	5	/* in a Wait */
+#define JOIST_RS_SUSPENDED	6
+#define JOIST_RS_STATE(w)	((w) & 0xff)
+#define JOIST_RS_STOPPED	0x100
 struct joist_regs
 {
   uint64_t pc, sp, flags, tls;

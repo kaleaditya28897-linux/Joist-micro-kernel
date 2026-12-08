@@ -62,9 +62,14 @@ rtld_hidden_proto (__jn_unpin)
    table.  */
 struct joist_mig_msg;
 extern int __joist_mig_call (uint32_t port, struct joist_mig_msg *m);
+/* The same, timed: a routine's MIG waittime (milliseconds; Phase 7 step
+   3, part 2), as the Call's own timeout.  */
+extern int __joist_mig_call_timed (uint32_t port, struct joist_mig_msg *m,
+				   uint64_t ms);
 extern void *__joist_mig_allocate (size_t size);
 extern void __joist_mig_deallocate (void *p, size_t size);
 rtld_hidden_proto (__joist_mig_call)
+rtld_hidden_proto (__joist_mig_call_timed)
 /* The server's side (joist-mig.c; libports on Joist): receive a request on
    the port or port set NAME for at most TIMEOUT nanoseconds (JOIST_FOREVER:
    no limit); answer the request received last and receive the next; or

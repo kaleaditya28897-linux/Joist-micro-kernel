@@ -443,9 +443,19 @@ static inline uint64_t j_thread_abort(uint64_t thread)
 {
     return j_sys4(J_SYS_THREAD_ABORT, thread, 0, 0, 0);
 }
-/* A thread's registers: one record (the kernel's struct joist_regs). */
+/* A thread's registers: one record (the kernel's struct joist_regs). The
+ * last word, J_RSTATE, is filled by thread_read_regs with where the thread
+ * is (0010's amendment of 2026-12-03; core.h's JOIST_RS_*): its state in
+ * bits 0-7 (J_RS_*), J_RS_STOPPED if it is blocked and stopped (suspended
+ * while it waits: it stops when the wait ends). thread_write_regs ignores
+ * it. A read or write of a thread whose call has ended but which hasn't
+ * run since shows (or replaces) the call's outputs. */
 enum { J_RAX, J_RBX, J_RCX, J_RDX, J_RSI, J_RDI, J_RBP, J_R8, J_R9, J_R10, J_R11, J_R12, J_R13,
-       J_R14, J_R15, J_NREGS = 16 }; /* the last is spare */
+       J_R14, J_R15, J_RSTATE, J_NREGS = 16 };
+enum { J_RS_RUNNING = 1, J_RS_BLOCKED_SEND, J_RS_BLOCKED_RECV, J_RS_BLOCKED_REPLY, J_RS_BLOCKED_WAIT,
+       J_RS_SUSPENDED };
+#define J_RS_STATE(w) ((w) & 0xffu)
+#define J_RS_STOPPED  0x100u
 struct j_thread_regs {
     uint64_t pc, sp, flags, tls;
     uint64_t r[J_NREGS];

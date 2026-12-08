@@ -333,18 +333,18 @@ static void set_own_thread(void)
     }
 }
 
-/* The other thread's sleep: the root suspends it while it sleeps, and a
- * suspend aborts the Recv it sleeps in (core.h: "Stop the thread (aborting
- * a blocking operation first)"), which then returns J_E_ABORTED once the
- * thread is resumed: no failure here. (Seen in Phase 7 step 3's run of
- * smp4-sched under load: the thread was still blocked when suspended,
- * where it usually has just timed out; the hand-off's Q1.) */
+/* The other thread's sleep: the root suspends it while it sleeps. Phase
+ * 7 step 3 (part 1) had to take J_E_ABORTED here: a suspend aborted the
+ * Recv it sleeps in (seen in smp4-sched under load). Since 0010's
+ * amendment of 2026-12-03 a suspend aborts nothing: the Recv times out
+ * while the thread is stopped, and it returns J_E_TIMEOUT once resumed,
+ * which is all this accepts again. */
 static void set_sleep(uint64_t ns)
 {
     struct j_msg m = {0};
     uint64_t e = j_recv(nobody, &m, ns);
-    if (e != J_E_TIMEOUT && e != J_E_ABORTED) {
-        die("set tls: a Recv on an endpoint nobody sends to neither timed out nor was aborted");
+    if (e != J_E_TIMEOUT) {
+        die("set tls: a Recv on an endpoint nobody sends to didn't time out (a suspend aborted it?)");
     }
 }
 
@@ -422,6 +422,140 @@ static void test_set_tls(void)
     j_puts("sched: set tls ok\n");
 }
 
+/* 7c. A suspend that doesn't abort (0010's amendment of 2026-12-03; Phase
+ * 7 step 3, part 2). A thread waits on a notification, again and again.
+ * Suspended in its Wait, it stays in it, marked stopped (the record's
+ * state word says so); signalled, its wait ends but it doesn't run: it is
+ * suspended, and the record, read now, holds the Wait's result (RAX J_OK,
+ * RDX the bits), not the call's number; resumed, it runs with them.
+ * Resumed while still waiting, the mark goes and it waits on, running
+ * when the signal comes. Aborted while stopped: suspended, E_ABORTED in
+ * the record. A register write to a stopped thread whose wait ended
+ * replaces the outputs (RDX): it runs with what was written. */
+static volatile uint64_t stop_rounds, stop_err, stop_bits;
+static uint64_t stop_note;
+static uint8_t stop_stack[4096] __attribute__((aligned(16)));
+
+static void stop_thread(void)
+{
+    for (;;) {
+        uint64_t b = 0;
+        uint64_t e = j_wait(stop_note, J_FOREVER, &b);
+        stop_err = e;
+        stop_bits = b;
+        stop_rounds = stop_rounds + 1u;
+    }
+}
+
+/* The thread's state word, read through its capability (and the record). */
+static uint64_t stop_state(uint64_t th, struct j_thread_regs *r)
+{
+    must(j_thread_read_regs(th, r), "thread_read_regs (stop)");
+    return r->r[J_RSTATE];
+}
+
+/* Up to 200 ms for its state word to be `want`. */
+static int stop_until(uint64_t th, uint64_t want)
+{
+    struct j_thread_regs r;
+    for (unsigned i = 0; i < 200u; i++) {
+        if (stop_state(th, &r) == want) {
+            return 1;
+        }
+        sleep_ns(J_MS);
+    }
+    return 0;
+}
+
+/* Up to 200 ms for round n to have run. */
+static int stop_ran(uint64_t n)
+{
+    for (unsigned i = 0; i < 200u && stop_rounds < n; i++) {
+        sleep_ns(J_MS);
+    }
+    return stop_rounds >= n;
+}
+
+static void test_stop(void)
+{
+    stop_note = slot_new();
+    must(j_obj_create(J_NOTIFICATION, stop_note), "obj_create (stop)");
+    uint64_t send = slot_new();
+    must(j_cap_mint(stop_note, send, J_R_SEND, 0x5), "cap_mint (stop)");
+    uint64_t send2 = slot_new();
+    must(j_cap_mint(stop_note, send2, J_R_SEND, 0x2), "cap_mint (stop, 2)");
+    uint64_t sc = slot_new();
+    must(j_sc_create(sc, 100, 10 * J_MS, 10 * J_MS), "sc_create (stop)");
+    uint64_t th = slot_new();
+    must(j_thread_spawn(J_ROOT_SELF, th, (uint64_t)(uintptr_t)stop_thread,
+                        (uint64_t)(uintptr_t)(stop_stack + sizeof stop_stack - 8u)),
+         "thread_spawn (stop)");
+    must(j_sc_bind(sc, th), "sc_bind (stop)");
+    struct j_thread_regs r;
+    /* 1. Stopped in its Wait, then signalled: suspended with the result. */
+    int waiting = stop_until(th, J_RS_BLOCKED_WAIT);
+    must(j_thread_suspend(th), "thread_suspend (stop)");
+    int marked = stop_state(th, &r) == (J_RS_BLOCKED_WAIT | J_RS_STOPPED);
+    must(j_signal(send), "signal (stop)");
+    sleep_ns(5 * J_MS);
+    uint64_t w = stop_state(th, &r);
+    int held = stop_rounds == 0 && w == J_RS_SUSPENDED && r.r[J_RAX] == J_OK && r.r[J_RDX] == 0x5;
+    must(j_thread_resume(th), "thread_resume (stop)");
+    int ran = stop_ran(1) && stop_err == J_OK && stop_bits == 0x5;
+    /* 2. Resumed while still waiting: unmarked, it runs when signalled. */
+    int again = stop_until(th, J_RS_BLOCKED_WAIT);
+    must(j_thread_suspend(th), "thread_suspend (stop, 2)");
+    must(j_thread_resume(th), "thread_resume (stop, 2)");
+    int unmarked = stop_state(th, &r) == J_RS_BLOCKED_WAIT;
+    must(j_signal(send2), "signal (stop, 2)");
+    int ran2 = stop_ran(2) && stop_err == J_OK && stop_bits == 0x2;
+    /* 3. Aborted while stopped: suspended, E_ABORTED. */
+    int again3 = stop_until(th, J_RS_BLOCKED_WAIT);
+    must(j_thread_suspend(th), "thread_suspend (stop, 3)");
+    must(j_thread_abort(th), "thread_abort (stop)");
+    w = stop_state(th, &r);
+    int aborted = stop_rounds == 2 && w == J_RS_SUSPENDED && r.r[J_RAX] == J_E_ABORTED;
+    must(j_thread_resume(th), "thread_resume (stop, 3)");
+    int ran3 = stop_ran(3) && stop_err == J_E_ABORTED;
+    /* 4. Its wait ended while stopped, the record rewritten: what was
+     * written is what it runs with (the bits it sees, RDX). */
+    int again4 = stop_until(th, J_RS_BLOCKED_WAIT);
+    must(j_thread_suspend(th), "thread_suspend (stop, 4)");
+    must(j_signal(send), "signal (stop, 4)");
+    sleep_ns(2 * J_MS);
+    w = stop_state(th, &r);
+    r.r[J_RDX] = 0x40;
+    r.r[J_RSTATE] = 0xdead; /* ignored */
+    must(j_thread_write_regs(th, &r), "thread_write_regs (stop)");
+    must(j_thread_resume(th), "thread_resume (stop, 4)");
+    int rewritten = w == J_RS_SUSPENDED && stop_ran(4) && stop_err == J_OK && stop_bits == 0x40;
+    if (!(waiting && marked && held && ran && again && unmarked && ran2 && again3 && aborted && ran3 &&
+          again4 && rewritten)) {
+        j_puts("sched: stop: ");
+        const int got[] = {waiting, marked, held, ran, again, unmarked, ran2, again3, aborted, ran3, again4,
+                           rewritten};
+        for (unsigned i = 0; i < sizeof got / sizeof got[0]; i++) {
+            j_putu((uint64_t)got[i]);
+        }
+        j_puts(" rounds ");
+        j_putu(stop_rounds);
+        j_puts(" err ");
+        j_putu(stop_err);
+        j_puts(" bits ");
+        j_putu(stop_bits);
+        j_puts("\n");
+    }
+    check(waiting && again && again3 && again4, "the waiter never waited (its state word)");
+    check(marked, "a thread suspended in a Wait isn't shown blocked and stopped");
+    check(held, "a stopped thread ran when its wait ended, or its record lacks the result");
+    check(ran, "a stopped thread resumed didn't run with its Wait's result");
+    check(unmarked && ran2, "a thread resumed in its wait didn't run when signalled");
+    check(aborted && ran3, "an abort of a stopped thread didn't leave it suspended, E_ABORTED");
+    check(rewritten, "a register write to a stopped thread was overwritten by its call's outputs");
+    must(j_thread_kill(th), "thread_kill (stop)");
+    j_puts("sched: stop ok\n");
+}
+
 /* 8. Each thread's FPU and SSE state is its own (the owner's choice,
  * 2026-11-07: eager FXSAVE, SSE only): two equals on one CPU, taking turns
  * hundreds of times, each find their own xmm0, xmm15 and MXCSR after every
@@ -471,6 +605,7 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     test_clock(ncpus);
     test_own_tls();
     test_set_tls();
+    test_stop();
     test_fpu();
     j_puts("sched: all ok\n");
     j_exit(0);

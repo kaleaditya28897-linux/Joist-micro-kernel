@@ -28,16 +28,34 @@ static int clean(void)
     return n == 0;
 }
 
+/* The root's own task, and where each thread's capability is: threads are
+ * spawned into the root's space so that the differential test can suspend
+ * and resume them (0010, amended 2026-12-03). */
+enum { SELF = 63, TH_SLOTS = 48 }; /* (in the root's first leaf, which is always there) */
+static joist_slot th_slot[JOIST_MAX_THREADS];
+static joist_slot next_th_slot;
+
 static void boot(void)
 {
     joist_init(&k);
     (void)joist_boot(&k, 400, &root);
+    (void)joist_boot_self(&k, root, SELF);
+    next_th_slot = TH_SLOTS;
+}
+
+static joist_err new_thread(joist_thread *t)
+{
+    joist_err e = joist_thread_spawn(&k, root, SELF, next_th_slot, t);
+    if (e == JOIST_OK) {
+        th_slot[*t] = next_th_slot++;
+    }
+    return e;
 }
 
 static joist_thread thread_with(joist_slot slot, uint8_t prio, uint64_t budget, uint64_t period)
 {
     joist_thread t = 0;
-    if (joist_thread_create(&k, root, &t) != JOIST_OK ||
+    if (new_thread(&t) != JOIST_OK ||
         joist_sc_create(&k, root, slot, prio, budget, period) != JOIST_OK ||
         joist__sc_bind_thread(&k, k.cs[root].slot[slot].obj - 1u, t) != JOIST_OK) {
         jt_fail(__FILE__, __LINE__, "the test's world could not be set up as written", 0);
@@ -60,8 +78,7 @@ static void two_clients_and_a_server(joist_thread *a, joist_thread *b, joist_thr
     boot();
     *a = thread_with(10, 5, 100, 100);
     *b = thread_with(11, 5, 100, 100);
-    if (joist_thread_create(&k, root, s) != JOIST_OK ||
-        joist_obj_create(&k, root, JOIST_OBJ_ENDPOINT, 0) != JOIST_OK ||
+    if (new_thread(s) != JOIST_OK || joist_obj_create(&k, root, JOIST_OBJ_ENDPOINT, 0) != JOIST_OK ||
         joist_recv(&k, *s, 0, JOIST_FOREVER) != JOIST_BLOCKED) {
         jt_fail(__FILE__, __LINE__, "the test's world could not be set up as written", 0);
     }
@@ -158,7 +175,7 @@ static uint32_t rnd(uint32_t n)
 JT_TEST(props_handover_agrees_with_the_scheduler)
 {
     unsigned long handed_call = 0, handed_reply = 0, unsure_right = 0, unsure = 0, ops = 0;
-    unsigned long timer_first = 0, idle = 0;
+    unsigned long timer_first = 0, idle = 0, stopped_some = 0, not_to_stopped = 0;
     /* Worlds end when everyone waits for ever (servers call each other
      * into knots); as many as it takes for enough operations. */
     for (uint64_t seed = 1; seed <= 5000 && ops < 80000; seed++) {
@@ -172,7 +189,7 @@ JT_TEST(props_handover_agrees_with_the_scheduler)
             if (i == SERVERS - 1u && seed % 3u == 0) {
                 server[i] = thread_with(40 + i, (uint8_t)(1u + rnd(4)), 20, 30);
             } else {
-                JT_REQUIRE(joist_thread_create(&k, root, &server[i]) == JOIST_OK);
+                JT_REQUIRE(new_thread(&server[i]) == JOIST_OK);
             }
             JT_REQUIRE(joist_recv(&k, server[i], i, JOIST_FOREVER) == JOIST_BLOCKED);
         }
@@ -184,6 +201,22 @@ JT_TEST(props_handover_agrees_with_the_scheduler)
         }
         for (int step = 0; step < 3000; step++) {
             joist_thread t;
+            /* Now and then a thread is suspended (a blocked one is only
+             * marked stopped, and stops when its wait ends) or resumed
+             * (0010, amended 2026-12-03): a hand-over must never be to a
+             * thread that stopped. */
+            if (rnd(12) == 0) {
+                uint32_t x = rnd(JOIST_MAX_THREADS);
+                if (k.th[x].state != JOIST_T_FREE && k.th[x].obj != 0) {
+                    if (rnd(2) == 0) {
+                        stopped_some += k.th[x].state != JOIST_T_RUNNING &&
+                                        k.th[x].state != JOIST_T_SUSPENDED;
+                        JT_REQUIRE(joist_thread_suspend(&k, root, th_slot[x]) == JOIST_OK);
+                    } else {
+                        (void)joist_thread_resume(&k, root, th_slot[x]);
+                    }
+                }
+            }
             joist_tick(&k, 0); /* whatever is due */
             if (joist_sched_pick(&k, &t) != JOIST_OK) {
                 uint64_t next = joist_sched_next_event(&k, JOIST_MAX_THREADS);
@@ -249,7 +282,15 @@ JT_TEST(props_handover_agrees_with_the_scheduler)
                 tried = 1;
             } /* else: it just ran */
             ops++;
+            int to_stopped = to != JOIST_MAX_THREADS && k.th[to].state == JOIST_T_SUSPENDED;
             uint32_t h = tried ? joist_sched_handed(&k, t, place, to) : JOIST_MAX_THREADS;
+            not_to_stopped += to_stopped && h == JOIST_MAX_THREADS;
+            if (to_stopped && h != JOIST_MAX_THREADS) {
+                fprintf(stderr, "  seed %" PRIu64 " step %d: handed to suspended thread %u\n",
+                        seed, step, to);
+                JT_CHECK(0);
+                return;
+            }
             if (h != JOIST_MAX_THREADS) {
                 joist_sched_on(&k, 0, h); /* the direct switch, before the settle */
             }
@@ -300,5 +341,10 @@ JT_TEST(props_handover_agrees_with_the_scheduler)
             "  coverage handover: %lu operations; handed on %lu calls and %lu replies; unsure %lu "
             "times (%lu of them the scheduler chose the same); timer first %lu, idle %lu\n",
             ops, handed_call, handed_reply, unsure, unsure_right, timer_first, idle);
+    fprintf(stderr,
+            "  coverage handover: %lu blocked threads stopped; %lu calls or replies to a thread "
+            "that stopped, not handed over\n",
+            stopped_some, not_to_stopped);
     JT_CHECK(handed_call > 5000 && handed_reply > 5000 && unsure > 1000);
+    JT_CHECK(stopped_some > 500 && not_to_stopped > 100);
 }

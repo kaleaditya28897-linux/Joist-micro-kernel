@@ -94,6 +94,11 @@ struct jx_stats {
     unsigned long passes_fatal; /* ... that found none: task or thread ended */
     unsigned long pass_refused; /* PASS from an exception handler: thread ended */
     unsigned long tls_set[3];   /* set_tls done on a running, blocked, suspended thread (0010) */
+    /* 0010, amended 2026-12-03: suspend, resume, abort (rows) of a thread
+     * running or ready, suspended, blocked, blocked and stopped (columns);
+     * and how stopped threads' waits ended, by result. */
+    unsigned long control[3][4];
+    unsigned long stop_ends[JX_RESULTS];
     unsigned long idents;       /* endpoint identities read (0033) */
     unsigned long ident_pairs;  /* ... two capabilities to one endpoint, read in one step */
     unsigned long ident_reused; /* ... an index read before under an older identity */

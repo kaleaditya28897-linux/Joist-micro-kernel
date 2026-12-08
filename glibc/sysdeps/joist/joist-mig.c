@@ -129,10 +129,11 @@ ipc_buffer (void)
   return self->ipc_buf;
 }
 
-/* Call on SLOT: registers R and the capabilities and word count in *R9
-   go out, the reply comes back in them.  */
+/* Call on SLOT for at most TIMEOUT nanoseconds (JOIST_FOREVER: no
+   limit): registers R and the capabilities and word count in *R9 go out,
+   the reply comes back in them.  */
 static uint64_t
-joist_call (uint32_t slot, uint64_t r[4], uint64_t *r9)
+joist_call (uint32_t slot, uint64_t r[4], uint64_t *r9, uint64_t timeout)
 {
   register uint64_t rr9 __asm__ ("r9") = *r9;
   register uint64_t r12 __asm__ ("r12") = r[0];
@@ -141,7 +142,7 @@ joist_call (uint32_t slot, uint64_t r[4], uint64_t *r9)
   register uint64_t r15 __asm__ ("r15") = r[3];
   register uint64_t r10 __asm__ ("r10") = 0;
   register uint64_t r8 __asm__ ("r8") = 0;
-  uint64_t rax = JOIST_SYS_CALL, rdi = slot, rsi = JOIST_FOREVER, rdx = 0;
+  uint64_t rax = JOIST_SYS_CALL, rdi = slot, rsi = timeout, rdx = 0;
   __asm__ volatile ("syscall"
 		    : "+a" (rax), "+D" (rdi), "+S" (rsi), "+d" (rdx),
 		      "+r" (r10), "+r" (r8), "+r" (rr9), "+r" (r12),
@@ -176,14 +177,21 @@ mach_error_of (uint64_t e)
     case JOIST_E_PEER:
       return MIG_SERVER_DIED;	/* the server went before it answered */
     case JOIST_E_ABORTED:
-      /* The Call aborted (thread_abort, or a suspend: Phase 7 step 3, the
-	 design's items 2 and 3): its reply capability is dead, so a late
+      /* The Call aborted (thread_abort: Phase 7 step 3, the design's
+	 items 2 and 3; a suspend never ends it, 0010's amendment of
+	 2026-12-03): its reply capability is dead, so a late
 	 answer of the server's goes nowhere, and the RPC can't be waited
 	 for again or sent again (what the server did of it is unknown).
 	 EINTR, the Hurd's result for an RPC whose server didn't answer the
 	 interrupt (hurdsig.c sets the trap's return to EINTR, intr-msg.c
 	 returns it).  */
       return EINTR;
+    case JOIST_E_TIMEOUT:
+      /* A timed Call (a routine's waittime: joist_mig_call_timed) that
+	 ran out, before or after the server received it: it ended as an
+	 aborted one does (the reply capability dead, a late answer lost).
+	 Mach's result for an RPC whose reply didn't come in its time.  */
+      return MACH_RCV_TIMED_OUT;
     case JOIST_E_NOMEM:
       return MACH_SEND_NO_BUFFER;
     default:			/* the port: not one, or dead (E_GONE) */
@@ -191,8 +199,8 @@ mach_error_of (uint64_t e)
     }
 }
 
-int
-__joist_mig_call (uint32_t port, struct joist_mig_msg *m)
+static int
+mig_call (uint32_t port, struct joist_mig_msg *m, uint64_t timeout)
 {
   uint32_t slot[JOIST_MIG_CAPS], land[JOIST_MIG_CAPS];
   int temp[JOIST_MIG_CAPS];
@@ -249,7 +257,7 @@ __joist_mig_call (uint32_t port, struct joist_mig_msg *m)
       struct joist_thread *self = __joist_thread_self ();
       __atomic_store_n (&self->intr_port, port, __ATOMIC_RELAXED);
       __atomic_signal_fence (__ATOMIC_SEQ_CST);
-      e = joist_call (port, m->r, &r9);
+      e = joist_call (port, m->r, &r9, timeout);
       __atomic_signal_fence (__ATOMIC_SEQ_CST);
       __atomic_store_n (&self->intr_port, 0, __ATOMIC_RELAXED);
       err = mach_error_of (e);
@@ -289,7 +297,28 @@ __joist_mig_call (uint32_t port, struct joist_mig_msg *m)
   (void) joist_mig_nulls_in (m);	/* the reply's null ports back in place */
   return KERN_SUCCESS;
 }
+
+int
+__joist_mig_call (uint32_t port, struct joist_mig_msg *m)
+{
+  return mig_call (port, m, JOIST_FOREVER);
+}
 rtld_hidden_def (__joist_mig_call)
+
+/* A routine's waittime (Phase 7 step 3, part 2; the owner, 2026-12-03),
+   MS milliseconds, as the Call's own timeout (the kernel's, in
+   nanoseconds; one too large for it is no limit).  0 (Mach's "don't wait
+   for the reply") still sends: 1 ns, the least the kernel takes, so a
+   server waiting to receive gets the request.  */
+int
+__joist_mig_call_timed (uint32_t port, struct joist_mig_msg *m, uint64_t ms)
+{
+  uint64_t ns = ms == 0 ? 1
+		: ms >= JOIST_FOREVER / 1000000u ? JOIST_FOREVER
+		: ms * 1000000u;
+  return mig_call (port, m, ns);
+}
+rtld_hidden_def (__joist_mig_call_timed)
 
 /* ---- the server's side (libports on Joist, Phase 5 step 8) ----
 

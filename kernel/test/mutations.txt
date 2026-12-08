@@ -80,3 +80,15 @@ abi-tls-user-address-unchecked @@ core/fault.c @@     if (!JOIST_USER_ADDR(base)
 abi-tls-user-top-wrong @@ include/joist/core.h @@ #define JOIST_USER_TOP (JOIST_USER_PAGES * (uint64_t)JOIST_PAGE_SIZE) @@ #define JOIST_USER_TOP (JOIST_USER_PAGES * (uint64_t)JOIST_PAGE_SIZE * 2u)
 abi-tls-base-from-rdx @@ sys/abi.c @@ e = joist_thread_set_tls(k, cs, slot_arg(a0), a1); @@ e = joist_thread_set_tls(k, cs, slot_arg(a0), a2);
 abi-tls-slot-truncated @@ sys/abi.c @@ e = joist_thread_set_tls(k, cs, slot_arg(a0), a1); @@ e = joist_thread_set_tls(k, cs, (joist_slot)a0, a1);
+# Phase 7 step 3, part 2 (0010's amendment of 2026-12-03, items 2 and 3):
+# a register read or write settles an ended call's outputs; a read shows the
+# thread's state in the spare word, a write ignores it.
+abi-read-not-settled @@ sys/abi.c @@             settle(env, rt); @@             (void)rt;
+abi-read-stale-copy @@ sys/abi.c @@             regs = k->th[rt].regs; @@             (void)0;
+abi-write-not-settled @@ sys/abi.c @@             settle(env, wt); @@             (void)wt;
+abi-settle-a-blocked-thread @@ sys/abi.c @@     if (env->pending[t] && (th->state == JOIST_T_RUNNING || th->state == JOIST_T_SUSPENDED)) { @@     if (env->pending[t]) {
+abi-settle-only-ready @@ sys/abi.c @@     if (env->pending[t] && (th->state == JOIST_T_RUNNING || th->state == JOIST_T_SUSPENDED)) { @@     if (env->pending[t] && th->state == JOIST_T_RUNNING) {
+abi-state-word-missing @@ sys/abi.c @@             regs.r[JOIST_RS_WORD] = state_word(&k->th[rt]); @@             regs.r[JOIST_RS_WORD] = 0u * state_word(&k->th[rt]);
+abi-state-word-not-stopped @@ sys/abi.c @@     return (uint64_t)th->state | (th->stopped ? JOIST_RS_STOPPED : 0u); @@     return (uint64_t)th->state;
+abi-state-word-in-record @@ sys/abi.c @@             regs.r[JOIST_RS_WORD] = state_word(&k->th[rt]); @@             k->th[rt].regs.r[JOIST_RS_WORD] = state_word(&k->th[rt]); regs.r[JOIST_RS_WORD] = state_word(&k->th[rt]);
+abi-write-takes-state-word @@ sys/abi.c @@                 regs.r[JOIST_RS_WORD] = k->th[wt].regs.r[JOIST_RS_WORD]; @@                 (void)0;

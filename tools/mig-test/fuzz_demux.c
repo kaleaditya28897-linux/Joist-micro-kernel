@@ -26,6 +26,12 @@ int joist_mig_call(uint32_t port, struct joist_mig_msg *m)
     return 1; /* the servers make no calls of their own */
 }
 
+int joist_mig_call_timed(uint32_t port, struct joist_mig_msg *m, uint64_t ms)
+{
+    (void)ms;
+    return joist_mig_call(port, m); /* (a routine with a waittime: the same) */
+}
+
 void *joist_mig_allocate(size_t bytes)
 {
     return malloc(bytes != 0 ? bytes : 1u);

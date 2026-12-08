@@ -69,6 +69,7 @@ static const char *const names[] = {
     "two address spaces, passive server, reply_write of 4 KiB",
     "two address spaces, passive server, reply_write of 16 KiB",
     "two address spaces, passive server, reply_write of 64 KiB",
+    "two address spaces, notification signal and wait",
 };
 
 /* Measurements 5-7 (decision 0032): before each answer, the server copies
@@ -114,12 +115,41 @@ static __attribute__((noreturn)) void serve(uint64_t name)
 static uint64_t bench_name; /* RSI: which measurement this is */
 static int nothing; /* measure a system call that does nothing instead */
 
+/* Measurement 8 (Phase 7 step 3, part 2: the wake paths' check of the
+ * stopped mark): a notification ping-pong. The server waits on the
+ * notification in its slot 3 and signals the one in its slot 4; the
+ * client signals its slot 3 (the server's) and waits on its slot 4. A
+ * round trip is two signals that each wake a waiter, two waits, and the
+ * switches between. */
+static __attribute__((noreturn)) void serve_notify(void)
+{
+    for (;;) {
+        uint64_t bits = 0;
+        if (j_wait(3, J_FOREVER, &bits) != J_OK || j_signal(4) != J_OK) {
+            j_puts("ipcbench: notification server failed\n");
+            j_exit(1);
+        }
+    }
+}
+
 static uint64_t once(struct j_msg *m)
 {
     if (nothing) {
         uint64_t t0 = work_tsc();
         (void)j_cap_delete(J_SLOT_NONE); /* refused at once: the way in and out */
         return work_tsc() - t0;
+    }
+    if (bench_name == 8) {
+        uint64_t bits = 0;
+        uint64_t t0 = work_tsc();
+        uint64_t e = j_signal(3);
+        e |= j_wait(4, J_FOREVER, &bits);
+        uint64_t t1 = work_tsc();
+        if (e != J_OK) {
+            j_puts("ipcbench: signal or wait failed\n");
+            j_exit(1);
+        }
+        return t1 - t0;
     }
     m->caps = J_WORDS_SET(words);
     uint64_t t0 = work_tsc();
@@ -327,6 +357,9 @@ static __attribute__((noreturn)) void timed(uint64_t from, uint64_t to)
 
 void _start(uint64_t role, uint64_t name, uint64_t from, uint64_t to)
 {
+    if (role == 0 && name == 8) {
+        serve_notify();
+    }
     if (role == 0) {
         serve(name);
     }

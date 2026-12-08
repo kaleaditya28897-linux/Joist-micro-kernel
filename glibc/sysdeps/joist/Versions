@@ -8,7 +8,7 @@ ld {
     __jn_send_prepare; __jn_send_done; __jn_landing; __jn_arrived; __jn_unland;
     __jn_pinned; __jn_unpin;
     # MIG's runtime (joist-mig.c): RPCs from libc.so and libhurduser.
-    __joist_mig_call; __joist_mig_allocate; __joist_mig_deallocate;
+    __joist_mig_call; __joist_mig_call_timed; __joist_mig_allocate; __joist_mig_deallocate;
     __joist_mig_window; __joist_mig_window_allocate; __joist_mig_window_free;
     __joist_brk_hold; __joist_brk_grow;
     __joist_mig_reply_read; __joist_mig_reply_write;

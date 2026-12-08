@@ -15,7 +15,10 @@
  * - two tasks, the server passive, with the whole 4 KiB IPC buffer
  *   carried both ways;
  * - on more than one CPU, the first again while every other CPU makes
- *   system calls as fast as it can: the kernel lock, contended. */
+ *   system calls as fast as it can: the kernel lock, contended;
+ * - two tasks, a notification ping-pong (signal one, wait on the other;
+ *   both threads with contexts of their own: Phase 7 step 3, part 2, the
+ *   wake paths' check of the stopped mark). */
 #include "../lib/loader.h"
 
 #ifndef BENCH_SETTLE_MS
@@ -87,6 +90,23 @@ static void measure(uint64_t name, int one_task, int passive)
     must(j_obj_create(J_ENDPOINT, ep), "obj_create");
     must(j_cap_give(stask, ep, 0, J_R_RECV), "cap_give (server)");
     must(j_cap_give(ctask, ep, 1, J_R_SEND), "cap_give (client)");
+    uint64_t n1 = J_SLOT_NONE, n2 = J_SLOT_NONE;
+    if (name == 8u) {
+        /* Measurement 8: two notifications, the server waits on n1 (its
+         * slot 3) and signals n2 (its 4); the client the other way. */
+        n1 = slot_new();
+        n2 = slot_new();
+        must(j_obj_create(J_NOTIFICATION, n1), "obj_create (n1)");
+        must(j_obj_create(J_NOTIFICATION, n2), "obj_create (n2)");
+        must(j_cap_give(stask, n1, 3, J_R_RECV), "cap_give (n1, server)");
+        must(j_cap_give(ctask, n2, 4, J_R_RECV), "cap_give (n2, client)");
+        must(j_cap_mint(n1, tmp, J_R_SEND | J_R_GRANT, 1), "cap_mint (n1)");
+        must(j_cap_give(ctask, tmp, 3, J_R_SEND), "cap_give (n1, client)");
+        must(j_cap_delete(tmp), "cap_delete");
+        must(j_cap_mint(n2, tmp, J_R_SEND | J_R_GRANT, 2), "cap_mint (n2)");
+        must(j_cap_give(stask, tmp, 4, J_R_SEND), "cap_give (n2, server)");
+        must(j_cap_delete(tmp), "cap_delete");
+    }
     must(j_cap_mint(done, tmp, J_R_SEND | J_R_GRANT, name + 1u), "cap_mint");
     must(j_cap_give(ctask, tmp, 2, J_R_SEND), "cap_give (done)");
     must(j_cap_delete(tmp), "cap_delete");
@@ -124,6 +144,10 @@ static void measure(uint64_t name, int one_task, int passive)
         must(j_cap_delete(window), "cap_delete");
     }
     must(j_cap_delete(ep), "cap_delete");
+    if (n1 != J_SLOT_NONE) {
+        must(j_cap_delete(n1), "cap_delete");
+        must(j_cap_delete(n2), "cap_delete");
+    }
     must(j_cap_delete(ssc), "cap_delete");
     must(j_cap_delete(csc), "cap_delete");
     must(j_cap_delete(sthread), "cap_delete");
@@ -154,6 +178,7 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     measure(5, 0, 1); /* reply_write of 4, 16, 64 KiB (decision 0032) */
     measure(6, 0, 1);
     measure(7, 0, 1);
+    measure(8, 0, 0); /* a notification's signal and wait (Phase 7 step 3, part 2) */
     if (ncpus > 1) {
         /* The kernel lock under contention (decision 0016 asks for its cost
          * on 2 and 4 CPUs): the first measurement again while a thread on

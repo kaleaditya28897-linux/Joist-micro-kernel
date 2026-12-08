@@ -366,9 +366,12 @@ _ports_joist_nosenders_start (struct port_bucket *bucket)
    goes on (glibc's sysdeps/joist).  Phase 5 set the flag only, and a
    call the thread was blocked in ran to its end.  Not aborted while the
    thread is in one of glibc's Joist critical sections (glibc's
-   joist-intr.c says why, and what remains: the hand-off's Q1); the flag
-   stands then.  The flag first: the abort wakes the thread, which may
-   look at it at once.
+   joist-intr.c says why); the flag stands then.  Since step 3's part 2
+   glibc does this as the Hurd does: the thread suspended (which ends
+   nothing), its count read while it can't change, aborted or not,
+   resumed, so a thread entering a critical section can no longer be
+   aborted in it (part 1's race).  The flag first: the abort wakes the
+   thread, which may look at it at once.
 
    And its cancel hook, as hurd_thread_cancel calls it: hurd_condition_wait
    sets it to take the thread off the condition's queue and wake it (its

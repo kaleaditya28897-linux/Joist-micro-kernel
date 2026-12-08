@@ -229,7 +229,7 @@ run ubsan-pingpong 1 "ping: 1000 round trips ok" "root task exited with code 0"
 # its client's budget; and (0017's amendment of 2026-12-01) a short sleep
 # beside a spinner ending on time, which needs the timer moved sooner.
 run sched 1 "sched: priorities ok" "sched: budget ok" "sched: kernel time ok" "sched: equals ok" \
-    "sched: sooner ok" "sched: donation ok" "sched: clock ok" "sched: own tls ok" "sched: set tls ok" "sched: fpu ok" "sched: all ok" "root task exited with code 0"
+    "sched: sooner ok" "sched: donation ok" "sched: clock ok" "sched: own tls ok" "sched: set tls ok" "sched: stop ok" "sched: fpu ok" "sched: all ok" "root task exited with code 0"
 run ubsan-sched 1 "sched: all ok" "root task exited with code 0"
 # Phase 3 step 6: fault IPC and thread control, seen from user mode
 # (user/faultroot): a fault is a message to the handler, who reads and writes
@@ -449,8 +449,20 @@ abort_ok5="abort: no answer: EINTR by the abort after the timeout ok"
 abort_ok6="abort: no answer: the late reply_write lands nowhere ok"
 abort_ok7="abort: futex: a lock's wait goes on after an abort ok"
 abort_ok8="abort: clock_nanosleep: EINTR with the time left ok"
+# Phase 7 step 3, part 2 (a suspend that doesn't abort): the client
+# suspended in its RPC keeps its Call and gets the whole answer; glibc's
+# own __joist_thread_interrupt (above's 4 and 5); no RPC of the handler
+# test's loop ended by a suspend; interrupt_operation's waittime; Calls to
+# mm inside critical sections never fail when the thread is stopped in
+# them (found there at least once on 2 and 4 CPUs).
+abort_ok9="abort: slow server: suspended without losing the Call, the answer delivered meanwhile ok"
+abort_ok10="abort: handler rpc: no RPC ended by a suspend ok"
+abort_ok11="abort: waittime: a timed RPC ends when its time is up ok"
+abort_ok12="abort: mm: every Call to mm inside a critical section completes ok"
+abort_ok13="abort: mm: a thread found stopped in mm's Call, in a critical section ok"
 for c in glibc-abort smp2-glibc-abort smp4-glibc-abort kvm-smp1-glibc-abort kvm-smp2-glibc-abort kvm-smp4-glibc-abort; do
     run $c 1 "$abort_ok" "$abort_ok2" "$abort_ok3" "$abort_ok4" "$abort_ok5" "$abort_ok6" "$abort_ok7" "$abort_ok8" \
+        "$abort_ok9" "$abort_ok10" "$abort_ok11" "$abort_ok12" "$abort_ok13" \
         "abort: sem_wait: EINTR after an abort ok" "abort: all ok" "glibcroot: exit status 0, code 0" \
         "glibcroot: all ok" "root task exited with code 0"
 done

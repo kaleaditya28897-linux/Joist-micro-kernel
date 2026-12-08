@@ -38,3 +38,6 @@ win-no-memory-offered @@ joist_mig.h @@             w->out_n[i] = w->out_off[i] 
 win-no-default @@ joistmig.c @@ fprintf(f, "\t\tuint64_t jm_bd = JOIST_MIG_OUT_DEFAULT / (sizeof (%s));\n", elem(a)); @@ fprintf(f, "\t\tuint64_t jm_bd = 0 / (sizeof (%s));\n", elem(a));
 nulls-unmarked @@ joist_mig.h @@ bits |= 1ull << i; @@ (void)bits;
 nulls-not-restored @@ joist_mig.h @@ m->cap[i] = (bits >> i & 1u) ? 0u : got[k++]; @@ m->cap[i] = got[k < 1u ? k++ : k];
+# A routine's waittime (Phase 7 step 3, part 2): its Call bounded by it.
+waittime-ignored @@ joistmig.c @@     int timed = rt->rtWaitTime != argNULL; @@     int timed = 0;
+waittime-not-passed @@ joistmig.c @@         fprintf(f, ", (uint64_t)(%s)", rt->rtWaitTime->argVarName); @@         fprintf(f, ", (uint64_t)0"); (void)rt->rtWaitTime;
