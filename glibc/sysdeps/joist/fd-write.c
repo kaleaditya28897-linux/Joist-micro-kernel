@@ -16,20 +16,38 @@
    License along with the GNU C Library; if not, see
    <https://www.gnu.org/licenses/>.  */
 
-/* Joist's copy of hurd/fd-write.c (Phase 5 step 7), changed in one place:
-   one io_write passes at most JOIST_IO_WRITE_MAX bytes, what a message
-   carries in-line on Joist (joist_mig.h; out-of-line data is later).  A
-   longer write is a short write, which write's callers, stdio among
-   them, go on from.  */
+/* Joist's copy of hurd/fd-write.c (Phase 5 step 7; Phase 7 step 4).  One
+   io_write passes at most JOIST_IO_WRITE_MAX bytes: what a call carries
+   through the caller's read window (decision 0032: JOIST_MIG_WINDOW_MAX,
+   8 MiB), where Phase 5's cap was what a message carries in line, 4 KiB
+   (Phase 7 step 4, the design's item 6).  A longer write is several
+   io_writes (before, a short write, which POSIX doesn't expect of a
+   regular file): each goes on where the last ended, at the file pointer
+   (the server's, which each io_write moves) or at OFFSET and on, until
+   all is written, an io_write writes less than it was given (the server's
+   own short write: a full device), or one fails; a failure after some
+   bytes were written is the count written, as POSIX has it.  Other
+   writers' bytes may come between two of them: a write longer than
+   JOIST_IO_WRITE_MAX is not one atomic write.
+
+   A server may be unable to take an array through the window (its stub
+   has no memory for it: user/glibcroot's console past 64 KiB, a
+   freestanding server): its stub answers MIG_BAD_ARGUMENTS before its
+   routine is called, nothing written.  The rest of that write then goes
+   in pieces a message carries in line (JOIST_IO_WRITE_INLINE), as all of
+   it did in Phase 5.  */
 
 #include <errno.h>
 #include <unistd.h>
 #include <hurd.h>
 #include <hurd/fd.h>
+#include <mach/mig_errors.h>
+#include "joist_mig.h"
 
+#define JOIST_IO_WRITE_MAX JOIST_MIG_WINDOW_MAX
 /* A body is at most JOIST_MIG_WORDS words; io_write's takes the count and
    the offset besides the bytes.  */
-#define JOIST_IO_WRITE_MAX 4096u
+#define JOIST_IO_WRITE_INLINE 4096u
 
 /* The write, and what it wrote.  Not a nested function in _hurd_fd_write,
    which clang lacks.  */
@@ -45,27 +63,51 @@ static error_t
 writefd (void *ctx, io_t port)
 {
   struct writefd *w = ctx;
-  size_t n = w->nbytes < JOIST_IO_WRITE_MAX ? w->nbytes : JOIST_IO_WRITE_MAX;
-  return __io_write (port, w->buf, n, w->offset, &w->wrote);
+  return __io_write (port, w->buf, w->nbytes, w->offset, &w->wrote);
 }
 
 error_t
 _hurd_fd_write (struct hurd_fd *fd,
 		const void *buf, size_t *nbytes, loff_t offset)
 {
-  error_t err;
-  struct writefd w = { buf, *nbytes, offset, 0 };
+  size_t done = 0;
+  size_t max = JOIST_IO_WRITE_MAX;
 
-  err = HURD_FD_PORT_USE_CANCEL (fd, _hurd_ctty_output (port, ctty,
-							writefd, &w));
-  vm_size_t wrote = w.wrote;
-  if (err)
-    return err;
+  do
+    {
+      size_t n = *nbytes - done;
+      if (n > max)
+	n = max;
+      struct writefd w = { (const char *) buf + done, n,
+			   offset == -1 ? -1 : offset + (loff_t) done, 0 };
+      error_t err = HURD_FD_PORT_USE_CANCEL (fd,
+					     _hurd_ctty_output (port, ctty,
+								writefd, &w));
+      vm_size_t wrote = w.wrote;
+      if (err == MIG_BAD_ARGUMENTS && n > JOIST_IO_WRITE_INLINE)
+	{
+	  /* The server's stub couldn't take it through the window: in
+	     line from here on.  */
+	  max = JOIST_IO_WRITE_INLINE;
+	  continue;
+	}
+      if (err)
+	{
+	  if (done == 0)
+	    return err;
+	  break;
+	}
 
-  if (__glibc_unlikely (wrote > *nbytes))	/* Sanity check for bogus server.  */
-    return EGRATUITOUS;
+      if (__glibc_unlikely (wrote > n))	/* Sanity check for bogus server.  */
+	return EGRATUITOUS;
 
-  *nbytes = wrote;
+      done += wrote;
+      if (wrote < n)
+	break;
+    }
+  while (done < *nbytes);
+
+  *nbytes = done;
 
   return 0;
 }

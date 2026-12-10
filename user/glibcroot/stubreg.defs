@@ -1,0 +1,26 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* stubreg.defs - how a stub server hands the root its first port (Phase 7
+   step 4; decision 0034): one routine on the stub's bootstrap port. The
+   stubs of 0034 are started by a test root, which must give their ports
+   to the programs it starts after them (a filesystem's root directory as
+   INIT_PORT_CRDIR and INIT_PORT_CWDIR, a process's port as
+   INIT_PORT_PROC): on the Hurd that is the boot script's and exec's work,
+   neither of which exists here. Joist's own, not a Hurd interface. */
+subsystem stubreg 47200;
+
+#include <mach/std_types.defs>
+
+#ifdef SERVERPREFIX
+serverprefix SERVERPREFIX;
+#endif
+
+/* KIND's port (STUBREG_*, below) is PORT: a send right for the root, made
+   from the stub's receive right (libports' ports_get_right). */
+routine stub_register(
+	boot: mach_port_t;
+	kind: int;
+	port: mach_port_make_send_t);
+
+/* The kinds:
+   1  STUBREG_FS    stubfs: its root directory, open for reading
+   2  STUBREG_PROC  procstub: the first program's process port (pid 2) */

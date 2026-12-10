@@ -55,11 +55,53 @@
  * (pagertr.h's slots; the root makes it the task's fault handler), serves
  * both, kills the translator when the client asks (PTR_BOOT_KILL on its
  * bootstrap port), and checks the client's exit status and that mm forgot
- * both and has every page back. */
+ * both and has every page back.
+ *
+ * Built with GT_FS (Phase 7 step 4; docs/phase7-plan.md, choice 8 and step
+ * 4's design, item 5; decision 0034), the program has a filesystem under
+ * it: module 4 is stubfs (user/stubfs), a glibc program built by
+ * tools/phase7/stubs.sh, and module 5 a ustar archive, stubfs's read-only
+ * files, which the root maps into stubfs's task (GT_ARCHIVE_VA; its address
+ * and length are stubfs's arguments). Modules 2 and 3 (the arguments, the
+ * stdin) must then be there. The root starts stubfs before the program,
+ * with the console and a bootstrap port of its own, on which it hands the
+ * root its root directory's port (stubreg.defs, joistmig's server in
+ * GLIBC_FS), which the program gets as its root and its working directory
+ * (INIT_PORT_CRDIR, INIT_PORT_CWDIR). The program has no process port (the
+ * design's item 1): it starts as every glibc program here has, its pid from
+ * its bootstrap port. It is served as before; at its end stubfs is
+ * destroyed, and mm must have forgotten both.
+ *
+ * With GT_FS_VICTIM too, a second client of stubfs (the design's item 7: "a
+ * client killed mid-request doesn't stop stubfs serving another"): the
+ * program's own image started once more as "glibctest filesvictim", with
+ * the same root directory, which reads and writes stubfs's files in a loop
+ * for ever; the root destroys its task when the program asks
+ * (GT_BOOT_KILL on its bootstrap port): wherever it is then, or (a second
+ * word of 1) only if it is found inside a request, its Call received by
+ * the server and not yet answered (answer 2 if it isn't: the program asks
+ * again), and says where it was.
+ *
+ * With GT_PROC too (step 5's, the design's item 1; no step 4 test builds
+ * it), module 6 is procstub (user/procstub), started as stubfs is, which
+ * hands the root the first process's port; the program gets it as
+ * INIT_PORT_PROC, with which glibc starts its signal thread. */
 #define TEST_NAME "glibcroot"
 #ifdef GT_PAGER
 #define GT_HELLO 1
 #include "../pagertr/pagertr.h"
+#endif
+#if defined(GT_FS) && defined(GT_HELLO)
+#error "GT_FS is not built with GT_HELLO or GT_PAGER"
+#endif
+#if defined(GT_HELLO) || defined(GT_FS)
+#define GT_CAPS 1 /* messages to and from the root carry capabilities */
+#endif
+#if defined(GT_FS) && !defined(LD_LOG)
+/* Two or three glibc programs loaded (the program, stubfs, the second
+ * client; glibc's tests have a 3 MiB stack): more pages than the loader's
+ * log has by default. */
+#define LD_LOG 4096u
 #endif
 #include "../lib/testroot.h"
 /* mm's pool: at most one of the root's frames; the program's tree may have
@@ -93,8 +135,14 @@ _Static_assert(GT_STACK_PAGES >= 1u && GT_STACK_PAGES <= 768u, "the stack must f
 #define GT_ARRAYS_VA   (GT_STACK_LO - 0x10000ull)                       /* 0x3af000 */
 #define GT_DONATION    512u /* glibc's objects: a notification and two badges a thread, a
                              * context, 16 futex buckets, its name table's leaves */
+#define GT_STUB_STACK_PAGES 32u /* a stub server's stack: the default's */
+#ifndef GT_STUB_DONATION
+#define GT_STUB_DONATION GT_DONATION /* a stub server's */
+#endif
 #define GT_PRIO        100u
+#ifndef GT_WAIT_NS
 #define GT_WAIT_NS     (60u * 1000u * J_MS)
+#endif
 /* The program's slots for its console and bootstrap port (below glibc's
  * fixed names: joist-ports.h), and the badges on the root's endpoint. */
 #define GT_SLOT_BOOT   3u
@@ -104,13 +152,39 @@ _Static_assert(GT_STACK_PAGES >= 1u && GT_STACK_PAGES <= 768u, "the stack must f
 #define GT_BADGE_BOOT  2u
 #define GT_BADGE_NODE  4u /* GT_HELLO: the node hello is attached to */
 #define GT_BADGE_BOOT2 5u /* GT_PAGER: the client's bootstrap port */
+#define GT_BADGE_FS    6u /* GT_FS: stubfs's bootstrap port */
+#define GT_BADGE_PROC  7u /* GT_PROC: procstub's */
+#define GT_BADGE_VICTIM 8u /* GT_FS_VICTIM: the second client's */
+#define GT_BOOT_KILL   0x4a4f0011u /* the program's: the root destroys the second client */
 #define GT_BOOT_EXIT   0x4a4f0001u /* joist-ports.h's JOIST_BOOT_EXIT */
 #define GT_BOOT_PID    0x4a4f0002u /* and JOIST_BOOT_PID */
 #define GT_ARGS_VA     (MOD_VA + 2u * 0x200000ull)
 #define GT_ARGS_MAX    3000u      /* bytes of strings: they share the block's page */
 #define GT_ARGS_WORDS  56u        /* argv and envp pointers, at most */
 
+/* GT_FS: the modules, the program's slots for its root directory, its
+ * working directory and its process port (fixed names, below 16), and
+ * where stubfs has its archive (below glibc's anywhere window, above the
+ * image and the break). */
+#define GT_MOD_STUBFS   4u
+#define GT_MOD_ARCHIVE  5u
+#define GT_MOD_PROCSTUB 6u   /* GT_PROC */
+#define GT_MOD_VICTIM   100u /* not a module: module 1 again, as the second client */
+#if defined(GT_PROC) && !defined(GT_FS)
+#error "GT_PROC is built with GT_FS"
+#endif
+#define GT_SLOT_CRDIR   9u
+#define GT_SLOT_CWDIR   10u
+#define GT_SLOT_PROC    11u
+#define GT_ARCHIVE_VA   0x80000000ull
+#define GT_STUBREG      47200u /* stubreg.defs' routine */
+#define STUBREG_FS      1
+#define STUBREG_PROC    2
+
 /* Hurd's numbers (hurd/hurd_types.h). */
+#define INIT_PORT_CRDIR 0u
+#define INIT_PORT_CWDIR 1u
+#define INIT_PORT_PROC  3u
 #define INIT_PORT_MAX 6u
 #define INIT_INT_MAX  5u
 #define INIT_UMASK    0u
@@ -186,7 +260,7 @@ static const uint32_t lay_fd_more[2] = {
 
 static void find_phdr(uint64_t *phdr, uint64_t *phdrsz)
 {
-    const uint8_t *img = (const uint8_t *)(uintptr_t)(MOD_VA + lay_mod * 0x200000ull);
+    const uint8_t *img = (const uint8_t *)(uintptr_t)(MOD_VA + (lay_mod == GT_MOD_VICTIM ? 1u : lay_mod) * 0x200000ull);
     uint64_t phoff = get(img + 32, 8);
     uint64_t phnum = get(img + 56, 2);
     for (uint64_t i = 0; i < phnum; i++) {
@@ -202,6 +276,9 @@ static void find_phdr(uint64_t *phdr, uint64_t *phdrsz)
 }
 
 static uint64_t stdin_len; /* bytes of module 3, the program's stdin */
+#ifdef GT_FS
+static uint64_t archive_bytes; /* module 6's, mapped into stubfs; 0: none */
+#endif
 
 /* The program's argv and environment: module 2's text, put in the block
  * from `s` on; their addresses in v (argv, a null pointer, envp, a null
@@ -228,6 +305,40 @@ static uint64_t put_args(uint64_t nmods, uint64_t *s, uint64_t *v)
     v[2] = 0;
     return 1;
 #endif
+#endif
+#ifdef GT_FS
+    if (lay_mod == GT_MOD_PROCSTUB) {
+        v[0] = put_str(s, "procstub");
+        v[1] = 0;
+        v[2] = 0;
+        return 1;
+    }
+    if (lay_mod == GT_MOD_VICTIM) {
+        v[0] = put_str(s, "glibctest");
+        v[1] = put_str(s, "filesvictim");
+        v[2] = 0;
+        v[3] = 0;
+        return 2;
+    }
+    if (lay_mod == GT_MOD_STUBFS) {
+        v[0] = put_str(s, "stubfs");
+        if (archive_bytes == 0) {
+            v[1] = 0;
+            v[2] = 0;
+            return 1;
+        }
+        v[1] = put_str(s, "0x80000000"); /* GT_ARCHIVE_VA */
+        char len[24];
+        unsigned k = sizeof len;
+        len[--k] = 0;
+        for (uint64_t n = archive_bytes; n != 0; n /= 10u) {
+            len[--k] = (char)('0' + n % 10u);
+        }
+        v[2] = put_str(s, len + k);
+        v[3] = 0;
+        v[4] = 0;
+        return 3;
+    }
 #endif
     if (nmods < 3) {
 #ifdef GT_HELLO
@@ -304,6 +415,19 @@ static uint64_t lay_out(uint64_t task, uint64_t entry, uint64_t nmods)
     put32(64u + 4u * INIT_UMASK, 022u);
     /* The bootstrap port: _hurd_init makes it the task's from here. */
     put32(4u * INIT_PORT_BOOTSTRAP, GT_SLOT_BOOT);
+#ifdef GT_FS
+    if (lay_mod == 1 || lay_mod == GT_MOD_VICTIM) {
+        /* The program's (and the second client's): stubfs's root directory
+         * twice. No process port (the design's item 1) but with GT_PROC. */
+        put32(4u * INIT_PORT_CRDIR, GT_SLOT_CRDIR);
+        put32(4u * INIT_PORT_CWDIR, GT_SLOT_CWDIR);
+#ifdef GT_PROC
+        if (lay_mod == 1) {
+            put32(4u * INIT_PORT_PROC, GT_SLOT_PROC);
+        }
+#endif
+    }
+#endif
     for (unsigned i = 0; i < GT_FDS; i++) {
         put32(128u + 4u * i, GT_SLOT_FD0 + i);
     }
@@ -312,8 +436,18 @@ static uint64_t lay_out(uint64_t task, uint64_t entry, uint64_t nmods)
     }
     give_page(task, GT_ARRAYS_VA, J_MAP_W, page, 0, J_PAGE);
 
-    for (unsigned i = 0; i < GT_STACK_PAGES; i++) {
-        give_page(task, GT_STACK_LO + (uint64_t)i * J_PAGE, J_MAP_W, page, 0, 0);
+    /* The stack. A stub server's is the default's size whatever the
+     * program's (glibc's tests are given 3 MiB: 768 frames, an object of
+     * the kernel's each, which a stub has no use for). */
+    unsigned stack_pages = GT_STACK_PAGES;
+#ifdef GT_FS
+    if (lay_mod != 1 && lay_mod != GT_MOD_VICTIM && stack_pages > GT_STUB_STACK_PAGES) {
+        stack_pages = GT_STUB_STACK_PAGES;
+    }
+#endif
+    uint64_t stack_lo = GT_BLOCK_VA - stack_pages * (uint64_t)J_PAGE;
+    for (unsigned i = 0; i < stack_pages; i++) {
+        give_page(task, stack_lo + (uint64_t)i * J_PAGE, J_MAP_W, page, 0, 0);
     }
 
     clear();
@@ -337,8 +471,8 @@ static uint64_t lay_out(uint64_t task, uint64_t entry, uint64_t nmods)
     v[HSD_PORTARRAYSIZE] = INIT_PORT_MAX;
     v[HSD_INTARRAY] = ints;
     v[HSD_INTARRAYSIZE] = INIT_INT_MAX;
-    v[HSD_STACK_BASE] = GT_STACK_LO;
-    v[HSD_STACK_SIZE] = GT_STACK_PAGES * (uint64_t)J_PAGE;
+    v[HSD_STACK_BASE] = stack_lo;
+    v[HSD_STACK_SIZE] = stack_pages * (uint64_t)J_PAGE;
     v[HSD_PHDR] = phdr;
     v[HSD_PHDRSZ] = phdrsz;
     v[HSD_USER_ENTRY] = entry;
@@ -444,7 +578,7 @@ static uint64_t translator_kill(void)
 }
 #endif
 
-#ifdef GT_HELLO
+#ifdef GT_CAPS
 /* Where capabilities coming to the root land (a receive and a call's
  * reply alike): two slots, a fresh one once one is taken. */
 static uint64_t land[2];
@@ -469,6 +603,26 @@ static void landed(uint64_t caps)
         }
     }
 }
+#endif
+#ifdef GT_FS
+/* stubreg.defs' server (joistmig's, GLIBC_FS) and its routine: a stub's
+ * first port, kept (the slot it landed in). */
+int stubreg_server(struct joist_mig_msg *in, struct joist_mig_msg *out) __attribute__((weak));
+static uint64_t stub_port[3]; /* by STUBREG_* */
+static int stub_exited[3];    /* stubfs, procstub, the second client: ended (never, in a good run) */
+static uint64_t victim_kill(int mid_request);
+int stub_register(uint32_t boot, int kind, uint32_t port);
+int stub_register(uint32_t boot, int kind, uint32_t port)
+{
+    if ((kind != STUBREG_FS && kind != STUBREG_PROC) || port == 0 || stub_port[kind] != 0 ||
+        boot != (kind == STUBREG_FS ? GT_BADGE_FS : GT_BADGE_PROC)) {
+        return 0x40000016; /* EINVAL */
+    }
+    stub_port[kind] = port;
+    return 0;
+}
+#endif
+#ifdef GT_HELLO
 int fsys_server(struct joist_mig_msg *in, struct joist_mig_msg *out) __attribute__((weak));
 #define HELLO_FSYS_STARTUP 22000u /* fsys.defs' first routine */
 /* The node's servers (rootnode.defs, rootfile.defs: io and fs, prefixed). */
@@ -485,13 +639,13 @@ static int node_server(struct joist_mig_msg *in, struct joist_mig_msg *out)
 static void serve_one(uint64_t ns)
 {
     struct j_msg m = {0};
-#ifdef GT_HELLO
+#ifdef GT_CAPS
     landing();
 #endif
     if (j_recv(root_ep_c, &m, ns) != J_OK) {
         return;
     }
-#ifdef GT_HELLO
+#ifdef GT_CAPS
     landed(m.caps);
 #endif
     struct j_msg rep = {0};
@@ -512,7 +666,25 @@ static void serve_one(uint64_t ns)
     } else if (m.badge == GT_BADGE_BOOT2 && m.r[0] == PTR_BOOT_KILL) {
         rep.r[0] = translator_kill();
 #endif
+#ifdef GT_FS
+    } else if (m.badge >= GT_BADGE_FS && m.badge <= GT_BADGE_VICTIM && (uint32_t)m.r[0] == GT_BOOT_PID) {
+        rep.r[0] = (uint64_t)8u << 32;
+        rep.r[1] = next_pid++;
+    } else if (m.badge >= GT_BADGE_FS && m.badge <= GT_BADGE_VICTIM && (uint32_t)m.r[0] == GT_BOOT_EXIT) {
+        stub_exited[m.badge - GT_BADGE_FS] = 1;
+        j_puts(m.badge == GT_BADGE_FS ? "glibcroot: stubfs ended, exit status "
+               : m.badge == GT_BADGE_PROC ? "glibcroot: procstub ended, exit status "
+                                          : "glibcroot: the second client ended, exit status ");
+        j_putu(m.r[1]);
+        j_puts("\n");
+    } else if (m.badge == GT_BADGE_BOOT && (uint32_t)m.r[0] == GT_BOOT_KILL) {
+        rep.r[0] = victim_kill(m.r[1] != 0);
+#endif
     } else if ((m.badge == GT_BADGE_CON && io_server != 0)
+#ifdef GT_FS
+               || ((m.badge == GT_BADGE_FS || m.badge == GT_BADGE_PROC) && stubreg_server != 0 &&
+                   (uint32_t)m.r[0] == GT_STUBREG)
+#endif
 #ifdef GT_HELLO
                || (m.badge == GT_BADGE_BOOT && fsys_server != 0 &&
                    (uint32_t)m.r[0] == HELLO_FSYS_STARTUP)
@@ -540,7 +712,12 @@ static void serve_one(uint64_t ns)
             server = node_server;
         }
 #endif
-#ifdef GT_HELLO
+#ifdef GT_FS
+        if (m.badge == GT_BADGE_FS || m.badge == GT_BADGE_PROC) {
+            server = stubreg_server;
+        }
+#endif
+#ifdef GT_CAPS
         (void)joist_mig_nulls_in(&in); /* null ports back in their places */
 #endif
         if (!server(&in, &out)) {
@@ -548,7 +725,7 @@ static void serve_one(uint64_t ns)
             out.len = 0;
             out.ncaps = 0;
         }
-#ifdef GT_HELLO
+#ifdef GT_CAPS
         /* The answer's rights (fsys_startup's realnode, null: marked). */
         joist_mig_nulls_out(&out);
         uint32_t nout = out.ncaps <= 2u ? out.ncaps : 0;
@@ -682,15 +859,28 @@ int joist_mig_call_timed(uint32_t port, struct joist_mig_msg *m, uint64_t ms)
     return joist_mig_call(port, m);
 }
 #endif
+/* An in array that came through the client's window (0032): the console's
+ * io_write of more than a message carries in line (Phase 7 step 4: glibc's
+ * fd-write.c sends up to the window's size in one io_write). One at a time
+ * (the root serves one request at a time), up to one copy call's bytes;
+ * past that the stub answers MIG_BAD_ARGUMENTS, and glibc's write goes on
+ * in line. */
+static char mig_in[65536];
+static int mig_in_busy;
 void *joist_mig_allocate(size_t bytes)
 {
-    (void)bytes;
-    return 0;
+    if (bytes > sizeof mig_in || mig_in_busy) {
+        return 0;
+    }
+    mig_in_busy = 1;
+    return mig_in;
 }
 void joist_mig_deallocate(void *p, size_t bytes)
 {
-    (void)p;
     (void)bytes;
+    if (p == mig_in) {
+        mig_in_busy = 0;
+    }
 }
 /* Decision 0032's copies, through the reply serve_one holds while io_server
  * runs; the client's windows are not this root's (it makes no calls). */
@@ -1196,6 +1386,181 @@ static void pager_run(struct worker *k, const struct j_counters *base)
 #endif
 #endif
 
+#ifdef GT_FS
+/* ---- stubfs under the program (Phase 7 step 4) ---- */
+
+static struct worker stub[3]; /* stubfs, procstub (GT_PROC), the second client (GT_FS_VICTIM) */
+static struct j_counters run_base; /* the count without the program's threads */
+static int victim_live;
+
+/* A stub started: module `mod`, a glibc program as the first is, with the
+ * console, a bootstrap port badged `badge`, and mm (its task in mm's slot
+ * MM_S_ROOT + 1 + n). The second client (GT_MOD_VICTIM) is module 1's
+ * image again. */
+static void stub_start(unsigned n, uint64_t mod, uint64_t badge, uint64_t nmods)
+{
+    struct worker *k = &stub[n];
+    k->task = slot_new();
+    k->thread = slot_new();
+    k->sc = slot_new();
+    uint64_t entry = ld_load_quota(mod == GT_MOD_VICTIM ? 1u : mod, k->task, GT_STUB_DONATION);
+    if (mod == GT_MOD_STUBFS) {
+        /* Its archive, read-only, before it runs: as its image, a mapping
+         * neither its libc's table nor mm knows. */
+        uint64_t pages = j_frame_pages(ld_mod_first + GT_MOD_ARCHIVE);
+        if (pages == 0) {
+            die("module 5, the archive, isn't a frame");
+        }
+        for (uint64_t at = 0; at < pages; at += J_MAP_SPAN) {
+            uint64_t run = pages - at < J_MAP_SPAN ? pages - at : J_MAP_SPAN;
+            must(j_map_run(ld_mod_first + GT_MOD_ARCHIVE, at, run, k->task, GT_ARCHIVE_VA / J_PAGE + at, 0),
+                 "map (the archive, into stubfs)");
+        }
+        archive_bytes = pages * J_PAGE;
+    }
+    lay_mod = mod;
+    uint64_t sp = lay_out(k->task, entry, nmods);
+    lay_mod = 1;
+    uint64_t tmp = slot_new();
+    must(j_cap_mint(root_ep_c, tmp, J_R_SEND | J_R_GRANT, GT_BADGE_CON), "cap_mint (a stub's console)");
+    for (unsigned i = 0; i < GT_FDS; i++) {
+        must(j_cap_give(k->task, tmp, GT_SLOT_FD0 + i, J_R_SEND), "cap_give (a stub's console)");
+    }
+    must(j_cap_delete(tmp), "cap_delete (a stub's console)");
+    must(j_cap_mint(root_ep_c, tmp, J_R_SEND | J_R_GRANT, badge), "cap_mint (a stub's bootstrap)");
+    must(j_cap_give(k->task, tmp, GT_SLOT_BOOT, J_R_SEND), "cap_give (a stub's bootstrap)");
+    must(j_cap_delete(tmp), "cap_delete (a stub's bootstrap)");
+    must(j_cap_give(mm_task, k->task, MM_S_ROOT + 1u + n, J_R_ALL), "cap_give (a stub, to mm)");
+    struct j_msg r = ask(MM_REQ_ADOPT, MM_S_ROOT + 1u + n);
+    check(r.r[0] == MM_OK, "mm's ADOPT of a stub failed");
+    if (mod == GT_MOD_VICTIM) {
+        must(j_cap_give(k->task, stub_port[STUBREG_FS], GT_SLOT_CRDIR, J_R_SEND | J_R_GRANT), "cap_give (the second client's root directory)");
+        must(j_cap_give(k->task, stub_port[STUBREG_FS], GT_SLOT_CWDIR, J_R_SEND | J_R_GRANT), "cap_give (its working directory)");
+    }
+    must(j_thread_spawn(k->task, k->thread, entry, sp), "thread_spawn (a stub)");
+    must(j_cap_give(k->task, k->task, 1, J_R_ALL), "cap_give (a stub's own)");
+    must(j_cap_give(k->task, k->thread, 2, J_R_ALL), "cap_give (a stub's thread's)");
+    worker_run(k, GT_PRIO, 10 * J_MS, 10 * J_MS);
+}
+
+/* stubfs (and with GT_PROC procstub) started and served until each has
+ * handed over its port; the ports given to the program in `task`. */
+static void stubs_start(uint64_t task, uint64_t nmods)
+{
+    if (nmods <= GT_MOD_ARCHIVE) {
+        die("GT_FS needs six modules: mm, the program, its arguments, its stdin, stubfs, its archive");
+    }
+    stub_start(0, GT_MOD_STUBFS, GT_BADGE_FS, nmods);
+#ifdef GT_PROC
+    if (nmods <= GT_MOD_PROCSTUB) {
+        die("GT_PROC needs a seventh module: procstub");
+    }
+    stub_start(1, GT_MOD_PROCSTUB, GT_BADGE_PROC, nmods);
+#else
+    stub_port[STUBREG_PROC] = ~0ull; /* none wanted */
+#endif
+    uint64_t t0, now, ncpu;
+    must(j_clock(&t0, &ncpu), "clock");
+    while (stub_port[STUBREG_FS] == 0 || stub_port[STUBREG_PROC] == 0) {
+        must(j_clock(&now, &ncpu), "clock");
+        if (now - t0 >= GT_WAIT_NS || stub_exited[0] || stub_exited[1]) {
+            die("a stub ended or never handed over its port");
+        }
+        serve_one(10u * J_MS);
+    }
+    /* With GRANT, as a Mach send right can be passed on: glibc's rename
+     * of a name in the root directory sends this very capability as the
+     * call's argument (the start gave SEND alone: the kernel refused the
+     * call, EIEIO). */
+    must(j_cap_give(task, stub_port[STUBREG_FS], GT_SLOT_CRDIR, J_R_SEND | J_R_GRANT), "cap_give (the root directory)");
+    must(j_cap_give(task, stub_port[STUBREG_FS], GT_SLOT_CWDIR, J_R_SEND | J_R_GRANT), "cap_give (the working directory)");
+#ifdef GT_PROC
+    must(j_cap_give(task, stub_port[STUBREG_PROC], GT_SLOT_PROC, J_R_SEND | J_R_GRANT), "cap_give (the process port)");
+    j_puts("glibcroot: stubfs and procstub started, their ports given\n");
+#else
+    j_puts("glibcroot: stubfs started, its root directory given (no process port)\n");
+#endif
+    /* The program's threads are those above the count from here on (the
+     * stubs' are all there: stubfs starts its pagers' workers and its
+     * no-senders threads before it hands over its port). */
+    must(j_debug_counters(&run_base), "debug_counters");
+#ifdef GT_FS_VICTIM
+    stub_start(2, GT_MOD_VICTIM, GT_BADGE_VICTIM, nmods);
+    victim_live = 1;
+    run_base.threads += 1u; /* its one thread (no signal thread: no process port) */
+    j_puts("glibcroot: the second client started\n");
+#endif
+}
+
+/* The second client destroyed, wherever it is (the program asks:
+ * GT_BOOT_KILL): 0, or 1 if there is none. */
+static uint64_t victim_kill(int mid_request)
+{
+    if (!victim_live) {
+        return 1;
+    }
+    /* Where it is: stopped (a suspend ends no Call: 0010's amendment of
+     * 2026-12-03) and its state word read. Asked for one inside a request
+     * (the program's second word), it is destroyed only if its Call has
+     * been received and not yet answered: a server has its request, and
+     * its windows; else it goes on and the program asks again. Its loop
+     * calls nobody but stubfs. */
+    struct j_thread_regs regs = {0};
+    uint64_t where = 0;
+    if (j_thread_suspend(stub[2].thread) == J_OK && j_thread_read_regs(stub[2].thread, &regs) == J_OK) {
+        where = J_RS_STATE(regs.r[J_RSTATE]);
+    }
+    if (mid_request && where != J_RS_BLOCKED_REPLY) {
+        (void)j_thread_resume(stub[2].thread);
+        return 2;
+    }
+    uint64_t e = j_task_destroy(stub[2].task);
+    int more = 1;
+    for (unsigned i = 0; more && i < 1000u; i++) {
+        must(j_continue(1000, &more), "continue");
+    }
+    (void)j_cap_delete(stub[2].thread);
+    (void)j_cap_delete(stub[2].sc);
+    (void)j_cap_delete(stub[2].task);
+    victim_live = 0;
+    run_base.threads -= 1u;
+    j_puts("glibcroot: the second client destroyed at the program's asking");
+    j_puts(where == J_RS_BLOCKED_REPLY  ? ", inside a request (its Call received, not yet answered)\n"
+           : where == J_RS_BLOCKED_SEND ? ", its Call not yet received\n"
+                                        : ", between two requests\n");
+    return e;
+}
+
+/* The stubs destroyed, and the root's capabilities to them and their
+ * ports deleted. */
+static void stubs_end(void)
+{
+    if (victim_live) {
+        (void)victim_kill(0);
+    }
+    for (unsigned n = 0; n < 2u; n++) {
+        if (stub[n].task == 0) {
+            continue;
+        }
+        (void)j_task_destroy(stub[n].task);
+        (void)j_cap_delete(stub[n].thread);
+        (void)j_cap_delete(stub[n].sc);
+        (void)j_cap_delete(stub[n].task);
+    }
+    (void)j_cap_delete(stub_port[STUBREG_FS]);
+#ifdef GT_PROC
+    (void)j_cap_delete(stub_port[STUBREG_PROC]);
+#endif
+    for (unsigned i = 0; i < 2u; i++) {
+        if (land[i] != 0) {
+            (void)j_cap_delete(land[i]); /* empty, or a capability nobody took */
+        }
+    }
+}
+#else
+static struct j_counters run_base;
+#endif
+
 void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t nmods,
             uint64_t first_free)
 {
@@ -1209,6 +1574,7 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     struct j_counters base;
     must(j_debug_counters(&base), "debug_counters");
 
+    run_base = base; /* the count without the program's threads */
     struct worker k;
     k.task = slot_new();
     k.thread = slot_new();
@@ -1231,6 +1597,9 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     must(j_cap_give(mm_task, k.task, MM_S_ROOT, J_R_ALL), "cap_give (the program, to mm)");
     struct j_msg r = ask(MM_REQ_ADOPT, MM_S_ROOT);
     check(r.r[0] == MM_OK, "mm's ADOPT failed");
+#ifdef GT_FS
+    stubs_start(k.task, nmods);
+#endif
     must(j_thread_spawn(k.task, k.thread, entry, sp), "thread_spawn (the program)");
     must(j_cap_give(k.task, k.task, 1, J_R_ALL), "cap_give (the task's own)");
     must(j_cap_give(k.task, k.thread, 2, J_R_ALL), "cap_give (its thread's)");
@@ -1288,12 +1657,34 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     must(j_clock(&t0, &ncpu), "clock");
     struct j_thread_regs regs;
     struct j_counters live;
+#ifdef GT_FS
+    uint64_t still_since = t0, still_threads = 0;
+#endif
     for (;;) {
         must(j_debug_counters(&live), "debug_counters");
-        if (live.threads <= base.threads) {
+        must(j_clock(&now, &ncpu), "clock");
+#ifdef GT_FS
+        /* With stubfs the count says nothing of the program: stubfs's
+         * pagers' threads come as mm's requests need them (libports'
+         * pool) and go when idle. Its end is its exit's report (_exit.c
+         * reports every exit) and its first thread gone; or, with no
+         * report (a fault ended it), its first thread gone and the count
+         * of threads still for two seconds. */
+        int gone = j_thread_read_regs(k.thread, &regs) != J_OK;
+        if (gone && exited) {
             break;
         }
-        must(j_clock(&now, &ncpu), "clock");
+        if (!gone || live.threads != still_threads) {
+            still_threads = live.threads;
+            still_since = now;
+        } else if (now - still_since >= 2000u * J_MS) {
+            break;
+        }
+#else
+        if (live.threads <= run_base.threads) {
+            break;
+        }
+#endif
         if (now - t0 >= GT_WAIT_NS) {
             /* Where its first thread is, for llvm-addr2line. */
             if (j_thread_read_regs(k.thread, &regs) == J_OK) {
@@ -1327,11 +1718,20 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     (void)j_cap_delete(k.thread);
     (void)j_cap_delete(k.sc);
     (void)j_cap_delete(k.task);
+#ifdef GT_FS
+    check(!stub_exited[0] && !stub_exited[1] && !stub_exited[2], "a stub ended before the program");
+    stubs_end();
+#endif
     int more = 1;
     for (unsigned i = 0; more && i < 1000u; i++) {
         must(j_continue(1000, &more), "continue");
     }
+#ifdef GT_FS
+    /* (A little after: the stubs' deaths reach mm by its watcher.) */
+    expect_mm_soon(0, HOST_POOL_PAGES, "mm didn't forget the program and the stubs, or lost pages", 200u, 5u * J_MS);
+#else
     expect_mm(0, HOST_POOL_PAGES, "mm didn't forget the program, or lost pages");
+#endif
     struct j_counters c;
     must(j_debug_counters(&c), "debug_counters");
     check(c.spaces == base.spaces && c.threads == base.threads, "the program left a space or a thread");

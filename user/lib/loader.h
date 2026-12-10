@@ -67,7 +67,9 @@ static uint64_t slot_new(void)
  * a root task that makes and destroys tasks over and over reuses their
  * pages rather than splitting the pool further each time (the memory-growth
  * test needs its own use to stay level). */
+#ifndef LD_LOG
 #define LD_LOG 2048u
+#endif
 static uint64_t ld_log[LD_LOG];
 static uint32_t ld_nlog;
 static uint64_t ld_free[LD_LOG];

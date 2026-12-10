@@ -771,3 +771,136 @@ against Phase 5's figures. Measured: a signal from `kill` to the handler
 and back, `raise`, a fault to its handler. Mutations: the FPU not saved;
 a pending mark never posted; a signal delivered inside a critical
 section; `SA_RESTART` ignored.
+
+### Step 4: `stubfs`, the stub filesystem, and glibc's file calls against it (2026-12-07 to 2026-12-09)
+
+The design accepted 2026-12-08 (items 2-7; item 1 moved `procstub` to
+step 5), built on the owner's start of 2026-12-07 by a P53 hand-off
+(`/srv/joist/handoff/p7-stubfs2`; the owner's answer to Q2 by
+`p7-stubfs-q2`). No kernel, `mm` or decision changed; no
+Hurd file of glibc changed.
+
+- **`user/stubfs`:** a glibc program on libports, in two parts. `fstree.c`
+  is the tree, with nothing of Joist in it: a table of 128 nodes (`st_gen`
+  from a counter bumped when a node is made), directories as lists of
+  names (59 bytes at most), a 4 MiB pool of writable pages (`ENOSPC` past
+  it), the path walk (`.` and `..` held inside the root: the root has no
+  parent), and the read-only part read from a `ustar` archive in place
+  (its files' bytes stay in the boot module's pages; every header checked,
+  a malformed archive stops stubfs with the reason; a write, truncation,
+  unlink, rename or chmod there is `EACCES`). `stubfs.c` serves it: a port
+  an open (the peropen: node, modes, file pointer; `io_duplicate`'s ports
+  share one), item 4's seventeen routines and the six the owner added
+  (2026-12-09): `dir_mkfile`, `file_utimens`, `file_check_access`,
+  `file_sync`, `file_statfs`, `io_readable`; 23 in all, through joistmig,
+  any other `MIG_BAD_ID`; one thread serves the files. `io_map` through
+  libpager (a pager a mapped file, in a bucket of its own that libpager's
+  workers serve): the read-only object for an open for reading, the
+  writable one for an open for writing; reads, writes and truncations kept
+  coherent with a mapping (`pager_sync`, `pager_return`, `pager_flush`,
+  `pager_joist_set_size`). A build with `STUBFS_EXTRA`
+  (`stubfs-extra.elf`) serves the start's 8 others too.
+- **Host tests** (`user/stubfs/test`, the tree with small tables so every
+  bound is reached; plain, ASan, UBSan, MSan): the archive's parser (good
+  archives, 18 kinds of bad ones each refused with its reason, `tar`'s own
+  cut at every block), the node table, paths, names, the pool, the
+  read-only part, 200 seeded random runs with the tree's invariants after
+  every operation: 818 443 checks. 38 mutations, all caught.
+- **The test root:** `glibcroot` built with `GT_FS` (not a new root: it
+  must do all glibcroot does, and glibc's tests' harness builds it): `mm`,
+  then stubfs with the archive module mapped into it, its root directory
+  handed over on its bootstrap port (`stubreg.defs`, the start's; one
+  message where `fsys_startup` and `fsys_getroot` are two and a control
+  port), then the program with that port as `INIT_PORT_CRDIR` and
+  `INIT_PORT_CWDIR` (with GRANT: glibc passes it on), the console as 0-2,
+  no proc port. `GT_FS_VICTIM` starts a second client.
+- **glibc** (`sysdeps/joist`, Joist's own files): `fd-read.c` (new) loops
+  past the window's 8 MiB for a regular file (asked by `io_stat` once, so
+  a console or pipe still returns what it had); `fd-write.c`'s cap is the
+  window's size, a longer write several `io_write`s, with a fall-back to
+  4 KiB pieces for a server whose stub can't take a windowed array;
+  `_exit.c` reports the status to the starter always; `msgportdemux.c` is
+  the signal thread's loop (step 5's: never entered without a proc port).
+  `opendir`/`readdir` needed nothing.
+- **Found on the way:** a server doesn't know its own port when it
+  arrives as an argument (`dir_rename`: two names for one port on Joist;
+  stubfs asks the kernel, `cap_read`); for the same reason glibc's
+  `getcwd` fails (it compares identity ports by name: Q1); the
+  kernel's 64 badge accounts give `ENFILE` at a program's 46th open (Q3: a
+  build-time size); a root must give a port a program passes on with
+  GRANT; a wide-oriented stream on a file jumps to 0 in a static program
+  (glibc's weak `_IO_wfile_doallocate`; not Joist's); Phase 5's glibctest
+  checked the short write this step ends (updated).
+- **The owner's start's `pthread_create` failure** (with a proc port):
+  the signal thread's stack is asked for writable *and executable*
+  (`_hurdsig_init` runs before `_dl_non_dynamic_init` has read
+  `PT_GNU_STACK`, so `dl_stack_prot_flags` is still x86-64's default) and
+  Joist's `vm_map` refuses W+X: `KERN_PROTECTION_FAILURE`, which
+  `pt-stack-alloc.c` passes on. With that one request gone (a diagnostic
+  build) the program runs with its proc port and `procstub` serves it. For
+  step 5.
+- **On Joist:** glibctest's `files` mode, 98 checks (the six routines
+  among them): every case of item 7 (the archive read and not written;
+  create, write, read back, seek, stat, truncate, rename, unlink;
+  directories made, listed, removed; `st_gen`; 8 400 953 bytes in one
+  `read`; `mmap` private and shared with `msync`, read and write agreeing
+  with the mapping; `ENOSPC` at exactly 4 MiB and the space back;
+  `EACCES`, `ENOENT`, `ENOTDIR`, `EISDIR`, `EEXIST`, `ENOTEMPTY`,
+  `ENAMETOOLONG`, `EBADF`; the unserved routines `MIG_BAD_ID`; opens until
+  `ENFILE` and all given back), and a second client destroyed *inside a
+  request* (the root finds it waiting for stubfs's reply before it
+  destroys it) while the first is served, stubfs serving on. Selftests
+  `stubfs` on 1, 2 and 4 CPUs emulated and under KVM, and `stubfs-extra`
+  twice, in `kernel check` (input `STUBFS`, the stubs' directory; skipped
+  with a line without it). The design's three mutants, each built as
+  programs and shown failing that selftest (the two of stubfs caught on
+  the host as well; `fd-read.c`'s on Joist alone).
+- **glibc's own tests** (`io/`, `dirent/`, `stdio-common/`: 416, the
+  2 560-object kernel; the harness's new `GT_STUBFS` mode gives each test
+  stubfs with an archive of its own inputs, the old mode unchanged): 125
+  PASS without a filesystem, as Phase 5's and Phase 6's exits line for
+  line; **165 PASS with stubfs** (238 FAIL, 4 UNSUPPORTED, 2 TIMEOUT, 7
+  NO-STATUS; hand-off p7-stubfs-q2, the 23-routine stubfs). Against no
+  filesystem: 39 FAIL → PASS and 1 NO-STATUS → PASS (the test's
+  temporary file can be made, and `utime`, `futimesat`, `faccessat`,
+  `posix_fallocate` and `tmpfile` are served), 1 → UNSUPPORTED (names
+  past 59 bytes), 5 FAIL → NO-STATUS (a wide-oriented stream on a file
+  jumps to 0 in a static program: glibc's weak `_IO_wfile_doallocate`,
+  not Joist's; `tst-fflush-all-input` joined the four once `tmpfile`
+  worked). The rest that fail each have their reason in p7-stubfs2's
+  `data/gt-comparison.txt` (168 need a format argument their Makefile's
+  script gives; symbolic links 12; `/proc` 9; pipes and sockets 9;
+  locales 7; …). The same 165 test for test with `stubfs-extra`: the
+  eight routines left behind the flag change no test's result.
+- **Open:** Q1 (`getcwd`: one name a port, in glibc's
+  `joist-names.c`): **accepted as its own step**, after this one. Q2
+  (which of the start's other routines join item 4's list): **done**
+  (2026-12-09: the six above added, the eight others kept behind
+  `STUBFS_EXTRA`; the selftests, `kernel check` with 131 selftests, the
+  four mutants and glibc's tests run again on that build). Q3 (the
+  kernel's 64 badge accounts, `ENFILE` at a program's 46th open):
+  **kept** as it is.
+- **Measured** (joist-dev2, 1 CPU under KVM, the P53 idle, 10 boots of
+  2 000 rounds, 200 for the 1 MiB read; median of the boots' medians, in
+  TSC counts, 2 594 547 a millisecond): `open` + `close` 10 148 (3.9 µs);
+  `stat` 13 101 (5.0 µs), `fstat` 3 909; a 4 KiB `pread` 6 167 (2.4 µs)
+  and `pwrite` 6 002 (2.3 µs); a 1 MiB `pread` 2 215 482 (854 µs);
+  `mmap` of a page of a stubfs file 15 168 (5.8 µs) and its first touch,
+  through libpager, 297 399 (115 µs; Phase 6's `pagertr`: 275 454), a
+  page `mm` already has 7 930; `munmap` 5 175.
+- **Runs:** `make -C model check` exit 0 (388 tests in each of the six
+  builds), `mutate` 477 of 477, `refine` 10 000 seeds under plain, ASan
+  and UBSan and 1 000 under MSan and TSan; `make -C kernel test` exit 0
+  (68 tests), `mutate` 77 of 77; `make -C glibc/test check` exit 0,
+  `mutate` 62 of 62; MIG's `test` and `fuzz` exit 0 (2 114 357 fuzz runs),
+  `mutate` 36 of 36; libports' test seeds 1-7 on 1, 2 and 4 CPUs 21 of 21;
+  stubfs's host tests exit 0, 38 of 38 mutations; `make -C kernel check`
+  on joist-dev2 with GLIBCTEST, HELLO, PAGERTR and STUBFS from the
+  rebuild: exit 0, 131 selftests, 35 artifacts reproducible. After Q2's
+  change (p7-stubfs-q2): stubfs's host tests and 38 of 38 mutations, the
+  eight `stubfs` selftests, `kernel check` exit 0 with 131 selftests, the
+  four mutants caught, glibc's tests again. No CBMC (the kernel is
+  unchanged).
+- **For step 5:** `procstub` is in the tree as the start left it (8
+  routines; `glibcroot`'s `GT_PROC` starts it); the signal thread needs
+  its stack non-executable; `hurdmsg.c`'s `AUTHCHECK` compares names (Q1).

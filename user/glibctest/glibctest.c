@@ -49,6 +49,7 @@ void gt_say(const char *s)
 }
 int abort_mode(void);
 int abortbench(void);
+int files_mode(const char *mode);
 
 static void check(int ok, const char *what)
 {
@@ -390,6 +391,9 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "abortbench") == 0) {
         return abortbench();
     }
+    if (argc == 2 && strncmp(argv[1], "files", 5) == 0) {
+        return files_mode(argv[1]);
+    }
     say("glibc: main reached\n");
     check(argc == 2 && strcmp(argv[0], "glibctest") == 0 && strcmp(argv[1], "joist") == 0, "argv");
     const char *e = getenv("JOIST");
@@ -454,14 +458,16 @@ int main(int argc, char **argv)
      * hang (glibc/sysdeps/joist/_Fork.c). */
     check(fork() == -1 && errno == ENOSYS, "fork refused");
 
-    /* stdout is the root's console: io_write through joistmig's stubs.
-     * One write passes at most 4096 bytes (a short write: fd-write.c), and
-     * stdio goes on from it. */
+    /* stdout is the root's console: io_write through joistmig's stubs. A
+     * write longer than a message carries in line (4096 bytes) is written
+     * whole, through the read window or in pieces (Phase 7 step 4:
+     * fd-write.c; in Phase 5 it was a short write of 4096 bytes, which
+     * stdio went on from). */
     check(printf("glibc: printf through the console\n") > 0 && fflush(stdout) == 0, "stdout");
     static char line6k[6000];
     memset(line6k, '=', sizeof line6k - 1);
     line6k[sizeof line6k - 1] = '\n';
-    check(write(1, line6k, sizeof line6k) == 4096, "a short write");
+    check(write(1, line6k, sizeof line6k) == (ssize_t)sizeof line6k, "a write past 4 KiB, whole");
     check(fwrite(line6k, 1, sizeof line6k, stdout) == sizeof line6k && fflush(stdout) == 0, "a long write");
     /* stdin is the console too: what its starter was given as its stdin,
      * JOIST_STDIN bytes (the selftest's: 200 KiB, each byte a hash of its

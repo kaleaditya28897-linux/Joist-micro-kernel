@@ -16,10 +16,10 @@
    <https://www.gnu.org/licenses/>.  */
 
 /* Joist's copy of sysdeps/mach/hurd/_exit.c (Phase 5 step 7, the design's
-   item 11 d), changed in one place: with no proc server to give the exit
-   status to, it goes to the bootstrap port, if there is one (the program's
-   starter: user/glibcroot), in a message of Joist's own (joist-special.c),
-   before the task ends itself.  */
+   item 11 d; Phase 7 step 4), changed in one place: the exit status goes
+   to the bootstrap port too, if there is one (the program's starter:
+   user/glibcroot), in a message of Joist's own (joist-special.c), before
+   the task ends itself.  */
 
 #include <unistd.h>
 #include <hurd.h>
@@ -34,9 +34,10 @@ _hurd_exit (int status)
   if (_hurd_ports != NULL)
     /* Give the proc server our exit status.  */
     __USEPORT (PROC, __proc_mark_exit (port, status, 0));
-  /* Joist: none?  Then the program's starter.  */
-  if (_hurd_ports == NULL || _hurd_ports[INIT_PORT_PROC].port == MACH_PORT_NULL)
-    __joist_report_exit (status);
+  /* Joist: and the program's starter, if it has one (a bootstrap port:
+     user/glibcroot, which is no client of the process server and learns
+     the status here, with a proc server or without; Phase 7 step 4).  */
+  __joist_report_exit (status);
 
   /* Commit suicide.  */
   __task_terminate (__mach_task_self ());
