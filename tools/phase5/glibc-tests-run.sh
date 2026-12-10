@@ -23,6 +23,17 @@
 #   GT_SPECS: glibc-tests-spec.py's OUT: a test with SPECS/SUBDIR/TEST.args
 #   gets those arguments and environment, its .stdin as its stdin, and its
 #   .expect compared with its output (FAIL output if they differ).
+#   GT_STUBFS: with the stub filesystem under each test (Phase 7 step 4):
+#   the directory tools/phase7/stubs.sh built (stubfs.elf, fsroot.o).
+#   glibcroot is built with GT_FS and starts stubfs, whose root directory
+#   is the test's root and working directory. Each test gets an archive of
+#   its own as stubfs's read-only part, standing for the directory glibc's
+#   Makefile runs it in (its source subdirectory): from GT_SRC/SUBDIR, the
+#   files named for the test ("TEST.*": its source, its inputs) and those
+#   its arguments name; /tmp is stubfs's own, writable. An argument naming a file of glibc's build directory
+#   (".../build/SUBDIR/x": where the Makefile has a test write) names
+#   /tmp/x. GT_SRC: glibc's source tree (needed with GT_STUBFS).
+#   Without GT_STUBFS: as before, no filesystem.
 # Run from anywhere; it builds the kernel and glibcroot here first.
 set -eu
 TESTS=$(cd "$1" && pwd)
@@ -56,18 +67,53 @@ first=$(find "$TESTS" -mindepth 2 -type f ! -name '*.log' | head -1)
 # Phase 5's passed or failed on their own (docs/phase6-data/exit-glibc-tests/;
 # 2 304 put all 14 back). GT_KSIZES: other sizes.
 b=build/glibc-tests
+mods="mm glibctest"
+fsmake=""
+if [ -n "${GT_STUBFS:-}" ]; then
+    GT_STUBFS=$(cd "$GT_STUBFS" && pwd)
+    GT_SRC=$(cd "${GT_SRC:?GT_STUBFS needs GT_SRC, glibc's source tree}" && pwd)
+    [ -f "$GT_STUBFS/stubfs.elf" ] && [ -f "$GT_STUBFS/fsroot.o" ] || { echo "no stubfs.elf or fsroot.o in $GT_STUBFS"; exit 1; }
+    # glibcroot's modules with GT_FS, in its order: the arguments and the
+    # stdin always there (2 and 3), then stubfs and its archive (4 and 5).
+    b=build/glibc-tests-fs
+    mods="mm glibctest glibcargs glibcstdin stubfs fsarchive"
+    fsmake="STUBS=$GT_STUBFS"
+    GT_UEXTRA="-DGT_FS ${GT_UEXTRA:-}"
+fi
 # Afresh: make doesn't see flags change.
-rm -rf "$K/$b" "$K/../user/build/glibc-tests"
-(cd "$K" && make -s BUILD=$b ROOT_TASK=glibcroot MODULES="mm glibctest" \
+rm -rf "$K/$b" "$K/../user/$b"
+# shellcheck disable=SC2086
+(cd "$K" && make -s BUILD=$b ROOT_TASK=glibcroot MODULES="$mods" $fsmake \
     UEXTRA="-DGT_POOL_PAGES=16384u -DGT_MM_TABLES=80u -DGT_STACK_PAGES=768u ${GT_UEXTRA:-}" \
     MMFLAGS="${GT_MMFLAGS:--DMM_MAX_TASKS=4u -DMM_TASK_PAGES=16384u -DMM_PAGES=16384u}" \
     KEXTRA="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=20480u ${GT_KEXTRA:-}" \
     KSIZES="${GT_KSIZES:--DJOIST_MAX_OBJECTS=2560u -DJOIST_MAX_CSPACES=64u -DJOIST_MAX_THREADS=128u -DJOIST_MAX_LEAVES=256u -DJOIST_MAX_REGIONS=128u}" \
-    USER_BUILD=build/glibc-tests GLIBCTEST="$first" GLIBC_CONSOLE="$CONSOLE" $b/joist.iso > "$OUT/build.log" 2>&1) ||
+    USER_BUILD=$b GLIBCTEST="$first" GLIBC_CONSOLE="$CONSOLE" $b/joist.iso > "$OUT/build.log" 2>&1) ||
     { echo "build failed: $OUT/build.log"; exit 1; }
 LIMINE_DIR=${LIMINE_DIR:-/usr/share/limine}
 LIMINE=limine
 [ -x "$LIMINE_DIR/limine" ] && LIMINE=$LIMINE_DIR/limine
+
+# With GT_STUBFS: the test's archive (stubfs's read-only part), W/ar.tar.
+archive() { # W SUBDIR/TEST ARGSFILE
+    d=$(dirname "$2"); t=$(basename "$2")
+    rm -rf "$1/ar" && mkdir -p "$1/ar"
+    for f in "$GT_SRC/$d/$t".*; do
+        [ -f "$f" ] && cp "$f" "$1/ar/"
+    done
+    # Its arguments' files, where they are that directory's.
+    sed -n 's/^a //p' "$3" | while IFS= read -r arg; do
+        case $arg in */* | -* | . | .. | "") continue ;; esac
+        [ -f "$GT_SRC/$d/$arg" ] && cp "$GT_SRC/$d/$arg" "$1/ar/"
+    done
+    find "$1/ar" -type f -exec chmod 644 {} +
+    # (No more than stubfs's table: 128 nodes, /tmp and the root among them.)
+    [ "$(find "$1/ar" -type f | wc -l)" -le 100 ] || return 1
+    (cd "$1/ar" && find . -mindepth 1 -maxdepth 1 | sed 's#^\./##' | sort > ../ar.list)
+    # shellcheck disable=SC2046
+    tar --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$1/ar" -cf "$1/ar.tar" \
+        $([ -s "$1/ar.list" ] && cat "$1/ar.list" || echo --files-from=/dev/null)
+}
 
 one() { # SLOT SUBDIR/TEST: its result line
     w=$OUT/work/$1
@@ -75,15 +121,28 @@ one() { # SLOT SUBDIR/TEST: its result line
     cp -r "$K/$b/iso" "$w/iso"
     cp "$TESTS/$2" "$w/iso/boot/glibctest.elf"
     a=$w/iso/boot/glibcargs.txt
+    # (With GT_STUBFS the ISO lists the modules already, by these names.)
+    [ -z "${GT_STUBFS:-}" ] || a=$w/iso/boot/glibcargs.elf
     printf 'a %s\n' "$(basename "$2")" > "$a"
     grep -q "^$2 linked, its own main\$" "$TESTS/link.txt" 2>/dev/null || echo "a --direct" >> "$a"
     spec=${GT_SPECS:+$GT_SPECS/$2}
     [ -n "$spec" ] && [ -f "$spec.args" ] && cat "$spec.args" >> "$a"
-    echo "    module_path: boot():/boot/glibcargs.txt" >> "$w/iso/boot/limine/limine.conf"
-    if [ -n "$spec" ] && [ -f "$spec.stdin" ]; then
-        echo "i $(wc -c < "$spec.stdin")" >> "$a"
-        cp "$spec.stdin" "$w/iso/boot/glibcstdin.txt"
-        echo "    module_path: boot():/boot/glibcstdin.txt" >> "$w/iso/boot/limine/limine.conf"
+    if [ -n "${GT_STUBFS:-}" ]; then
+        sed -i "s#^a /[^ ]*/build/$(dirname "$2")/#a /tmp/#" "$a"
+        printf 'none\n' > "$w/iso/boot/glibcstdin.elf"
+        if [ -n "$spec" ] && [ -f "$spec.stdin" ]; then
+            echo "i $(wc -c < "$spec.stdin")" >> "$a"
+            cp "$spec.stdin" "$w/iso/boot/glibcstdin.elf"
+        fi
+        archive "$w" "$2" "$a" || { echo "$2 ARCHIVE-TOO-LARGE"; return; }
+        cp "$w/ar.tar" "$w/iso/boot/fsarchive.elf"
+    else
+        echo "    module_path: boot():/boot/glibcargs.txt" >> "$w/iso/boot/limine/limine.conf"
+        if [ -n "$spec" ] && [ -f "$spec.stdin" ]; then
+            echo "i $(wc -c < "$spec.stdin")" >> "$a"
+            cp "$spec.stdin" "$w/iso/boot/glibcstdin.txt"
+            echo "    module_path: boot():/boot/glibcstdin.txt" >> "$w/iso/boot/limine/limine.conf"
+        fi
     fi
     [ "$(wc -c < "$a")" -le 4096 ] || { echo "$2 ARGS-TOO-LONG"; return; }
     # As kernel/Makefile's joist.iso.

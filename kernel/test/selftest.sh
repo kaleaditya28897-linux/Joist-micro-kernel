@@ -136,6 +136,29 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
         [ -n "${PAGERTR:-}" ] && [ -n "${HELLO:-}" ] && [ -n "${GLIBCTEST:-}" ] ||
             { echo "selftest $full: SKIPPED (PAGERTR, HELLO or GLIBCTEST unset: tools/phase6/pagertr.sh)"; return; }
         xmake="GLIBCTEST=$PAGERTR/pagertr.elf GLIBC_CONSOLE=$GLIBCTEST.console.o GLIBC_HELLO=$HELLO.helloroot.o PAGERTEST=$PAGERTR/pagertest.elf" ;;
+    # Phase 7 step 4: the stub filesystem (user/stubfs; decision 0034, the
+    # plan's design of step 4) under glibctest's "files" mode (user/
+    # glibctest/files.c). STUBFS names the directory tools/phase7/stubs.sh
+    # built (stubfs.elf, stubfs-extra.elf, fsroot.o); glibcroot built with
+    # GT_FS starts stubfs with the archive (user/Makefile's fsarchive, with
+    # its /big.bin of more than 8 MiB) and gives the program its root, with
+    # GT_FS_VICTIM a second client as well. The pool and mm's sizes are for
+    # the read of all of /big.bin in one call (the bytes and the window);
+    # the kernel's sizes the large ones ($big: 8192 objects, the root's
+    # quota 16384): the root loads three glibc programs (the program,
+    # stubfs, the second client), a frame of its own a page of each, more
+    # than the 2048 objects and the quota of 4096 it has otherwise.
+    # stubfs-extra: the stubfs with the first one's 8 other routines
+    # (STUBFS_EXTRA), "filesextra".
+    stubfs|stubfs-extra) kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=20480u"; root=glibcroot
+        mods="$gmods stubfs fsarchive"; uextra="-DGT_FS -DGT_FS_VICTIM -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=16384u -DGT_MM_TABLES=80u"
+        mmflags="-DMM_MAX_TASKS=4u -DMM_TASK_PAGES=16384u -DMM_PAGES=16384u"; ubuild=build/stubfs; tmo=1500
+        ksizes=$big
+        [ -n "${STUBFS:-}" ] && [ -n "${GLIBCTEST:-}" ] ||
+            { echo "selftest $full: SKIPPED (STUBFS or GLIBCTEST unset: tools/phase7/stubs.sh)"; return; }
+        xmake="GLIBC_MODE=files STUBS=$STUBFS"
+        [ "$n" = stubfs-extra ] && { uextra="-DGT_FS -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=16384u -DGT_MM_TABLES=80u"; ubuild=build/stubfs-extra
+            xmake="GLIBC_MODE=filesextra STUBS=$STUBFS STUBFS_ELF=stubfs-extra"; } ;;
     [0-9]*) kextra="-DJOIST_SELFTEST=$n"; root=hello ;;
     ubsan-[0-9]*) kextra="$ub -DJOIST_SELFTEST=${n#ubsan-}"; root=hello ;;
     ubsan-*) kextra="$ub"; root=${n#ubsan-} ;;
@@ -424,7 +447,7 @@ run chk-kvm-smp2-cow3 1 "cow: all ok" "root task exited with code 0"
 # slice of libc's window region (decision 0032), which vm_deallocate and
 # vm_protect refuse.
 run glibc 1 "glibc: main reached" "glibc: malloc ok" "glibc: malloc in a region ok" "glibc: nanosleep ok" "glibc: fork refused ok" \
-    "glibc: printf through the console" "glibc: a long write ok" "glibc: a long read ok" \
+    "glibc: printf through the console" "glibc: a write past 4 KiB, whole ok" "glibc: a long write ok" "glibc: a long read ok" \
     "glibc: window region held ok" "glibc: stdin at its end ok" \
     "glibc: pthread_join ok" "glibc: mutex ok" "glibc: pid ok" "glibc: robust mutex excludes ok" \
     "glibc: a thread's write ok" "glibc: all ok" "glibcroot: exit status 0, code 0" \
@@ -504,5 +527,53 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4- chk-kvm-smp2-; do
         "pagertest: pages mm has still served after the kill (a second mapping) ok" \
         "pagertest: pages it hadn't: BUS_OBJERR ok" "pagertest: all ok" \
         "pagertr: the client's exit status 0, code 0" "glibcroot: all ok" "root task exited with code 0"
+done
+# Phase 7 step 4: the stub filesystem (user/stubfs; decision 0034) and
+# glibc's file calls against it (user/glibctest/files.c): the archive's
+# files read and not written (EACCES), files and directories made, written,
+# read back, renamed and removed, the errors, a file of more than 8 MiB
+# read in one read (fd-read.c's loop), mmap private and shared with msync
+# (io_map through libpager), ENOSPC at the pool's 4 MiB, the six routines
+# the owner added to the design's list (statfs, fsync, futimens,
+# file_check_access, FIONREAD, tmpfile), the routines stubfs doesn't serve
+# refused, and a second client destroyed in the
+# middle of its requests while the first is served. 1, 2 and 4 CPUs,
+# emulated and under KVM. Skipped where STUBFS (tools/phase7/stubs.sh's
+# output directory) or GLIBCTEST is unset.
+for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
+    run ${cpus}stubfs 1 "glibcroot: stubfs started, its root directory given (no process port)" \
+        "files: process: no process port; the pid is the bootstrap port's ok" \
+        "files: victim: both clients served, turn and turn about ok" \
+        "glibcroot: the second client destroyed at the program's asking, inside a request (its Call received, not yet answered)" \
+        "files: victim: destroyed inside a request (its Call received, not yet answered) ok" \
+        "files: victim: stubfs serves on (a read, a file made, written, read, removed) ok" \
+        "files: archive: EACCES for an open to write, truncate or append to one of its files ok" \
+        "files: writable: 50 000 bytes in one write, the whole count ok" \
+        "files: directories: readdir moves the atime, but not with O_NOATIME ok" \
+        "files: directories: files and a directory made in it, all read back ok" \
+        "files: directories: rename, and onto another file ok" \
+        "files: errors: ENOTEMPTY ok" "files: errors: .. never leaves the root ok" \
+        "files: mmap: the archive's file private: every byte, zeros after its end in the last page ok" \
+        "files: mmap: written through the shared mapping and msync'ed: read sees it (pager_write_page), the size unchanged ok" \
+        "files: added: statfs (file_statfs): the pool but the one page in use ok" \
+        "files: added: fsync and fdatasync (file_sync), futimens (file_utimens) ok" \
+        "files: added: file_check_access: the mode bits, and the read-only part not writable ok" \
+        "files: added: FIONREAD (io_readable): what is left from the file pointer; EBADF on an open not for reading ok" \
+        "files: added: tmpfile (dir_mkfile): a file with no name ok" \
+        "files: unserved: the first stubfs's eight other routines, each MIG_BAD_ID ok" \
+        "files: pool: writes until ENOSPC, every page of the 4 MiB pool used ok" \
+        "files: opens: at once until ENFILE, the last one still served ok" \
+        "files: big: more than 8 MiB in one read, the whole file (fd-read.c's loop) ok" \
+        "files: all ok" "glibcroot: exit status 0, code 0" "glibcroot: all ok" "root task exited with code 0"
+done
+# The same against the stubfs built with STUBFS_EXTRA (the first stubfs's
+# 8 other routines served too): "filesextra".
+for cpus in "" kvm-smp2-; do
+    run ${cpus}stubfs-extra 1 "files: extra: dir_link (the file's port an argument), and the file lives on under its other name ok" \
+        "files: extra: syncfs (file_syncfs), FIONBIO (io_set_some_openmodes, io_clear_some_openmodes) ok" \
+        "files: extra: io_restrict_auth (the same file), io_server_version ok" \
+        "files: added: statfs (file_statfs): the pool but the one page in use ok" \
+        "files: added: tmpfile (dir_mkfile): a file with no name ok" \
+        "files: all ok" "glibcroot: exit status 0, code 0" "glibcroot: all ok" "root task exited with code 0"
 done
 exit $fail

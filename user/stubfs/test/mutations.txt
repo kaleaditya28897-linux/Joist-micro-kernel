@@ -1,0 +1,296 @@
+# Injected bugs in ../fstree.c that the host test must catch (make mutate).
+# Each block: '== name FILE' (FILE relative to user/stubfs/), then '-- find'
+# and the text (found exactly once), then '-- replace' and its replacement.
+# The first three are the design's (docs/phase7-plan.md, step 4, item 7):
+# a write served on the read-only part, and ".." let out of the root (the
+# third, fd-read.c not looping, lives in glibc: a selftest of the mutant,
+# tools/phase7/mutants.sh).
+
+== ro-write-served fstree.c
+-- find
+    if (n->ro) {
+        return EACCES; /* the read-only part (the design's item 4) */
+    }
+    if (cnt == 0) {
+-- replace
+    if (cnt == 0) {
+
+== ro-open-for-writing fstree.c
+-- find
+    if (n->ro && (flags & (FS_WRITE | FS_TRUNC))) {
+-- replace
+    if (0) {
+
+== dotdot-out-of-the-root fstree.c
+-- find
+            at = at == FS_ROOT ? FS_ROOT : nodes[at].parent;
+-- replace
+            at = nodes[at].parent;
+
+== dotdot-of-a-removed-directory fstree.c
+-- find
+            if (at != FS_ROOT && nodes[at].nlink == 0) {
+                return ENOENT;
+            }
+-- replace
+
+== ro-truncated fstree.c
+-- find
+    if (n->ro) {
+        return EACCES;
+    }
+    int err = node_resize(n, size);
+-- replace
+    int err = node_resize(n, size);
+
+== ro-unlinked fstree.c
+-- find
+        return EPERM; /* POSIX's unlink of a directory */
+    }
+    if (nodes[nm->node].ro) {
+        return EACCES;
+    }
+-- replace
+        return EPERM; /* POSIX's unlink of a directory */
+    }
+
+== ro-renamed fstree.c
+-- find
+    uint32_t node = src->node;
+    if (nodes[node].ro) {
+        return EACCES;
+    }
+-- replace
+    uint32_t node = src->node;
+
+== ro-renamed-over fstree.c
+-- find
+        if (t->ro) {
+            return EACCES;
+        }
+-- replace
+
+== ro-linked-over fstree.c
+-- find
+        if (nodes[old->node].ro) {
+            return EACCES;
+        }
+-- replace
+
+== ro-chmod fstree.c
+-- find
+    if (n->ro) {
+        return EACCES;
+    }
+    n->mode = (n->mode & S_IFMT) | (mode & 07777);
+-- replace
+    n->mode = (n->mode & S_IFMT) | (mode & 07777);
+
+== ro-directory-removed fstree.c
+-- find
+    if (nodes[nm->node].ro) {
+        return EACCES;
+    }
+    name_remove(nm);
+    return 0;
+}
+
+int fs_unlink
+-- replace
+    name_remove(nm);
+    return 0;
+}
+
+int fs_unlink
+
+== archive-no-checksum fstree.c
+-- find
+        if (octal(h + 148, 8, &want) != 0 || want != sum) {
+-- replace
+        if (0) {
+
+== archive-no-magic fstree.c
+-- find
+        if (memcmp(h + 257, "ustar", 5) != 0) {
+-- replace
+        if (0) {
+
+== archive-ends-inside fstree.c
+-- find
+        if (size > len || at + size > len) {
+-- replace
+        if (0) {
+
+== archive-no-end-needed fstree.c
+-- find
+        if (at + 512u > len) {
+            (void)snprintf(why, whylen, "no end: the archive stops at %zu without a block of zeros", at);
+            return -1;
+        }
+-- replace
+        if (at + 512u > len) {
+            break;
+        }
+
+== archive-links-taken fstree.c
+-- find
+        if (type != '0' && type != '\0' && type != '5') {
+-- replace
+        if (0) {
+
+== archive-dotdot fstree.c
+-- find
+        if (e - p == 2 && p[0] == '.' && p[1] == '.') {
+            return EXDEV; /* said as "leaves the root" */
+        }
+-- replace
+
+== archive-loose-octal fstree.c
+-- find
+    for (; i < n; i++) {
+        if (s[i] != ' ' && s[i] != '\0') {
+            return -1;
+        }
+    }
+-- replace
+
+== archive-copied-writable fstree.c
+-- find
+            nodes[n].ro = 1;
+            if (!isdir) {
+-- replace
+            nodes[n].ro = isdir;
+            if (!isdir) {
+
+== archive-twice fstree.c
+-- find
+            if (final && !dir) {
+                return EEXIST;
+            }
+-- replace
+
+== pool-no-limit fstree.c
+-- find
+        if (pages > n->pages && fs_pool_used + (pages - n->pages) > STUBFS_POOL_PAGES) {
+            return ENOSPC;
+        }
+-- replace
+
+== pool-not-given-back fstree.c
+-- find
+        free(n->data);
+        fs_pool_used -= n->pages;
+-- replace
+        free(n->data);
+
+== pool-miscounted fstree.c
+-- find
+        fs_pool_used = fs_pool_used - n->pages + pages;
+-- replace
+        fs_pool_used = fs_pool_used + pages;
+
+== grown-not-zeroed fstree.c
+-- find
+    if (size > n->size) {
+        memset(n->data + n->size, 0, size - n->size);
+    }
+-- replace
+
+== gen-not-bumped fstree.c
+-- find
+            n->gen = next_gen++;
+-- replace
+            n->gen = next_gen;
+
+== freed-while-held fstree.c
+-- find
+    if (i == FS_ROOT || !n->used || n->nlink != 0 || n->holds != 0) {
+-- replace
+    if (i == FS_ROOT || !n->used || n->nlink != 0) {
+
+== leaves-not-said fstree.c
+-- find
+    if (fs_node_leaves != NULL) {
+        fs_node_leaves(i);
+    }
+-- replace
+
+== rename-into-itself fstree.c
+-- find
+    if (isdir && below(to, node)) {
+-- replace
+    if (0) {
+
+== rmdir-not-empty fstree.c
+-- find
+    if (!fs_dir_empty(nm->node)) {
+        return ENOTEMPTY;
+    }
+    if (nodes[nm->node].ro) {
+-- replace
+    if (nodes[nm->node].ro) {
+
+== excl-ignored fstree.c
+-- find
+    } else if ((flags & FS_CREAT) && (flags & FS_EXCL)) {
+        return EEXIST;
+    }
+-- replace
+    }
+
+== mode-bits-ignored fstree.c
+-- find
+        if (((flags & FS_READ) && !(n->mode & S_IRUSR)) || ((flags & FS_WRITE) && !(n->mode & S_IWUSR)) ||
+-- replace
+        if (0 && ((flags & FS_READ) && !(n->mode & S_IRUSR)) || ((flags & FS_WRITE) && !(n->mode & S_IWUSR)) ||
+
+== file-as-directory fstree.c
+-- find
+        if (!S_ISDIR(nodes[at].mode)) {
+            return ENOTDIR;
+        }
+        if (len == 1 && p[0] == '.') {
+-- replace
+        if (len == 1 && p[0] == '.') {
+
+== trailing-slash-ignored fstree.c
+-- find
+    if ((must_dir || (flags & FS_DIRECTORY)) && !S_ISDIR(n->mode)) {
+-- replace
+    if ((flags & FS_DIRECTORY) && !S_ISDIR(n->mode)) {
+
+== name-too-long-cut fstree.c
+-- find
+    if (len > STUBFS_NAME_MAX) {
+        return ENAMETOOLONG;
+    }
+    for (uint32_t i = 0; i < STUBFS_NAMES; i++) {
+-- replace
+    if (len > STUBFS_NAME_MAX) {
+        len = STUBFS_NAME_MAX;
+    }
+    for (uint32_t i = 0; i < STUBFS_NAMES; i++) {
+
+== directory-parent-not-moved fstree.c
+-- find
+                nodes[node].parent = dir;
+-- replace
+
+== create-in-removed-directory fstree.c
+-- find
+        if (nodes[dir].nlink == 0) {
+            return ENOENT; /* a directory removed since it was opened */
+        }
+-- replace
+
+== trunc-ignored fstree.c
+-- find
+    if ((flags & FS_TRUNC) && S_ISREG(n->mode) && n->size != 0) {
+-- replace
+    if (0) {
+
+== readdir-dotdot-above-root fstree.c
+-- find
+        *node = dir == FS_ROOT || nodes[dir].nlink == 0 ? dir : nodes[dir].parent;
+-- replace
+        *node = nodes[dir].nlink == 0 ? dir : nodes[dir].parent;

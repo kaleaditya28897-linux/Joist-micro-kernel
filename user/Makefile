@@ -102,7 +102,57 @@ GLIBC_CONSOLE ?= $(if $(GLIBCTEST),$(wildcard $(GLIBCTEST).console.o))
 # rootfs.defs' server and the fsys and io user stubs, built with glibc's
 # headers by ../tools/phase5/hello.sh beside hello's ELF.
 GLIBC_HELLO ?= $(if $(GLIBCTEST),$(wildcard $(GLIBCTEST).helloroot.o))
-$(eval $(call libprog,glibcroot,$(BUILD)/elf.o $(GLIBC_CONSOLE) $(GLIBC_HELLO)))
+# With GT_FS (Phase 7 step 4), the root's side of the stub servers:
+# stubreg.defs' server, built with glibc's headers by
+# ../tools/phase7/stubs.sh into STUBS, the directory with the stubs' ELFs.
+STUBS ?=
+GLIBC_FS ?= $(if $(STUBS),$(wildcard $(STUBS)/fsroot.o))
+$(eval $(call libprog,glibcroot,$(BUILD)/elf.o $(GLIBC_CONSOLE) $(GLIBC_HELLO) $(GLIBC_FS)))
+
+# Phase 7 step 4: the stub servers (user/stubfs, user/procstub; decision
+# 0034), glibc programs built outside by ../tools/phase7/stubs.sh into the
+# directory STUBS names, copied here as modules; and stubfs's archive, its
+# read-only files (fsarchive.elf: a ustar archive, not an ELF, named so for
+# the ISO's rule), the same bytes at every build: what glibctest's "files"
+# mode expects to find (user/glibctest/files.c).
+# STUBFS_ELF: which stubfs (stubfs: its 23 routines, item 4's list with
+# the six the owner added; stubfs-extra: with the first stubfs's 8 others,
+# STUBFS_EXTRA).
+STUBFS_ELF ?= stubfs
+$(BUILD)/stubfs.elf: $(STUBS)/$(STUBFS_ELF).elf
+	@[ -n "$(STUBS)" ] || { echo "STUBS: the directory tools/phase7/stubs.sh built"; exit 1; }
+	@mkdir -p $(@D)
+	cp $< $@
+$(BUILD)/procstub.elf: $(STUBS)/procstub.elf
+	@mkdir -p $(@D)
+	cp $< $@
+# /big.bin: more than a window carries (JOIST_MIG_WINDOW_MAX, 8 MiB), for
+# the read in one call that fd-read.c must loop for. FSARCHIVE names
+# another archive to use instead (tools/phase5/glibc-tests-run.sh: a
+# test's files).
+FSARCHIVE_BIG_BYTES ?= 8400953
+FSARCHIVE ?=
+ifneq ($(FSARCHIVE),)
+$(BUILD)/fsarchive.elf: $(FSARCHIVE)
+	@mkdir -p $(@D)
+	cp $< $@
+else
+$(BUILD)/fsarchive.elf:
+	@mkdir -p $(@D)
+	rm -rf $(BUILD)/fsarchive && mkdir -p $(BUILD)/fsarchive/etc $(BUILD)/fsarchive/data/sub
+	printf 'Hello from the archive.\n' > $(BUILD)/fsarchive/hello.txt
+	printf 'joist\n' > $(BUILD)/fsarchive/etc/hostname
+	printf 'one\ntwo\nthree\n' > $(BUILD)/fsarchive/data/sub/lines.txt
+	python3 -c 'import sys; n = int(sys.argv[1]); sys.stdout.buffer.write(bytes((i * 2654435761 & 0xffffffff) >> 24 for i in range(n)))' \
+	    300000 > $(BUILD)/fsarchive/data/pattern.bin
+	python3 -c 'import sys; n = int(sys.argv[1]); sys.stdout.buffer.write(bytes((i * 2654435761 & 0xffffffff) >> 24 for i in range(n)))' \
+	    $(FSARCHIVE_BIG_BYTES) > $(BUILD)/fsarchive/big.bin
+	chmod 644 $(BUILD)/fsarchive/hello.txt $(BUILD)/fsarchive/etc/hostname $(BUILD)/fsarchive/big.bin \
+	    $(BUILD)/fsarchive/data/sub/lines.txt $(BUILD)/fsarchive/data/pattern.bin
+	chmod 755 $(BUILD)/fsarchive/etc $(BUILD)/fsarchive/data $(BUILD)/fsarchive/data/sub
+	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+	    -C $(BUILD)/fsarchive -cf $@ big.bin data etc hello.txt
+endif
 
 # glibctest, the first glibc program (Phase 5 step 7): built outside, with
 # the cross-built glibc (../tools/phase5/glibc-test.sh); GLIBCTEST names
