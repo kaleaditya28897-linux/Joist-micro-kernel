@@ -904,3 +904,104 @@ Hurd file of glibc changed.
 - **For step 5:** `procstub` is in the tree as the start left it (8
   routines; `glibcroot`'s `GT_PROC` starts it); the signal thread needs
   its stack non-executable; `hurdmsg.c`'s `AUTHCHECK` compares names (Q1).
+
+### Step 4, part 2: the design of one name per port (2026-12-10, accepted)
+
+Accepted by the owner, 2026-12-10, as written, with item 7 written down
+only (no change to libports' badges); built by a P53 hand-off.
+
+Step 4's Q1, accepted by the owner 2026-12-09 as its own step, before
+step 5: on Joist, two send rights to one port that arrive separately get
+two names, so Hurd code that compares ports by name breaks. glibc's
+`getcwd` (identity ports), `hurdmsg.c`'s `AUTHCHECK` (step 5's `msg_*`
+on a program's own message port), and libports' `ports_lookup_port`
+for its own port given as an argument (`dir_rename`, worked round inside
+`stubfs`) are the three met so far. Mach gives a task one name per port;
+this step does the same, in glibc's name table (`joist-names.c`) alone.
+When `joist-names.h` was written the kernel couldn't say whether two
+capabilities name one object; since 0033, `cap_read` can: an
+endpoint's identity (its object's index and generation), the same for
+every capability to one endpoint and never reused while the object
+lasts. A port on Joist is a badge on an endpoint (0005), so **(identity,
+badge)** is a port's key.
+
+**1. A right that arrives takes the name the task has for its port.**
+When a message lands a capability (`__jn_arrived`, under the ports
+lock), the table reads it (`cap_read`: type, rights, badge, identity)
+and looks its key up:
+- a **send right** the task already names: one more user reference on
+  that name, the landed slot deleted (Mach's urefs);
+- one of the task's **own receive rights** (its key: the set's or its own
+  endpoint, and its badge): the receive right's name gains a send
+  reference, as Mach's does; the capability goes into its slot if it had
+  none, otherwise the landed slot is deleted;
+- a **fixed or pinned name** (start-up ports, libc's own): that name, the
+  landed slot deleted (fixed names count no references, as now);
+- **nothing**, or not an endpoint (identity 0: a task, thread, frame or
+  region), or the name's references at their maximum: a new name, as now.
+
+The message then carries the name found, so MIG's stubs and the code
+above them see Mach's names.
+
+**2. The stronger right is kept.** Two capabilities to one port may
+differ in GRANT. If the one arriving has a right the kept name's lacks,
+the kept slot takes the arriving capability (deleted, then derived into
+from the landed slot); never the other way. A name has the most any of
+its rights gave.
+
+**3. The table keeps a key per name.** Each entry gains the identity (8
+bytes; a send right's badge goes in the existing field), and an index
+from key to name: open addressing, twice the names' count, 4-byte names.
+The table grows from 192 KiB to 320 KiB of bss, touched only as names
+are used. A key enters the index when a name becomes a send right (or a
+receive right gets its badge) and leaves it on every way a name stops
+being one: the last reference gone, `destroy`, `MOVE_SEND` out, a
+receive right destroyed. The fixed names are read once at start-up
+(`cap_read` of each) and entered.
+
+**4. `mach_port_insert_right` keeps the rule.** A `COPY_SEND` or
+`MOVE_SEND` to a name other than the one the task has for that port is
+`KERN_RIGHT_EXISTS` (21), as on Mach. A copy into its own name is one
+more reference, as now.
+
+**5. What it costs.** One `cap_read` (a system call) and a hash look-up
+per right received, under the ports lock. Measured: a Call bringing back
+one right, before and after; `open` + `close` on `stubfs` (step 4's
+figure, 3.9 µs).
+
+**6. What it fixes, and what goes.** `getcwd`; `AUTHCHECK`, for step 5;
+libports' own lookup. `stubfs`'s work-round (`stubfs_begin`'s `cap_read`
+and `arg_name`) is removed: `ports_lookup_port` finds the port by its
+name again, and the server deallocates its argument as the Hurd's do.
+`joist-names.h`'s list of where Joist differs from Mach loses its first
+item and says why.
+
+**7. What stays different, written down in `joist-names.h`.** A badge
+used again on one endpoint is the same key: a right to a port destroyed
+and a right to a new port with the old one's badge (libports' payload, a
+pointer, may be reused) share a name. The kernel already delivers both to
+the same place, so a task can't tell them apart with or without this
+step. A send right whose port dies still stays a send right.
+
+**8. Tests.**
+- *Host* (`model/test/test_names.c`, the table on the model's kernel):
+  each case of item 1 and item 2, references counted, the index after
+  every way a name ends, the fallbacks (identity 0, references at their
+  maximum), `KERN_RIGHT_EXISTS`; a seeded random run checking after every
+  operation that no two live names share a key and the index holds
+  exactly the live keys.
+- *Mutations:* the merge skipped; the badge left out of the key; the
+  identity left out; the index not cleared on deallocate; the weaker
+  right kept; the reference maximum not checked.
+- *On Joist:* glibctest: a right sent to oneself twice is one name with
+  two references; a receive right's own port arriving gets its name;
+  `getcwd` at the root, in a directory, after `chdir`; `stubfs`'s
+  `dir_rename` test with the work-round gone; libports' test seeds 1-7 on
+  1, 2 and 4 CPUs; `kernel check`; glibc's `io/`, `dirent/` and
+  `stdio-common/` tests under `stubfs` (`io/tst-getcwd` expected to pass;
+  every other change explained).
+- No kernel, `mm` or decision change, so no model, CBMC or kernel
+  mutation runs beyond `make -C model check`, which builds the table's
+  tests.
+
+Built by a P53 hand-off; then step 5, on its commit.
