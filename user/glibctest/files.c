@@ -50,12 +50,27 @@
  * 14. no process server (the design's item 1): no proc port, the pid the
  *     bootstrap port's. "filesproc" (step 5's, with GT_PROC's procstub)
  *     checks the process server's answers instead.
+ * 15. one name per port (Phase 7 step 4, part 2; glibc's joist-names.c):
+ *     a send right sent to oneself twice is its own name, two references
+ *     more; a receive right's own port arriving gets the receive right's
+ *     name; a thread's server port sent to it, too; mach_port_insert_right
+ *     to another name KERN_RIGHT_EXISTS; getcwd at the root, in a
+ *     directory, after chdir, and at the root with a size too small for
+ *     "/" (ERANGE: sysdeps/joist/getcwd.c); many failing getcwd (NULL, n)
+ *     off the root (n too small: ERANGE) leave the port names, their
+ *     references and the heap as they were (the same file's two leaks
+ *     mended); dir_rename into another directory and into
+ *     the root (the server finds its own port by its name, as libports
+ *     does on Mach).
  *
  * "glibctest filesvictim" is the second client: it reads and writes
  * stubfs's files in a loop until it is destroyed. "glibctest filesbench"
  * measures (step 4's figures): open and close, a 4 KiB read and write,
  * stat, a 1 MiB read, mmap and the first touch of a page of a stubfs
- * file. */
+ * file; and (step 4, part 2's) a Call bringing back one right: to a
+ * thread of the program's own, a right to a port the program names
+ * already, and to stubfs, io_duplicate's new right; a Call with none, for
+ * the difference. */
 #define _GNU_SOURCE 1 /* O_READ, O_WRITE */
 #include <dirent.h>
 #include <errno.h>
@@ -65,6 +80,8 @@
 #include <hurd/msg.h>
 #include <hurd/process.h>
 #include <mach.h>
+#include <malloc.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -85,6 +102,9 @@
 
 int files_mode(const char *mode);
 extern int __joist_mig_call(uint32_t port, struct joist_mig_msg *m);
+extern int __joist_mig_receive(mach_port_t name, struct joist_mig_msg *in, uint64_t timeout);
+extern int __joist_mig_reply_receive(struct joist_mig_msg *out, mach_port_t name, struct joist_mig_msg *in,
+                                     uint64_t timeout);
 #define GT_BOOT_KILL 0x4a4f0011u /* glibcroot's: the second client destroyed */
 #define POOL_BYTES (4u * 1024u * 1024u) /* stubfs's STUBFS_POOL_PAGES */
 extern char **environ;
@@ -175,15 +195,14 @@ static void archive(void)
     char cwd[64];
     check(in_sub && n == 14 && memcmp(buf, "one\ntwo\nthree\n", 14) == 0 && up >= 0, "archive: chdir, names from there");
     /* getcwd: glibc's (sysdeps/mach/hurd/getcwd.c) walks up by io_identity
-     * and tells the root by comparing port names, which on Joist differ
-     * for two rights to one port that arrived separately (joist-names.h):
-     * it never finds the root. Reported, not checked (findings.md, a
-     * question for the owner). */
+     * and tells the root by comparing port names: one name per port
+     * (step 4, part 2) is what makes it work. */
     char *got = getcwd(cwd, sizeof cwd);
     char gline[160];
-    (void)snprintf(gline, sizeof gline, "files: (getcwd in /data/sub: %s, errno %d; ENOENT is %d)\n", got != NULL ? got : "NULL",
-                   got != NULL ? 0 : errno, ENOENT);
+    (void)snprintf(gline, sizeof gline, "files: (getcwd in /data/sub: %s, errno %d)\n", got != NULL ? got : "NULL",
+                   got != NULL ? 0 : errno);
     gt_say(gline);
+    check(got != NULL && strcmp(got, "/data/sub") == 0, "archive: getcwd in one of its directories");
     (void)close(fd);
     (void)close(up);
     check(chdir("/") == 0 && stat("lines.txt", &st) == -1 && errno == ENOENT, "archive: chdir back");
@@ -594,7 +613,8 @@ static void opens(void)
 
 /* Joist's cap_read (call 24, docs/abi.md): what the kernel says of the
  * capability a port name is: for an endpoint's, the endpoint's identity
- * (0033) and the badge. Two names are one port exactly when both agree. */
+ * (0033) and the badge. Two capabilities are one port exactly when both
+ * agree: the kernel's word, beside the names' own. */
 static int cap_ident(mach_port_t name, uint64_t *ident, uint64_t *badge)
 {
     register uint64_t r10 __asm__("r10") = 0;
@@ -616,9 +636,9 @@ static int same_port(mach_port_t a, mach_port_t b)
     return cap_ident(a, &ia, &ba) && cap_ident(b, &ib, &bb) && ia == ib && ba == bb;
 }
 
-/* io_identity: which file an open is of. On Mach two rights to one port
- * have one name; on Joist each arrives under its own (joist-names.h), so
- * "the same port" is asked of the kernel (cap_read). */
+/* io_identity: which file an open is of. Two rights to one port have one
+ * name, on Mach and on Joist since step 4, part 2 (joist-names.c); the
+ * kernel (cap_read) says the same. */
 static void identity(void)
 {
     struct stat st;
@@ -634,15 +654,20 @@ static void identity(void)
     if (e1 || e2 || e3 || e4) {
         note("io_identity", (long)e1, (long)e3);
     }
-    check(!e1 && !e2 && MACH_PORT_VALID(ia) && MACH_PORT_VALID(ib) && same_port(ia, ib) && na == nb && fstat(a, &st) == 0 &&
-              st.st_ino == na,
-          "identity: two opens of a file have one identity port (the kernel's word) and number (st_ino)");
-    check(!e3 && !e4 && MACH_PORT_VALID(ic) && !same_port(ic, ia) && nc != na && !same_port(id, ia) && !same_port(id, ic) &&
-              MACH_PORT_VALID(fa) && same_port(fa, fb) && same_port(fa, fc) && same_port(fa, fd) && !same_port(fa, ia) &&
-              !same_port(ia, pa) && !same_port(pa, pb),
-          "identity: another file's is another; the filesystem's is one; neither is an open's port");
-    char iline[120];
-    (void)snprintf(iline, sizeof iline, "files: (the one identity port's two names here: %u and %u)\n", (unsigned)ia, (unsigned)ib);
+    mach_port_urefs_t irefs = 0, frefs = 0;
+    (void)mach_port_get_refs(mach_task_self(), ia, MACH_PORT_RIGHT_SEND, &irefs);
+    (void)mach_port_get_refs(mach_task_self(), fa, MACH_PORT_RIGHT_SEND, &frefs);
+    check(!e1 && !e2 && MACH_PORT_VALID(ia) && ia == ib && same_port(ia, ib) && irefs == 2u && na == nb &&
+              fstat(a, &st) == 0 && st.st_ino == na,
+          "identity: two opens of a file have one identity port, one name with two references, and number (st_ino)");
+    check(!e3 && !e4 && MACH_PORT_VALID(ic) && ic != ia && !same_port(ic, ia) && nc != na && id != ia && id != ic &&
+              !same_port(id, ia) && !same_port(id, ic) && MACH_PORT_VALID(fa) && fa == fb && fa == fc && fa == fd &&
+              frefs == 4u && same_port(fa, fd) && fa != ia && !same_port(fa, ia) && ia != pa && pa != pb &&
+              !same_port(pa, pb),
+          "identity: another file's is another; the filesystem's is one name; neither is an open's port");
+    char iline[160];
+    (void)snprintf(iline, sizeof iline, "files: (the one identity port: names %u and %u, %u references; the filesystem's: %u, %u)\n",
+                   (unsigned)ia, (unsigned)ib, (unsigned)irefs, (unsigned)fa, (unsigned)frefs);
     gt_say(iline);
     mach_port_t all[] = {ia, ib, ic, id, fa, fb, fc, fd, pa, pb, pc, pd};
     for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) {
@@ -654,6 +679,281 @@ static void identity(void)
     (void)close(b);
     (void)close(c);
     (void)close(d);
+}
+
+/* 15. One name per port (step 4, part 2). A server thread of the
+ * program's own, on a port of its own: it records what a request brought
+ * (its name, type and send references there and then, the right kept), or
+ * answers with a copy of a send right the program has, or with nothing. */
+#define NM_RECORD 1u
+#define NM_GIVE   2u
+#define NM_NONE   3u
+static mach_port_t nm_port;
+static volatile struct {
+    uint32_t ncaps;
+    mach_port_t cap;
+    mach_port_type_t type;
+    mach_port_urefs_t refs;
+} nm_rec;
+
+static void *nm_server(void *arg)
+{
+    (void)arg;
+    static uint64_t inbuf[JOIST_MIG_BUF_WORDS], outbuf[4];
+    struct joist_mig_msg in, out;
+    memset(&in, 0, sizeof in);
+    memset(&out, 0, sizeof out);
+    in.buf = inbuf;
+    out.buf = outbuf;
+    int answer = 0;
+    for (;;) {
+        int e = answer ? __joist_mig_reply_receive(&out, nm_port, &in, UINT64_MAX) : __joist_mig_receive(nm_port, &in, UINT64_MAX);
+        answer = e == 0;
+        if (e != 0) {
+            continue;
+        }
+        memset(&out, 0, sizeof out);
+        out.buf = outbuf;
+        if ((uint32_t)in.r[0] == NM_RECORD) {
+            mach_port_type_t type = 0;
+            mach_port_urefs_t refs = 0;
+            if (in.ncaps > 0) {
+                (void)mach_port_type(mach_task_self(), in.cap[0], &type);
+                (void)mach_port_get_refs(mach_task_self(), in.cap[0], MACH_PORT_RIGHT_SEND, &refs);
+            }
+            nm_rec.ncaps = in.ncaps;
+            nm_rec.cap = in.ncaps > 0 ? in.cap[0] : MACH_PORT_NULL;
+            nm_rec.type = type;
+            nm_rec.refs = refs;
+        } else if ((uint32_t)in.r[0] == NM_GIVE) {
+            out.ncaps = 1;
+            out.cap[0] = (uint32_t)in.r[1];
+            out.disp[0] = MACH_MSG_TYPE_COPY_SEND;
+        }
+    }
+    return NULL;
+}
+
+/* The server started (once): 0, or -1. */
+static int nm_start(void)
+{
+    if (nm_port != MACH_PORT_NULL) {
+        return 0;
+    }
+    mach_port_t p = MACH_PORT_NULL;
+    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &p) != 0 ||
+        mach_port_insert_right(mach_task_self(), p, p, MACH_MSG_TYPE_MAKE_SEND) != 0) {
+        return -1;
+    }
+    nm_port = p;
+    pthread_t th;
+    return pthread_create(&th, NULL, nm_server, NULL) == 0 ? 0 : -1;
+}
+
+/* A Call to the server: WHAT, ARG, and RIGHT (if not null) with DISP; the
+ * right its answer brought in *BACK (if not NULL). 0, or the Mach error. */
+static int nm_call(uint32_t what, uint64_t arg, mach_port_t right, int disp, mach_port_t *back)
+{
+    static uint64_t words[JOIST_MIG_BUF_WORDS];
+    struct joist_mig_msg m;
+    memset(&m, 0, sizeof m);
+    m.r[0] = what;
+    m.r[1] = arg;
+    m.buf = words;
+    if (right != MACH_PORT_NULL) {
+        m.ncaps = 1;
+        m.cap[0] = right;
+        m.disp[0] = (uint8_t)disp;
+    }
+    int e = __joist_mig_call(nm_port, &m);
+    if (back != NULL) {
+        *back = e == 0 && m.ncaps > 0 ? m.cap[0] : MACH_PORT_NULL;
+    }
+    return e;
+}
+
+/* The task's port names: how many there are, and their user references
+ * (send and dead-name) in all. Every name the table can hold is asked for
+ * (joist-names.h's JN_NAMES; mach_port_type and mach_port_get_refs are
+ * the table's own, no call to the kernel). */
+static void port_census(unsigned *count, unsigned long *refs)
+{
+    mach_port_t task = mach_task_self();
+    *count = 0;
+    *refs = 0;
+    for (mach_port_t n = 1; n < 64u * 128u; n++) {
+        mach_port_type_t type = 0;
+        if (mach_port_type(task, n, &type) != KERN_SUCCESS) {
+            continue;
+        }
+        mach_port_urefs_t r = 0;
+        ++*count;
+        if (mach_port_get_refs(task, n, MACH_PORT_RIGHT_SEND, &r) == KERN_SUCCESS) {
+            *refs += r;
+        }
+        r = 0;
+        if (mach_port_get_refs(task, n, MACH_PORT_RIGHT_DEAD_NAME, &r) == KERN_SUCCESS) {
+            *refs += r;
+        }
+    }
+}
+
+static void names(void)
+{
+    mach_port_t task = mach_task_self();
+    char line[200];
+    int started = nm_start() == 0;
+    check(started, "names: a server thread of the program's own, on a port of its own");
+    if (!started) {
+        return;
+    }
+    /* A send right (to an open of stubfs's) sent to oneself, twice. */
+    int fd = open("/hello.txt", O_RDONLY);
+    file_t s = fd >= 0 ? getdport(fd) : MACH_PORT_NULL;
+    mach_port_urefs_t r0 = 0, r1 = 0;
+    (void)mach_port_get_refs(task, s, MACH_PORT_RIGHT_SEND, &r0);
+    int e1 = nm_call(NM_RECORD, 0, s, MACH_MSG_TYPE_COPY_SEND, NULL);
+    mach_port_t c1 = nm_rec.cap;
+    int e2 = nm_call(NM_RECORD, 0, s, MACH_MSG_TYPE_COPY_SEND, NULL);
+    mach_port_t c2 = nm_rec.cap;
+    (void)mach_port_get_refs(task, s, MACH_PORT_RIGHT_SEND, &r1);
+    (void)snprintf(line, sizeof line, "files: (names: a send right %u sent to itself twice: arrived as %u and %u; references %u, then %u)\n",
+                   (unsigned)s, (unsigned)c1, (unsigned)c2, (unsigned)r0, (unsigned)r1);
+    gt_say(line);
+    check(MACH_PORT_VALID(s) && e1 == 0 && e2 == 0 && c1 == s && c2 == s && r1 == r0 + 2u,
+          "names: a send right sent to oneself twice is one name with two references more");
+    if (r1 == r0 + 2u) {
+        (void)mach_port_mod_refs(task, s, MACH_PORT_RIGHT_SEND, -2);
+    }
+    (void)mach_port_deallocate(task, s);
+    (void)close(fd);
+    /* A receive right's own port (MAKE_SEND: it has no send right), twice. */
+    mach_port_t r = MACH_PORT_NULL;
+    mach_port_type_t type = 0, t1 = 0;
+    mach_port_urefs_t refs = 0, f1 = 0;
+    (void)mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &r);
+    e1 = nm_call(NM_RECORD, 0, r, MACH_MSG_TYPE_MAKE_SEND, NULL);
+    c1 = nm_rec.cap;
+    t1 = nm_rec.type;
+    f1 = nm_rec.refs;
+    e2 = nm_call(NM_RECORD, 0, r, MACH_MSG_TYPE_MAKE_SEND, NULL);
+    c2 = nm_rec.cap;
+    (void)mach_port_type(task, r, &type);
+    (void)mach_port_get_refs(task, r, MACH_PORT_RIGHT_SEND, &refs);
+    (void)snprintf(line, sizeof line, "files: (names: a receive right %u's port sent to itself twice: arrived as %u and %u; %u, then %u references)\n",
+                   (unsigned)r, (unsigned)c1, (unsigned)c2, (unsigned)f1, (unsigned)refs);
+    gt_say(line);
+    check(MACH_PORT_VALID(r) && e1 == 0 && e2 == 0 && c1 == r && c2 == r && f1 == 1u && refs == 2u &&
+              t1 == (MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_RECEIVE) && type == (MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_RECEIVE),
+          "names: a receive right's own port arriving gets the receive right's name, a send reference each time");
+    (void)mach_port_destroy(task, r);
+    /* The server's own port, sent to it. */
+    (void)mach_port_get_refs(task, nm_port, MACH_PORT_RIGHT_SEND, &r0);
+    e1 = nm_call(NM_RECORD, 0, nm_port, MACH_MSG_TYPE_MAKE_SEND, NULL);
+    c1 = nm_rec.cap;
+    (void)mach_port_get_refs(task, nm_port, MACH_PORT_RIGHT_SEND, &r1);
+    check(e1 == 0 && c1 == nm_port && r1 == r0 + 1u, "names: a server's own port in its request: its receive right's name");
+    if (r1 == r0 + 1u) {
+        (void)mach_port_deallocate(task, nm_port);
+    }
+    /* mach_port_insert_right to a name other than the port's. */
+    mach_port_t dn = MACH_PORT_NULL;
+    int freed = mach_port_allocate(task, MACH_PORT_RIGHT_DEAD_NAME, &dn) == 0 && mach_port_deallocate(task, dn) == 0;
+    kern_return_t k1 = freed ? mach_port_insert_right(task, dn, nm_port, MACH_MSG_TYPE_COPY_SEND) : KERN_FAILURE;
+    kern_return_t k2 = mach_port_insert_right(task, nm_port, nm_port, MACH_MSG_TYPE_COPY_SEND);
+    (void)mach_port_get_refs(task, nm_port, MACH_PORT_RIGHT_SEND, &r1);
+    check(k1 == KERN_RIGHT_EXISTS && k2 == KERN_SUCCESS && r1 == r0 + 1u,
+          "names: insert_right of a port under another name KERN_RIGHT_EXISTS; under its own, one more reference");
+    if (k2 == KERN_SUCCESS) {
+        (void)mach_port_deallocate(task, nm_port);
+    }
+    /* getcwd: at the root, in a directory, after chdir. */
+    char cwd[64];
+    char *g1 = chdir("/") == 0 ? getcwd(cwd, sizeof cwd) : NULL;
+    check(g1 != NULL && strcmp(g1, "/") == 0, "names: getcwd at the root");
+    /* At the root with a buffer too small for "/" and its NUL: ERANGE,
+     * and no byte written before the buffer (glibc's Hurd getcwd.c wrote
+     * the "/" there and succeeded; sysdeps/joist/getcwd.c checks the
+     * size). A size of 2 is enough. The size and the null pointer through
+     * volatiles: the compiler knows getcwd's contract. */
+    char small[8];
+    memset(small, 0x55, sizeof small);
+    char *volatile nobuf = NULL;
+    volatile size_t one = 1, two = 2;
+    errno = 0;
+    char *s1 = getcwd(nobuf, one);
+    int ge1 = errno;
+    errno = 0;
+    char *s2 = getcwd(small + 4, one);
+    int ge2 = errno;
+    int kept = small[0] == 0x55 && small[1] == 0x55 && small[2] == 0x55 && small[3] == 0x55 && small[5] == 0x55 &&
+               small[6] == 0x55 && small[7] == 0x55;
+    char *s3 = getcwd(small + 4, two);
+    int ok6 = s1 == NULL && ge1 == ERANGE && s2 == NULL && ge2 == ERANGE && kept;
+    int ok7 = s3 == small + 4 && small[4] == '/' && small[5] == '\0' && small[3] == 0x55 && small[6] == 0x55;
+    check(ok6 && ok7, "names: getcwd at the root with a size of 1 ERANGE (no buffer, and a buffer: nothing written before it); with 2 it fits");
+    if (!ok6 || !ok7) {
+        note("getcwd at the root, sizes 1 and 2", (long)ge1 << 16 | (long)ge2 << 8 | (long)(s1 != NULL) << 2 | (long)(s2 != NULL) << 1 | kept, ok7);
+    }
+    char *g2 = chdir("/data/sub") == 0 ? getcwd(cwd, sizeof cwd) : NULL;
+    int ok2 = g2 != NULL && strcmp(g2, "/data/sub") == 0;
+    /* Failing calls off the root leak nothing (sysdeps/joist/getcwd.c's
+     * second and third changes; glibc's own returned ERANGE from inside
+     * its loop with every port it held, and freed an array it had
+     * allocated only when the size given was 0). In /data/sub,
+     * getcwd (NULL, n) allocates n bytes; with 4 "sub" doesn't fit (the
+     * first turn of the loop), with 6 "data" doesn't (the second). One of
+     * each first, so that what a first call leaves for good (malloc's
+     * cache of freed blocks) is there before the count; then 300 more:
+     * the port names, their references and the heap in use as they were.
+     * With 10 it fits, to the byte. */
+    volatile size_t four = 4, six = 6, ten = 10;
+    char *w1 = getcwd(nobuf, four), *w2 = getcwd(nobuf, six);
+    unsigned pn0 = 0, pn1 = 0;
+    unsigned long pr0 = 0, pr1 = 0;
+    port_census(&pn0, &pr0);
+    size_t heap0 = mallinfo2().uordblks;
+    int allfail = g2 != NULL && w1 == NULL && w2 == NULL;
+    for (int i = 0; i < 300; i++) {
+        errno = 0;
+        char *lf = getcwd(nobuf, i % 2 != 0 ? four : six);
+        if (lf != NULL || errno != ERANGE) {
+            allfail = 0;
+            free(lf);
+        }
+    }
+    size_t heap1 = mallinfo2().uordblks;
+    port_census(&pn1, &pr1);
+    char *fits = getcwd(nobuf, ten);
+    int okfit = fits != NULL && strcmp(fits, "/data/sub") == 0;
+    free(fits);
+    (void)snprintf(line, sizeof line,
+                   "files: (names: 300 failing getcwd: port names %u, then %u; their references %lu, then %lu; the heap in use %lu, then %lu bytes)\n",
+                   pn0, pn1, pr0, pr1, (unsigned long)heap0, (unsigned long)heap1);
+    gt_say(line);
+    check(allfail && okfit && pn0 != 0 && pn1 == pn0 && pr1 == pr0,
+          "names: 300 failing getcwd (NULL, n) off the root, each ERANGE, leave the port names and their references as they were");
+    check(allfail && heap1 == heap0, "names: and the heap in use as it was (the array given back each time)");
+    char *g3 = chdir("..") == 0 ? getcwd(cwd, sizeof cwd) : NULL;
+    int ok3 = g3 != NULL && strcmp(g3, "/data") == 0;
+    char *g4 = mkdir("/tmp/cwd", 0755) == 0 && chdir("/tmp/cwd") == 0 ? getcwd(cwd, sizeof cwd) : NULL;
+    int ok4 = g4 != NULL && strcmp(g4, "/tmp/cwd") == 0;
+    char *g5 = chdir("/") == 0 && rmdir("/tmp/cwd") == 0 ? getcwd(cwd, sizeof cwd) : NULL;
+    int ok5 = g5 != NULL && strcmp(g5, "/") == 0;
+    check(ok2, "names: getcwd in a directory (/data/sub)");
+    check(ok3 && ok4 && ok5, "names: getcwd after chdir (to .., to a directory made, back to the root)");
+    if (!ok2 || !ok3 || !ok4 || !ok5) {
+        note("getcwd", (long)ok2 << 2 | (long)ok3 << 1 | ok4, ok5);
+    }
+    /* dir_rename: its new directory is the server's own port, which it
+     * finds by name (libports), and gives up after (as libdiskfs does). */
+    int made = mkdir("/tmp/ra", 0755) == 0 && mkdir("/tmp/rb", 0755) == 0;
+    int f = made ? open("/tmp/ra/f", O_CREAT | O_EXCL | O_WRONLY, 0644) : -1;
+    int w = f >= 0 && write(f, "rn", 2) == 2 && close(f) == 0;
+    int mv1 = w && rename("/tmp/ra/f", "/tmp/rb/g") == 0;
+    int mv2 = mv1 && rename("/tmp/rb/g", "/rn-at-root") == 0;
+    check(mv1 && mv2 && holds("/rn-at-root", "rn") && unlink("/rn-at-root") == 0 && rmdir("/tmp/ra") == 0 && rmdir("/tmp/rb") == 0,
+          "names: dir_rename into another directory and into the root (stubfs finds its own port by its name)");
 }
 
 /* mmap of stubfs's files: io_map's capabilities, the pages through
@@ -1311,6 +1611,49 @@ static int filesbench(void)
         }
     }
     (void)close(fd);
+    /* A Call bringing back one right (step 4, part 2's figure: what a
+     * right received costs, one name per port's cap_read and look-up
+     * among it): to a thread of the program's own, its answer a copy of a
+     * send right to an open the program has (a name it has, then: the
+     * right given back after, untimed); to stubfs, io_duplicate (a new
+     * port each time: a name of its own, given back after, untimed). A
+     * Call with no right, for the difference. */
+    bad |= nm_start() != 0;
+    fd = open("/hello.txt", O_RDONLY);
+    file_t s = fd >= 0 ? getdport(fd) : MACH_PORT_NULL;
+    bad |= !MACH_PORT_VALID(s);
+    for (unsigned i = 0; !bad && i < FB_WARM + FB_N; i++) {
+        uint64_t s0 = tsc();
+        bad |= nm_call(NM_NONE, 0, MACH_PORT_NULL, 0, NULL) != 0;
+        if (i >= FB_WARM) {
+            t[i - FB_WARM] = tsc() - s0;
+        }
+    }
+    report("a Call to a thread of its own, no right (the control)", t, FB_N);
+    for (unsigned i = 0; !bad && i < FB_WARM + FB_N; i++) {
+        mach_port_t back = MACH_PORT_NULL;
+        uint64_t s0 = tsc();
+        bad |= nm_call(NM_GIVE, s, MACH_PORT_NULL, 0, &back) != 0 || !MACH_PORT_VALID(back);
+        uint64_t s1 = tsc();
+        (void)mach_port_deallocate(mach_task_self(), back);
+        if (i >= FB_WARM) {
+            t[i - FB_WARM] = s1 - s0;
+        }
+    }
+    report("a Call to a thread of its own bringing back one right, to a port it names", t, FB_N);
+    for (unsigned i = 0; !bad && i < FB_WARM + FB_N; i++) {
+        mach_port_t dup = MACH_PORT_NULL;
+        uint64_t s0 = tsc();
+        bad |= io_duplicate(s, &dup) != 0 || !MACH_PORT_VALID(dup);
+        uint64_t s1 = tsc();
+        (void)mach_port_deallocate(mach_task_self(), dup);
+        if (i >= FB_WARM) {
+            t[i - FB_WARM] = s1 - s0;
+        }
+    }
+    report("io_duplicate: a Call to stubfs bringing back one right, a new port", t, FB_N);
+    (void)mach_port_deallocate(mach_task_self(), s);
+    (void)close(fd);
     gt_say(bad ? "filesbench: FAILED\n" : "filesbench: done\n");
     return bad;
 }
@@ -1371,6 +1714,7 @@ int files_mode(const char *mode)
     directories();
     errors();
     identity();
+    names();
     mapped();
     added();
     if (extra) {

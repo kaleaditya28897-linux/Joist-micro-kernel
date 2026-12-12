@@ -1,8 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
 # mutants.sh - Phase 7 step 4 (docs/phase7-plan.md, step 4's design, item
-# 7): the three injected bugs the design names, built as programs for the
-# `stubfs` selftest (kernel/test/selftest.sh), which must fail with each:
+# 7): the three injected bugs the design names (four mutants: one of the
+# bugs is built two ways), and a fifth mutant, step 4, part 2's; each
+# built as programs for the `stubfs` selftest (kernel/test/selftest.sh),
+# which must fail with each of the five:
 #
 #   read-not-looping        glibc's sysdeps/joist/fd-read.c doing one
 #                           io_read a read (a copy of GLIBCWORK, the one
@@ -14,10 +16,15 @@
 #                           (both of fstree.c's checks gone: the open's and
 #                           the write's; either alone still refuses)
 #   dotdot-out-of-the-root  dir_lookup's ".." going above the root
+#   getcwd-root-unchecked   glibc's sysdeps/joist/getcwd.c without its size
+#                           check at the root (glibc's own getcwd again:
+#                           getcwd (buf, 1) there writes the byte before
+#                           buf and succeeds); built as read-not-looping is
 #
-# The two of stubfs are user/stubfs/test/mutations.txt's (which the host
-# test catches: make -C user/stubfs/test mutate); fd-read.c has no host
-# test, so its mutant is caught here alone.
+# The two bugs of stubfs (its three mutants) are
+# user/stubfs/test/mutations.txt's (which the host test catches: make -C
+# user/stubfs/test mutate); fd-read.c and getcwd.c have no host test, so
+# glibc's two mutants are caught here alone.
 #
 # usage: tools/phase7/mutants.sh GLIBCWORK HURDLIBS BINS OUT
 #   GLIBCWORK, HURDLIBS  as tools/phase7/stubs.sh's
@@ -25,7 +32,9 @@
 #         .console.o), stubfs.elf and fsroot.o
 #   OUT   OUT/NAME/ gets each mutant's set (glibctest.elf, its .console.o,
 #         stubfs.elf, stubfs-extra.elf, fsroot.o): the selftest's GLIBCTEST
-#         and STUBFS. OUT/read-not-looping-wg is the copy of GLIBCWORK.
+#         and STUBFS. OUT/read-not-looping-wg and
+#         OUT/getcwd-root-unchecked-wg are the copies of GLIBCWORK (one
+#         for each of glibc's two mutants).
 # The working tree is never touched. Then, where QEMU is, from kernel/, for
 # each NAME (a build directory of its own, or make keeps the last ELFs):
 #   GLIBCTEST=OUT/NAME/glibctest.elf STUBFS=OUT/NAME test/selftest.sh
@@ -76,10 +85,11 @@ stubfs_mutant() { # NAME
     echo "$name: built in $OUT/$name"
 }
 
-# glibc's mutant: GLIBCWORK copied, fd-read.c changed there, glibc made
-# again and installed, glibctest linked with it.
-read_mutant() {
-    name=read-not-looping
+# A mutant of glibc: GLIBCWORK copied, FILE of sysdeps/joist changed there
+# (FIND, exactly once, replaced by REPLACE), glibc made again and
+# installed, glibctest linked with it.
+glibc_mutant() { # NAME FILE FIND REPLACE
+    name=$1
     M=$OUT/$name-wg
     rm -rf "$OUT/$name" "$M"
     mkdir -p "$OUT/$name"
@@ -87,7 +97,7 @@ read_mutant() {
     # (The copy's own paths: its build was configured in $W.)
     grep -rIl --null -F "$W" "$M/build" "$M/bin" 2>/dev/null | xargs -0 -r sed -i "s|$W|$M|g"
     cp -r "$repo/glibc/sysdeps/joist/." "$M/src/glibc-2.43/sysdeps/joist/"
-    swap "$M/src/glibc-2.43/sysdeps/joist/fd-read.c" '  while (done < *nbytes);' '  while (0);'
+    swap "$M/src/glibc-2.43/sysdeps/joist/$2" "$3" "$4" || return 1
     (cd "$M/build" && make -k -j"${MUTATE_JOBS:-4}" > "$OUT/$name/make.log" 2>&1) ||
         { echo "$name: glibc DID NOT BUILD ($OUT/$name/make.log)"; return 1; }
     (cd "$M/build" && make -k install DESTDIR="$M/sysroot" > "$OUT/$name/install.log" 2>&1) ||
@@ -102,5 +112,8 @@ r=0
 stubfs_mutant ro-open-for-writing || r=1
 stubfs_mutant ro-write-served || r=1
 stubfs_mutant dotdot-out-of-the-root || r=1
-read_mutant || r=1
+glibc_mutant read-not-looping fd-read.c '  while (done < *nbytes);' '  while (0);' || r=1
+glibc_mutant getcwd-root-unchecked getcwd.c '      if (file_namep == file_name)
+' '      if (0)
+' || r=1
 exit $r

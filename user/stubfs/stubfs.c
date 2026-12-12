@@ -264,67 +264,18 @@ static void open_clean(void *p)
     settle();
 }
 
-/* Joist's cap_read (call 24, docs/abi.md; as libpager's joist.c has it): 0
- * with the capability's type and rights (type | rights << 8), its badge
- * and, for an endpoint, the endpoint's identity (0033). */
-static uint64_t cap_read(uint64_t slot, uint64_t *type_rights, uint64_t *badge, uint64_t *ident)
-{
-    register uint64_t r10 __asm__("r10") = 0;
-    register uint64_t r8 __asm__("r8") = 0;
-    register uint64_t r9 __asm__("r9") = 0;
-    uint64_t rax = 24, rdi = slot, rsi = 0, rdx = 0;
-    __asm__ volatile("syscall"
-                     : "+a"(rax), "+D"(rdi), "+S"(rsi), "+d"(rdx), "+r"(r10), "+r"(r8), "+r"(r9)
-                     :
-                     : "rcx", "r11", "r12", "r13", "r14", "r15", "memory");
-    *type_rights = rdx;
-    *badge = r8;
-    *ident = r10;
-    return rax;
-}
-#define CAP_ENDPOINT 1u /* (cap_read's type: an endpoint) */
-
-/* A port a request carries as an argument (dir_rename's new directory,
- * dir_link's file): one of this server's opens, or NULL. On Mach a send
- * right to a port arrives at the port's receiver under the receive right's
- * own name, which ports_lookup_port finds. On Joist it arrives as a
- * capability in a name of its own (joist-names.h), so it is known by what
- * the kernel says of it: the endpoint this bucket receives on, and the
- * port's badge (libports' on Joist: ports_lookup_payload). The name is
- * kept in arg_name for the routine, which gives it up if it succeeds (as
- * the Hurd's servers deallocate such a right; libports drops a failed
- * request's rights itself). One request at a time: one arg_name. */
-static mach_port_t arg_name = MACH_PORT_NULL;
-
+/* A port a request carries: one of this server's opens, or NULL. A port of
+ * its own given as an argument (dir_rename's new directory, dir_link's
+ * file) arrives under its receive right's name, as on Mach (glibc's
+ * joist-names.c: one name per port), so libports finds it by its name;
+ * the routine gives the right up when it succeeds, as the Hurd's servers
+ * do (libports drops a failed request's rights itself). */
 stubfs_open_t stubfs_begin(mach_port_t name)
 {
-    arg_name = MACH_PORT_NULL;
     if (!MACH_PORT_VALID(name)) {
         return NULL;
     }
-    stubfs_open_t o = ports_lookup_port(bucket, name, open_class);
-    if (o != NULL) {
-        return o;
-    }
-    uint64_t tr, badge, ident, str, sbadge, sident;
-    if (cap_read(name, &tr, &badge, &ident) != 0 || cap_read(bucket->portset, &str, &sbadge, &sident) != 0 ||
-        (tr & 0xffu) != CAP_ENDPOINT || (str & 0xffu) != CAP_ENDPOINT || sident == 0 || ident != sident || badge == 0) {
-        return NULL; /* another server's port, or no port */
-    }
-    o = ports_lookup_payload(bucket, badge, open_class);
-    if (o != NULL) {
-        arg_name = name;
-    }
-    return o;
-}
-
-/* The argument's right given up, the routine having succeeded. */
-static void arg_consumed(void)
-{
-    if (MACH_PORT_VALID(arg_name)) {
-        (void)mach_port_deallocate(mach_task_self(), arg_name);
-    }
-    arg_name = MACH_PORT_NULL;
+    return ports_lookup_port(bucket, name, open_class);
 }
 
 stubfs_open_t stubfs_begin_payload(unsigned long payload)
@@ -606,7 +557,8 @@ kern_return_t S_dir_rename(stubfs_open_t od, const_string_t oldname, stubfs_open
     }
     error_t err = fs_rename(od->po->node, oldname, nd->po->node, newname, excl);
     if (!err) {
-        arg_consumed();
+        /* MiG doesn't, as libdiskfs's dir_rename says. */
+        (void)mach_port_deallocate(mach_task_self(), nd->pi.port_right);
     }
     LEAVE(err);
 }
@@ -1036,7 +988,7 @@ kern_return_t S_dir_link(stubfs_open_t d, stubfs_open_t file, const_string_t nam
     }
     error_t err = fs_link(d->po->node, file->po->node, name, excl);
     if (!err) {
-        arg_consumed();
+        (void)mach_port_deallocate(mach_task_self(), file->pi.port_right);
     }
     LEAVE(err);
 }

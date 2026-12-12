@@ -537,7 +537,14 @@ done
 # the owner added to the design's list (statfs, fsync, futimens,
 # file_check_access, FIONREAD, tmpfile), the routines stubfs doesn't serve
 # refused, and a second client destroyed in the
-# middle of its requests while the first is served. 1, 2 and 4 CPUs,
+# middle of its requests while the first is served. Step 4, part 2 (one
+# name per port, glibc's joist-names.c): a right sent to the program's own
+# server thread twice is one name, a receive right's own port arriving
+# takes its name, insert_right under another name KERN_RIGHT_EXISTS, two
+# identity ports of one file one name, getcwd three ways (and ERANGE at the
+# root for a size of 1; 300 failing calls off the root leaking no port
+# name, reference or heap: sysdeps/joist/getcwd.c), dir_rename with
+# stubfs finding its own port by its name. 1, 2 and 4 CPUs,
 # emulated and under KVM. Skipped where STUBFS (tools/phase7/stubs.sh's
 # output directory) or GLIBCTEST is unset.
 for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
@@ -548,6 +555,19 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
         "files: victim: destroyed inside a request (its Call received, not yet answered) ok" \
         "files: victim: stubfs serves on (a read, a file made, written, read, removed) ok" \
         "files: archive: EACCES for an open to write, truncate or append to one of its files ok" \
+        "files: archive: getcwd in one of its directories ok" \
+        "files: identity: two opens of a file have one identity port, one name with two references, and number (st_ino) ok" \
+        "files: identity: another file's is another; the filesystem's is one name; neither is an open's port ok" \
+        "files: names: a send right sent to oneself twice is one name with two references more ok" \
+        "files: names: a receive right's own port arriving gets the receive right's name, a send reference each time ok" \
+        "files: names: a server's own port in its request: its receive right's name ok" \
+        "files: names: insert_right of a port under another name KERN_RIGHT_EXISTS; under its own, one more reference ok" \
+        "files: names: getcwd at the root ok" "files: names: getcwd in a directory (/data/sub) ok" \
+        "files: names: getcwd at the root with a size of 1 ERANGE (no buffer, and a buffer: nothing written before it); with 2 it fits ok" \
+        "files: names: 300 failing getcwd (NULL, n) off the root, each ERANGE, leave the port names and their references as they were ok" \
+        "files: names: and the heap in use as it was (the array given back each time) ok" \
+        "files: names: getcwd after chdir (to .., to a directory made, back to the root) ok" \
+        "files: names: dir_rename into another directory and into the root (stubfs finds its own port by its name) ok" \
         "files: writable: 50 000 bytes in one write, the whole count ok" \
         "files: directories: readdir moves the atime, but not with O_NOATIME ok" \
         "files: directories: files and a directory made in it, all read back ok" \
@@ -570,6 +590,8 @@ done
 # 8 other routines served too): "filesextra".
 for cpus in "" kvm-smp2-; do
     run ${cpus}stubfs-extra 1 "files: extra: dir_link (the file's port an argument), and the file lives on under its other name ok" \
+        "files: names: getcwd after chdir (to .., to a directory made, back to the root) ok" \
+        "files: names: dir_rename into another directory and into the root (stubfs finds its own port by its name) ok" \
         "files: extra: syncfs (file_syncfs), FIONBIO (io_set_some_openmodes, io_clear_some_openmodes) ok" \
         "files: extra: io_restrict_auth (the same file), io_server_version ok" \
         "files: added: statfs (file_statfs): the pool but the one page in use ok" \

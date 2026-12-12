@@ -1,0 +1,59 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* lptc.defs - what libports' test asks of its client in a task of its own
+   (Phase 7 step 4, part 2; lpt-client.c).  With one name per port, a right
+   to one of the test's own ports that comes back to the test's task is the
+   receive right's own name, and dies with it, as on Mach: a call on it
+   after the port is destroyed never leaves the task.  The parts that check
+   the server's answer for a destroyed port or alias (EOPNOTSUPP) hold
+   those rights here, in another task, where they are send rights and no
+   more.  The client keeps the rights it gets in numbered places (SLOT, 0
+   to 7); each routine's R is what the lpt call answered.  */
+subsystem lptc 47300;
+
+#include <mach/std_types.defs>
+
+#ifdef SERVERPREFIX
+serverprefix SERVERPREFIX;
+#endif
+
+/* ROOT: a send right to the test's root object (lpt.defs' target), on
+   which the client makes its calls from here on. */
+routine lptc_root(
+	client: mach_port_t;
+	root: mach_port_copy_send_t);
+
+/* lpt_make (root, ID), lpt_alias (root, ID), lpt_alias_n (root, ID, N):
+   the right kept in SLOT (EBUSY: it holds one; EINVAL: no such place). */
+routine lptc_make(
+	client: mach_port_t;
+	id: int;
+	slot: int;
+	out r: int);
+
+routine lptc_alias(
+	client: mach_port_t;
+	id: int;
+	slot: int;
+	out r: int);
+
+routine lptc_alias_n(
+	client: mach_port_t;
+	id: int;
+	n: int;
+	slot: int;
+	out r: int);
+
+/* lpt_add (SLOT's right, A, B). */
+routine lptc_add(
+	client: mach_port_t;
+	slot: int;
+	a: int;
+	b: int;
+	out r: int;
+	out c: int);
+
+/* SLOT's right deallocated. */
+routine lptc_drop(
+	client: mach_port_t;
+	slot: int;
+	out r: int);

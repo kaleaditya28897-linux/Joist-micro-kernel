@@ -27,7 +27,11 @@ Mach's `.defs` (`mach_port_allocate.c`, `RPC_mach_port_mod_refs.c`, ...).
   notification per thread and a fixed table of FIFO waiter queues, under
   Mach's `gsync_wait`, `gsync_wake` and `gsync_requeue`.
 - `sysdeps/joist/joist-names.{c,h}`: Mach port names on capability slots
-  (the design's items 2 and 3), tested against the kernel model
+  (the design's items 2 and 3), one name per port (Phase 7 step 4, part 2:
+  a right that arrives with SEND and GRANT takes the name the task has for
+  its port, found by the endpoint's identity and the badge; one without
+  GRANT, a send-once right, always a name of its own), tested against the
+  kernel model
   (`model/test/test_names.c`).
 - `sysdeps/joist/joist-ports.{c,h}`, `joist-sys.h`: the program's one name
   table under a lock (in ld.so for a dynamic program, which libc.so and

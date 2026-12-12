@@ -21,8 +21,9 @@
    no timeout.  Its rights are made from the name table first (a send
    right from a receive right is minted into a slot of its own, deleted
    after; a move gives up one user reference once sent); rights that come
-   back land in two names kept for them, and become send rights there.
-   The table's lock is not held across the Call.  */
+   back land in two names kept for them, and take the name the task has
+   for their port (one name per port: joist-names.h), or become send
+   rights there.  The table's lock is not held across the Call.  */
 
 #include "joist-mem.h"
 #include "joist-ports.h"
@@ -273,10 +274,10 @@ mig_call (uint32_t port, struct joist_mig_msg *m, uint64_t timeout)
       uint32_t s = i < got ? (uint32_t) ((r9 >> (2 + 20 * i)) & 0xffff)
 			   : JOIST_SLOT_NONE16;
       if (s != JOIST_SLOT_NONE16 && s == land[i])
-	{
-	  __jn_arrived (t, s);
-	  m->cap[i] = s;
-	}
+	/* The name the task has for the port (one name per port: Phase 7
+	   step 4, part 2), which may be another than the slot it landed
+	   in.  */
+	m->cap[i] = __jn_arrived (t, s);
       else
 	{
 	  __jn_unland (t, land[i]);
@@ -536,10 +537,7 @@ server_ipc (struct joist_mig_msg *out, mach_port_t name,
       uint32_t s = i < got ? (uint32_t) ((r9 >> (2 + 20 * i)) & 0xffff)
 			   : JOIST_SLOT_NONE16;
       if (s != JOIST_SLOT_NONE16 && s == land[i])
-	{
-	  __jn_arrived (t, s);
-	  in->cap[i] = s;
-	}
+	in->cap[i] = __jn_arrived (t, s);	/* the port's name (above) */
       else
 	{
 	  __jn_unland (t, land[i]);
