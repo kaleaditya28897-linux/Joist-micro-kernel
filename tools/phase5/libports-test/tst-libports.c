@@ -3,7 +3,9 @@
  * (Phase 5 step 8, the plan's Testing row: clients killed mid-call,
  * no-senders exactly once, the thread pool never exceeded). One task:
  * the servers and their clients are its threads, calling through
- * joistmig's user stubs (lpt.defs); a client is killed with
+ * joistmig's user stubs (lpt.defs), but for the rights the destroyed-port
+ * and destroyed-alias checks call on, which a client in a task of its own
+ * holds (below: Phase 7 step 4, part 2); a client is killed with
  * thread_terminate while its call is in the server, or queued for a
  * thread. Seeded (argv[1], default 1) and replayable: the seed picks the
  * calls' arguments, the work's lengths and the order of the kill rounds.
@@ -31,7 +33,22 @@
  * sleep (where Phase 5 set its flag only, and the sleep ran to its end),
  * and the server answers with what it did, the time it slept. The client's
  * thread records the RPC's port while it waits (glibc's intr_port, the
- * Hurd's ss->intr_port), and clears it after. */
+ * Hurd's ss->intr_port), and clears it after.
+ *
+ * Phase 7 step 4, part 2 (one name per port; the owner's answer of
+ * 2026-12-11): a right to one of this task's own ports that comes back to
+ * it is now the receive right's own name, as on Mach, so destroying the
+ * port (or an alias) leaves a dead name, and a call on it fails at the
+ * caller's end (MACH_SEND_INVALID_DEST) without reaching the server. The
+ * checks of the server's answer for a destroyed port or alias
+ * (EOPNOTSUPP), and of the cleaning after it (the calls are also the
+ * quiescent points b1's thread must pass), therefore need their rights
+ * held in another task: lpt-client.c, which the root starts beside the
+ * test and whose port is the test's root directory port (getcrdir: the
+ * arrangement is lpt-client.c's header's). The test tells it what to get,
+ * call and drop (lptc.defs: cl_make, cl_alias, cl_alias_n, cl_add,
+ * cl_drop below); every check is still here, and every other right is
+ * still this task's own. */
 #define _GNU_SOURCE 1
 #include <errno.h>
 #include <hurd/ports.h>
@@ -43,10 +60,12 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <hurd.h>
 #include <hurd/interrupt.h>
 #include "lpt_types.h"
 #include "lpt_U.h"
 #include "lpt_S.h"
+#include "lptc_U.h"
 #include "joist-intr.h"
 
 int lpt_server (struct joist_mig_msg *in, struct joist_mig_msg *out);
@@ -481,6 +500,53 @@ race_client (void *arg)
   return NULL;
 }
 
+/* The client in a task of its own (lpt-client.c): its port, and its
+   calls.  Each answers what the lpt call it made answered there; a
+   failure to reach the client, or its refusal, is that error.  The
+   places it keeps rights in:  */
+static mach_port_t cl;
+enum { CL_N, CL_Q2, CL_B };
+
+static kern_return_t
+cl_make (int id, int slot)
+{
+  int r = EIO;
+  kern_return_t e = lptc_make (cl, id, slot, &r);
+  return e ? e : r;
+}
+
+static kern_return_t
+cl_alias (int id, int slot)
+{
+  int r = EIO;
+  kern_return_t e = lptc_alias (cl, id, slot, &r);
+  return e ? e : r;
+}
+
+static kern_return_t
+cl_alias_n (int id, int n, int slot)
+{
+  int r = EIO;
+  kern_return_t e = lptc_alias_n (cl, id, n, slot, &r);
+  return e ? e : r;
+}
+
+static kern_return_t
+cl_add (int slot, int a, int b, int *c)
+{
+  int r = EIO;
+  kern_return_t e = lptc_add (cl, slot, a, b, &r, c);
+  return e ? e : r;
+}
+
+static kern_return_t
+cl_drop (int slot)
+{
+  int r = EIO;
+  kern_return_t e = lptc_drop (cl, slot, &r);
+  return e ? e : r;
+}
+
 static int
 all_cleaned (int from, int to)
 {
@@ -597,8 +663,9 @@ part_race (void)
 static void
 part_destroyed (void)
 {
-  mach_port_t n;
-  CHECK (lpt_make (s1, 200, &n) == 0);
+  /* The right held by the client's task (CL_N): in this one it would be
+     the receive right's name, dead once the port is destroyed.  */
+  CHECK (cl_make (200, CL_N) == 0);
   struct lpt_obj *o = find (200);
   CHECK (o != NULL);
   if (o == NULL)
@@ -606,10 +673,10 @@ part_destroyed (void)
   ports_destroy_right (o);
   ports_port_deref (o);
   int c;
-  kern_return_t r = lpt_add (n, 1, 2, &c);
+  kern_return_t r = cl_add (CL_N, 1, 2, &c);
   printf ("destroyed: a held right's call answered %d\n", r);
   CHECK (r == EOPNOTSUPP);
-  mach_port_deallocate (mach_task_self (), n);
+  CHECK (cl_drop (CL_N) == 0);
   CHECK (WAIT_FOR (all_cleaned (200, 201), 2000));
 }
 
@@ -671,16 +738,18 @@ part_alias (void)
      second destroy ENOENT, the others still served; its place taken
      again; the port's references kept right (not cleaned while its own
      right is held, cleaned once below).  */
-  mach_port_t q1 = MACH_PORT_NULL, q2 = MACH_PORT_NULL, q3 = MACH_PORT_NULL;
+  mach_port_t q1 = MACH_PORT_NULL, q3 = MACH_PORT_NULL;
   mach_port_t q4 = MACH_PORT_NULL;
   CHECK (lpt_alias_n (s1, 211, 1, &q1) == 0 && MACH_PORT_VALID (q1));
-  CHECK (lpt_alias_n (s1, 211, 2, &q2) == 0 && MACH_PORT_VALID (q2));
+  /* (Alias 2, the one destroyed with a right to it held: the client's
+     task's, CL_Q2.)  */
+  CHECK (cl_alias_n (211, 2, CL_Q2) == 0);
   CHECK (lpt_alias_n (s1, 211, 3, &q3) == 0 && MACH_PORT_VALID (q3));
   CHECK (lpt_alias_n (s1, 211, 4, &q4) == ENOSPC);
   CHECK (lpt_add (q1, 2, 3, &c) == 0 && c == 5);
-  CHECK (lpt_add (q2, 20, 30, &c) == 0 && c == 50);
+  CHECK (cl_add (CL_Q2, 20, 30, &c) == 0 && c == 50);
   CHECK (lpt_unalias (s1, 211, 2) == 0);
-  kern_return_t r2 = lpt_add (q2, 2, 3, &c);
+  kern_return_t r2 = cl_add (CL_Q2, 2, 3, &c);
   CHECK (r2 == EOPNOTSUPP);
   CHECK (lpt_unalias (s1, 211, 2) == ENOENT);
   uintptr_t b211 = o2 != NULL ? o2->pi.joist_badge : 0;
@@ -690,7 +759,7 @@ part_alias (void)
   CHECK (lpt_add (q3, 1, 1, &c) == 0 && c == 2);
   CHECK (lpt_alias_n (s1, 211, 4, &q4) == 0 && MACH_PORT_VALID (q4));
   CHECK (lpt_add (q4, 4, 4, &c) == 0 && c == 8);
-  mach_port_deallocate (mach_task_self (), q2);
+  CHECK (cl_drop (CL_Q2) == 0);
   CHECK (lpt_unalias (s1, 211, 1) == 0 && lpt_unalias (s1, 211, 3) == 0
 	 && lpt_unalias (s1, 211, 4) == 0);
   mach_port_deallocate (mach_task_self (), q1);
@@ -703,19 +772,19 @@ part_alias (void)
   printf ("alias: several a port, one destroyed alone (its call %d, a fourth's %d)\n", r2, ENOSPC);
   /* Destroyed with its alias held: the alias's calls answered EOPNOTSUPP,
      the alias gone, cleaned once both kinds of right went.  */
-  mach_port_t b = MACH_PORT_NULL;
-  CHECK (lpt_alias (s1, 211, &b) == 0);
+  /* (The alias's right the client's task's, CL_B.)  */
+  CHECK (cl_alias (211, CL_B) == 0);
   uintptr_t ab2 = o2 != NULL ? o2->pi.joist_badge | 1ull << 63 : 0;
   if (o2 != NULL)
     {
       ports_destroy_right (o2);
       ports_port_deref (o2);
     }
-  kern_return_t r = lpt_add (b, 1, 2, &c);
+  kern_return_t r = cl_add (CL_B, 1, 2, &c);
   CHECK (r == EOPNOTSUPP);
   x = ports_lookup_payload (NULL, ab2, NULL);
   CHECK (x == NULL);
-  mach_port_deallocate (mach_task_self (), b);
+  CHECK (cl_drop (CL_B) == 0);
   mach_port_deallocate (mach_task_self (), n2);
   /* Its two deferred references (the port's senders', the alias's) go a
      generation apart: one quiescent point of b1's thread each.  */
@@ -911,6 +980,16 @@ main (int argc, char **argv)
   pthread_t t1, t2;
   pthread_create (&t1, NULL, one_thread, b1);
   pthread_create (&t2, NULL, multithread, b2);
+  /* The client in a task of its own, given the b1 root (s1: the objects
+     it holds rights to are made there).  */
+  cl = getcrdir ();
+  kern_return_t ce = MACH_PORT_VALID (cl) ? lptc_root (cl, s1) : ENOENT;
+  if (ce != 0)
+    {
+      printf ("FAIL: no client task (%d): run with lpt-client as glibcroot's"
+	      " stub (tools/phase5/libports-test.sh)\n", ce);
+      return 1;
+    }
 
   part_add ();
   part_pool ();

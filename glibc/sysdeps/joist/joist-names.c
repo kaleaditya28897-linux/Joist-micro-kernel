@@ -30,6 +30,146 @@
 #define FIRST_BADGE (1ull << 62)
 #define LAST_BADGE (1ull << 63)
 
+_Static_assert (sizeof (struct jn_entry) == 32,
+		"an entry: 32 bytes (the design's item 3)");
+_Static_assert ((JN_INDEX & (JN_INDEX - 1)) == 0,
+		"the index's size: a power of two");
+
+/* ---- the index: a port's key, (identity, badge), to its name ----  */
+
+struct jn_key
+{
+  uint64_t ident;
+  uint64_t badge;
+};
+
+/* What a port's key is made of: both halves (the identity says which
+   endpoint, the badge which port on it).  */
+static struct jn_key
+key_of (uint64_t ident, uint64_t badge)
+{
+  struct jn_key k = { ident, badge };
+  return k;
+}
+
+static struct jn_key
+entry_key (const struct jn_entry *e)
+{
+  return key_of (e->ident, e->badge);
+}
+
+static int
+key_eq (struct jn_key a, struct jn_key b)
+{
+  return a.ident == b.ident && a.badge == b.badge;
+}
+
+static uint32_t
+key_hash (struct jn_key k)
+{
+  uint64_t h = k.ident * 0x9e3779b97f4a7c15ull
+	       ^ k.badge * 0xc2b2ae3d27d4eb4full;
+  h ^= h >> 31;
+  h *= 0xbf58476d1ce4e5b9ull;
+  h ^= h >> 29;
+  return (uint32_t) h & (JN_INDEX - 1u);
+}
+
+/* Whether E is a name with a key: a send right, fixed name or receive
+   right whose identity is known.  (A right without GRANT is given no
+   identity here: __jn_arrived's and __jn_init's rule.)  */
+static int
+keyed (const struct jn_entry *e)
+{
+  return e->ident != 0
+	 && (e->kind == JN_SEND || e->kind == JN_FIXED
+	     || e->kind == JN_RECEIVE);
+}
+
+/* The index's entry holding K's name, or the empty one where it would
+   go.  */
+static uint32_t
+key_slot (const struct jn_table *t, struct jn_key k)
+{
+  uint32_t i = key_hash (k);
+  while (t->index[i] != 0 && !key_eq (entry_key (&t->e[t->index[i]]), k))
+    i = (i + 1u) & (JN_INDEX - 1u);
+  return i;
+}
+
+uint32_t
+__jn_key_name (const struct jn_table *t, uint64_t ident, uint64_t badge)
+{
+  if (ident == 0)
+    return 0;
+  return t->index[key_slot (t, key_of (ident, badge))];
+}
+
+/* NAME's key entered: its name now, or, if the key has one, NAME a spare
+   (OVER: NAME the key's name, the one it had a spare).  */
+static void
+key_enter (struct jn_table *t, uint32_t name, int over)
+{
+  uint32_t i = key_slot (t, entry_key (&t->e[name]));
+  uint32_t n = t->index[i];
+  if (n == 0)
+    t->keys++;
+  else if (n != name)
+    t->spares++;
+  if (n == 0 || over)
+    t->index[i] = name;
+  if (n != 0 && n != name)
+    t->e[t->index[i]].spared = 1;	/* the key's name has a spare */
+}
+
+/* NAME's key gone with it: out of the index if NAME is its name (the
+   entries after it in its run moved up, so that no look-up stops short),
+   and a spare with that key, if there is one, its name now.  */
+static void
+key_leave (struct jn_table *t, uint32_t name)
+{
+  struct jn_key k = entry_key (&t->e[name]);
+  uint32_t i = key_slot (t, k);
+  if (t->index[i] != name)
+    {
+      t->spares--;		/* a spare: the index has another */
+      return;
+    }
+  t->keys--;
+  for (uint32_t j = i;;)
+    {
+      j = (j + 1u) & (JN_INDEX - 1u);
+      uint32_t n = t->index[j];
+      if (n == 0)
+	break;
+      uint32_t h = key_hash (entry_key (&t->e[n]));
+      /* N stays if its home is cyclically in (I, J].  */
+      if (i <= j ? (h <= i || h > j) : (h <= i && h > j))
+	{
+	  t->index[i] = n;
+	  i = j;
+	}
+    }
+  t->index[i] = 0;
+  if (!t->e[name].spared)
+    return;
+  /* The first spare with the key is its name now, marked if there is
+     another.  */
+  uint32_t first = 0;
+  for (uint32_t n = 1; n < JN_NAMES; n++)
+    if (n != name && keyed (&t->e[n]) && key_eq (entry_key (&t->e[n]), k))
+      {
+	if (first != 0)
+	  {
+	    t->e[first].spared = 1;
+	    return;
+	  }
+	first = n;
+	t->spares--;
+	key_enter (t, n, 0);
+      }
+}
+
 void
 __jn_init (struct jn_table *t, uint32_t fixed)
 {
@@ -40,15 +180,49 @@ __jn_init (struct jn_table *t, uint32_t fixed)
       struct jn_entry *e = &t->e[i];
       e->kind = i < fixed ? JN_FIXED : JN_FREE;
       e->minted = 0;
+      e->spared = 0;
       e->refs = 0;
       e->set = e->ep = 0;
       e->mscount = 0;
       e->badge = 0;
+      e->ident = 0;
+    }
+  /* Cleared by hand, never by memset: the first lock comes before a
+     static program's IRELATIVE relocations (_hurd_stack_setup's
+     first_init deallocates a port), and memset is an IFUNC whose slot is
+     0 until then.  The empty asm keeps the compiler from making the loop
+     a call to it (clang has no -fno-tree-loop-distribute-patterns:
+     glibc's inhibit_loop_to_libcall is empty under it).  */
+  for (uint32_t i = 0; i < JN_INDEX; i++)
+    {
+      t->index[i] = 0;
+      __asm__ ("" : : : "memory");
     }
   t->leaves = 1;
   t->next_badge = FIRST_BADGE;
   t->hint = fixed;
   t->fixed = fixed;
+  t->keys = 0;
+  t->spares = 0;
+  /* The fixed names' keys, read once: what start-up gave is never
+     changed (a fixed name is never deleted).  */
+  for (uint32_t i = 1; i < fixed && i < JN_NAMES; i++)
+    {
+      uint32_t type, rights;
+      uint64_t badge, ident;
+      if (__joist_names_read (i, &type, &rights, &badge, &ident) != 0)
+	continue;
+      struct jn_entry *e = &t->e[i];
+      /* As for a right that arrives (__jn_arrived): without GRANT, no
+	 key.  */
+      if (type == JN_CAP_ENDPOINT && (rights & JN_CAP_SEND)
+	  && (rights & JN_CAP_GRANT) && ident != 0)
+	{
+	  e->badge = badge;
+	  e->ident = ident;
+	  key_enter (t, i, 0);
+	}
+    }
 }
 
 static int
@@ -119,12 +293,16 @@ static void
 free_name (struct jn_table *t, uint32_t name)
 {
   struct jn_entry *e = &t->e[name];
+  if (keyed (e))
+    key_leave (t, name);	/* every way a name ends comes here */
   e->kind = JN_FREE;
   e->minted = 0;
+  e->spared = 0;
   e->refs = 0;
   e->set = e->ep = 0;
   e->mscount = 0;
   e->badge = 0;
+  e->ident = 0;
 }
 
 /* A name taken for a call that then failed, given back with the leaf
@@ -174,8 +352,22 @@ undo_all (struct jn_table *t, uint32_t name, const struct undo *u)
   t->next_badge = u->next_badge;
 }
 
+/* The identity of the endpoint in SLOT, one the table made (0 if the
+   kernel can't say: the ports on it then have no key, as before).  */
+static uint64_t
+endpoint_ident (uint32_t slot)
+{
+  uint32_t type, rights;
+  uint64_t badge, ident;
+  if (__joist_names_read (slot, &type, &rights, &badge, &ident) != 0
+      || type != JN_CAP_ENDPOINT)
+    return 0;
+  return ident;
+}
+
 /* A receive right's badge fixed, and the endpoint it is on made (its own,
-   if it is in no set).  */
+   if it is in no set); its key is then the endpoint's identity and the
+   badge (entered by the caller, once nothing can fail).  */
 static int
 fix_badge (struct jn_table *t, uint32_t name, struct undo *u)
 {
@@ -195,6 +387,7 @@ fix_badge (struct jn_table *t, uint32_t name, struct undo *u)
 	  untake (t, h, g);
 	  return r;
 	}
+      t->e[h].ident = endpoint_ident (h);
       e->ep = h;
       u->hidden = h;
       u->grew = g;
@@ -202,7 +395,18 @@ fix_badge (struct jn_table *t, uint32_t name, struct undo *u)
   if (e->badge == 0)
     e->badge = t->next_badge++;
   e->minted = 1;
+  e->ident = t->e[e->set != 0 ? e->set : e->ep].ident;
   return JN_OK;
+}
+
+/* A receive right given its badge by a call that has now succeeded (U:
+   what it was before): its key entered, the receive right the key's name
+   (a spare with that key, item 7's, stays one).  */
+static void
+badge_fixed (struct jn_table *t, uint32_t name, const struct undo *u)
+{
+  if (!u->e.minted && keyed (&t->e[name]))
+    key_enter (t, name, 1);
 }
 
 /* A send capability with a receive right's badge, into DST.  */
@@ -236,6 +440,7 @@ __jn_allocate (struct jn_table *t, int right, uint32_t *name)
 	  t->hint = hint;
 	  return r;
 	}
+      t->e[n].ident = endpoint_ident (n);	/* its ports' keys' half */
       *name = n;
       return JN_OK;
     case JN_RIGHT_DEAD_NAME:
@@ -495,6 +700,7 @@ make_send (struct jn_table *t, uint32_t name)
       return r;
     }
   e->refs++;
+  badge_fixed (t, name, &u);
   return JN_OK;
 }
 
@@ -549,6 +755,27 @@ __jn_insert_right (struct jn_table *t, uint32_t name, uint32_t poly,
   if (p->kind != JN_FIXED && !has_send (p))
     return JN_INVALID_RIGHT;
   int move = disposition != JN_COPY_SEND;
+  if (name != poly && keyed (p))
+    {
+      /* The port has a name: NAME must be it (POLY a spare of it).  */
+      uint32_t n = __jn_key_name (t, p->ident, p->badge);
+      if (n != name)
+	return JN_RIGHT_EXISTS;
+      struct jn_entry *e = &t->e[n];
+      if (e->kind != JN_FIXED)
+	{
+	  if (e->refs == JN_MAX_REFS)
+	    return JN_UREFS_OVERFLOW;
+	  if (e->kind == JN_RECEIVE && e->refs == 0)
+	    {
+	      int r = kern (__joist_names_derive (poly, n));
+	      if (r != JN_OK)
+		return r;
+	    }
+	  e->refs++;
+	}
+      return move ? __jn_deallocate (t, poly) : JN_OK;
+    }
   if (name == poly)
     {
       /* A copy into its own name is one more reference; a move, none.  */
@@ -647,6 +874,7 @@ __jn_send_prepare (struct jn_table *t, uint32_t name, int disposition,
 	  }
 	if (disposition == JN_MAKE_SEND)
 	  e->mscount++;
+	badge_fixed (t, name, &u);
 	*slot = s;
 	*temp = 1;
 	return JN_OK;
@@ -686,14 +914,70 @@ __jn_landing (struct jn_table *t, uint32_t *slot)
   return take_name (t, JN_LANDING, slot, &g);
 }
 
-void
+/* The capability landed in SLOT, one with SEND and GRANT, taken by NAME,
+   the name the task has for its port: one more reference, the landed slot
+   given back.  The capability NAME's slot holds is never touched: a
+   thread may be calling through it (joist-mig.c uses a name's slot
+   without the table's lock), so a live name's slot is never emptied and
+   filled again.  Only a receive right with no send right, whose slot is
+   empty, takes the capability.  JN_OK, or the kernel's refusal (nothing
+   changed).  */
+static int
+merge (struct jn_table *t, uint32_t name, uint32_t slot)
+{
+  struct jn_entry *e = &t->e[name];
+  if (e->refs == 0 && e->kind == JN_RECEIVE)
+    {
+      /* A receive right with no send right: the capability goes into its
+	 slot, as Mach's receive right gains a send right.  */
+      int r = kern (__joist_names_derive (slot, name));
+      if (r != JN_OK)
+	return r;
+    }
+  (void) __joist_names_delete (slot);
+  free_name (t, slot);
+  if (e->kind != JN_FIXED)
+    e->refs++;
+  return JN_OK;
+}
+
+uint32_t
 __jn_arrived (struct jn_table *t, uint32_t slot)
 {
-  if (slot < JN_NAMES && t->e[slot].kind == JN_LANDING)
+  if (slot >= JN_NAMES || t->e[slot].kind != JN_LANDING)
+    return slot;
+  uint32_t type = 0, rights = 0;
+  uint64_t badge = 0, ident = 0;
+  if (__joist_names_read (slot, &type, &rights, &badge, &ident) != 0)
     {
-      t->e[slot].kind = JN_SEND;
-      t->e[slot].refs = 1;
+      rights = 0;
+      ident = 0;
     }
+  rights &= JN_CAP_RIGHTS;
+  /* A key: an endpoint's capability with SEND and GRANT, and no more.
+     One without GRANT (a send-once right, mostly) has none: a name of
+     its own each time, never merged and never in the index, as Mach's
+     send-once right is never merged with a send right.  So the names
+     that share are all alike, and none ever needs a stronger capability
+     put in its slot.  */
+  if (type != JN_CAP_ENDPOINT || rights != (JN_CAP_SEND | JN_CAP_GRANT))
+    ident = 0;			/* no key: a name of its own */
+  uint32_t name = ident != 0 ? __jn_key_name (t, ident, badge) : 0;
+  if (name != 0)
+    {
+      const struct jn_entry *e = &t->e[name];
+      if ((e->kind == JN_FIXED || e->refs < JN_MAX_REFS)
+	  && merge (t, name, slot) == JN_OK)
+	return name;
+    }
+  struct jn_entry *l = &t->e[slot];
+  l->kind = JN_SEND;
+  l->refs = 1;
+  l->badge = badge;
+  l->ident = ident;
+  if (ident != 0)
+    key_enter (t, slot, 0);	/* its name; or a spare, past the maximum */
+  return slot;
 }
 
 int

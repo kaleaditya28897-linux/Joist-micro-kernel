@@ -908,7 +908,9 @@ Hurd file of glibc changed.
 ### Step 4, part 2: the design of one name per port (2026-12-10, accepted)
 
 Accepted by the owner, 2026-12-10, as written, with item 7 written down
-only (no change to libports' badges); built by a P53 hand-off.
+only (no change to libports' badges); built by a P53 hand-off. Item 2
+replaced by the owner, 2026-12-12 (a race found in review), and items 1,
+3 and 8 with it.
 
 Step 4's Q1, accepted by the owner 2026-12-09 as its own step, before
 step 5: on Joist, two send rights to one port that arrive separately get
@@ -928,7 +930,7 @@ badge)** is a port's key.
 **1. A right that arrives takes the name the task has for its port.**
 When a message lands a capability (`__jn_arrived`, under the ports
 lock), the table reads it (`cap_read`: type, rights, badge, identity)
-and looks its key up:
+and, if it has SEND and GRANT (item 2), looks its key up:
 - a **send right** the task already names: one more user reference on
   that name, the landed slot deleted (Mach's urefs);
 - one of the task's **own receive rights** (its key: the set's or its own
@@ -938,26 +940,42 @@ and looks its key up:
 - a **fixed or pinned name** (start-up ports, libc's own): that name, the
   landed slot deleted (fixed names count no references, as now);
 - **nothing**, or not an endpoint (identity 0: a task, thread, frame or
-  region), or the name's references at their maximum: a new name, as now.
+  region), or a right without GRANT (item 2), or the name's references at
+  their maximum: a new name, as now.
 
 The message then carries the name found, so MIG's stubs and the code
 above them see Mach's names.
 
-**2. The stronger right is kept.** Two capabilities to one port may
-differ in GRANT. If the one arriving has a right the kept name's lacks,
-the kept slot takes the arriving capability (deleted, then derived into
-from the landed slot); never the other way. A name has the most any of
-its rights gave.
+**2. Only a capability with SEND and GRANT has a key.** A right without
+GRANT (a send-once right, mostly: the holder may use it, not pass it on)
+always gets a name of its own: never merged with another name and never
+in the index, even when the task has a send right, a fixed name or the
+receive right of the same port. Its references and its end are its own.
+Mach never merges a send-once right with a send right either. The same
+rule holds for the fixed names read at start-up: without GRANT, no key.
+So every name that shares is alike, and an arrival never changes the
+capability a kept name's slot holds: the landed slot is deleted, the kept
+one left alone. It must be so: a thread calls through a name's slot
+without the table's lock (`mig_call`), and a slot emptied and filled
+again under a live name would fail a call made in between
+(MACH_SEND_INVALID_DEST for a port that is there). A slot is deleted only
+when its name stops being a send right, and filled only when it is empty
+and the name has no send right. (As first accepted, item 2 kept "the
+stronger right": the kept slot deleted and derived into again when an
+arrival had GRANT and the kept one had not. That was the race; replaced
+2026-12-12 before the step was committed.) Where Joist differs from
+Mach: a plain send right given without GRANT also has a name of its own;
+glibc's own senders never give one. Written down in `joist-names.h`.
 
 **3. The table keeps a key per name.** Each entry gains the identity (8
 bytes; a send right's badge goes in the existing field), and an index
 from key to name: open addressing, twice the names' count, 4-byte names.
 The table grows from 192 KiB to 320 KiB of bss, touched only as names
-are used. A key enters the index when a name becomes a send right (or a
-receive right gets its badge) and leaves it on every way a name stops
-being one: the last reference gone, `destroy`, `MOVE_SEND` out, a
+are used. A key enters the index when a name becomes a send right with
+SEND and GRANT (or a receive right gets its badge) and leaves it on every
+way a name stops being one: the last reference gone, `destroy`, `MOVE_SEND` out, a
 receive right destroyed. The fixed names are read once at start-up
-(`cap_read` of each) and entered.
+(`cap_read` of each) and those with SEND and GRANT entered.
 
 **4. `mach_port_insert_right` keeps the rule.** A `COPY_SEND` or
 `MOVE_SEND` to a name other than the one the task has for that port is
@@ -985,14 +1003,18 @@ step. A send right whose port dies still stays a send right.
 
 **8. Tests.**
 - *Host* (`model/test/test_names.c`, the table on the model's kernel):
-  each case of item 1 and item 2, references counted, the index after
-  every way a name ends, the fallbacks (identity 0, references at their
-  maximum), `KERN_RIGHT_EXISTS`; a seeded random run checking after every
-  operation that no two live names share a key and the index holds
-  exactly the live keys.
+  each case of item 1 and item 2 (a send-once and a send right to one
+  port: two names, in both orders, each one's references and end its own,
+  the kept slot's capability untouched by any arrival), references
+  counted, the index after every way a name ends, the fallbacks (identity
+  0, references at their maximum), `KERN_RIGHT_EXISTS`; a seeded random
+  run checking after every operation that no two live names share a key
+  and the index holds exactly the live keys, and at every arrival that no
+  slot but the landing slot is deleted or changed.
 - *Mutations:* the merge skipped; the badge left out of the key; the
-  identity left out; the index not cleared on deallocate; the weaker
-  right kept; the reference maximum not checked.
+  identity left out; the index not cleared on deallocate; a right without
+  GRANT given a key (arriving, and a fixed name's); a kept slot emptied
+  and filled again; the reference maximum not checked.
 - *On Joist:* glibctest: a right sent to oneself twice is one name with
   two references; a receive right's own port arriving gets its name;
   `getcwd` at the root, in a directory, after `chdir`; `stubfs`'s
@@ -1005,3 +1027,100 @@ step. A send right whose port dies still stays a send right.
   tests.
 
 Built by a P53 hand-off; then step 5, on its commit.
+
+### Step 4, part 2: one name per port (2026-12-12)
+
+The design accepted 2026-12-10, its item 2 replaced 2026-12-12; built by
+three P53 hand-offs (`/srv/joist/handoff/p7-names`, `p7-names2`,
+`p7-names3`). No kernel, `mm`, decision or Hurd file changed; glibc's
+`sysdeps/joist`, the model's tests, glibctest, `stubfs`, libports' test,
+the selftest list and `tools/phase7/mutants.sh`.
+
+- **The key and the index** (`joist-names.[ch]`): a port's key is its
+  endpoint's identity (0033: index and generation, from `cap_read`) and
+  its badge. An index of twice the names (open addressing, backward-shift
+  removal) maps a key to the task's name for it. A key enters when a name
+  becomes a send right with SEND and GRANT, a receive right gets its badge
+  or a fixed name with SEND and GRANT is read at start-up; it leaves on
+  every way a name ends (`free_name`).
+- **A right arriving** (`__jn_arrived`, called by both of `joist-mig.c`'s
+  receive paths, which put the name it returns into the message): the
+  landed slot is read; a capability with SEND and GRANT to a port the task
+  already names is merged into that name, one reference more, the landed
+  slot given back. Otherwise the slot is a new name. Where Mach's rule
+  can't hold (references at the maximum, two fixed names with one port, a
+  badge used again: item 7), the second name is a *spare*, counted, and
+  becomes the key's name when the first ends; the key's name carries a
+  flag so that the search for a spare runs only when it has one.
+- **A right without GRANT has no key** (item 2 as replaced): a send-once
+  right always gets a name of its own, never merged and never in the
+  index, also when it is to one of the task's own receive rights. The
+  design first kept "the stronger right" by deleting the kept slot and
+  deriving into it again; review found that a thread calling through that
+  name without the table's lock (`mig_call`) could meet the empty slot and
+  get MACH_SEND_INVALID_DEST for a live port (found by reading, never
+  reproduced). Now no live name's slot is emptied and filled again: a slot
+  is deleted only when its name stops being a send right, and filled only
+  when empty with no send right. The entry's `rights` field went with the
+  old rule. A plain send right given without GRANT also has a name of its
+  own, a difference from Mach written down in `joist-names.h`; glibc's own
+  senders never give one.
+- **`mach_port_insert_right`:** a copy under a name other than the
+  port's is `KERN_RIGHT_EXISTS`, as on Mach; under its own, one
+  reference more.
+- **`stubfs`'s work-round removed:** `ports_lookup_port` finds a
+  server's own port by its name; `dir_rename` and `dir_link` deallocate
+  their argument as libdiskfs does. `joist-names.h`'s list of differences
+  from Mach loses "two send rights, two names" and says why; it gains
+  item 7, the references-maximum spare and the send right without GRANT.
+- **Tests:** the model's `test_names.c` (7 new tests; the index and every
+  entry's key checked against the kernel after every step; at every
+  arrival, no slot but the landing slot deleted or changed; the property
+  test with rights of the task's own arriving, with and without GRANT:
+  123 merges and 68 names of their own a run); 10 new mutations, all
+  caught (487 in the list; the last full run, 485 of 485, was before item
+  2 was replaced; since then the 25 `names` mutations, all caught, and no
+  anchor stale). glibctest on Joist: a right sent to oneself twice is one
+  name, two references more; a receive right's own port arriving gets its
+  name; `insert_right`'s RIGHT_EXISTS; `getcwd` at the root, in a
+  directory and after `chdir`; `dir_rename` without the work-round. In
+  `kernel check` (131 selftests).
+- **What it costs** (KVM, 1 CPU, medians of 10 boots): a received right
+  about 250 ns more (`cap_read` and the look-up): a Call bringing back a
+  right to a port the task names 1 193 → 1 440 ns, `io_duplicate` 2 955 →
+  about 3 200 ns, `open` + `close` on `stubfs` 3 888 → about 4 100 ns.
+- **Found on the way:** clang made a clearing loop in `__jn_init` a call
+  to `memset`, an IFUNC, before a static program's IRELATIVE relocations
+  (the first lock is in `first_init`): every program jumped to 0 at
+  start-up. Code that runs that early must not call a string function,
+  not even implicitly (glibc's `inhibit_loop_to_libcall` is empty under
+  clang); the loop has an empty asm.
+- **libports' test** (the owner's answers, 2026-12-11 and 2026-12-12): its
+  servers and clients are one task, so a right a client gets back is now
+  the receive right's own name, dead once the port is destroyed, and a
+  call on it fails at the caller's end (MACH_SEND_INVALID_DEST, Mach's
+  rule) where the test checks the server's EOPNOTSUPP. The rights its
+  destroyed-port and destroyed-alias checks call on are now held by a
+  client in a task of its own (`libports-test/lpt-client.c`, `lptc.defs`),
+  which the test tells what to get, call and drop; every check is the
+  test's, unchanged. The root starts the client where it starts `stubfs`
+  (`GT_FS`), and the test has its port as its root directory port:
+  `glibcroot` unchanged. 21 of 21 (seeds 1-7 on 1, 2, 4 CPUs).
+- **glibc's `getcwd`** (the owner's answers, 2026-12-11 and 2026-12-12):
+  `sysdeps/joist/getcwd.c` is a copy of glibc's Hurd `getcwd.c` with three
+  faults of glibc's own mended, to be reported upstream (not yet): at the
+  root the size was never checked (`getcwd (buf, 1)` wrote the "/" one
+  byte before `buf` and succeeded; now `ERANGE`); a name that did not fit
+  the caller's size returned `ERANGE` with every port it held and the
+  array it had allocated; and a failure freed the allocated array only
+  when the size given was 0. glibctest checks the first, and that 300
+  failing `getcwd (NULL, n)` calls off the root leave the port names,
+  their references and the heap as they were. `tools/phase7/mutants.sh`
+  has a fifth mutant, the root's check taken out; caught.
+- **glibc's tests:** with `stubfs` 166 PASS (165 before: `io/tst-getcwd`
+  now passes, which needed both the identity comparison this step fixes
+  and the size check), 125 without, no other test's result different.
+- **Open, the owner's answer 2026-12-12:** three more leaks of glibc's own
+  in `getcwd.c`, on rarer failure paths (the two `io_identity` calls before
+  the loop failing; an entry's look-up failing; `realloc` failing): to be mended
+  in step 5's hand-off, and for the upstream report with the other three.

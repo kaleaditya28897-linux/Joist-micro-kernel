@@ -121,4 +121,27 @@ __joist_names_shrink (uint32_t leaf)
   return __joist_sys (JOIST_SYS_CSPACE_SHRINK, leaf, 0, 0, 0, NULL);
 }
 
+/* cap_read (Joist's call 24): RDX the type | the rights << 8, R8 the
+   badge, R10 an endpoint's identity (0033; a frame's size, which the
+   table doesn't ask).  */
+int
+__joist_names_read (uint32_t slot, uint32_t *type, uint32_t *rights,
+		    uint64_t *badge, uint64_t *ident)
+{
+  register uint64_t r10 __asm__ ("r10") = 0;
+  register uint64_t r8 __asm__ ("r8") = 0;
+  register uint64_t r9 __asm__ ("r9") = 0;
+  uint64_t rax = JOIST_SYS_CAP_READ, rdi = slot, rsi = 0, rdx = 0;
+  __asm__ volatile ("syscall"
+		    : "+a" (rax), "+D" (rdi), "+S" (rsi), "+d" (rdx),
+		      "+r" (r10), "+r" (r8), "+r" (r9)
+		    :
+		    : "rcx", "r11", "r12", "r13", "r14", "r15", "memory");
+  *type = (uint32_t) (rdx & 0xff);
+  *rights = (uint32_t) ((rdx >> 8) & 0xff);
+  *badge = r8;
+  *ident = *type == JOIST_OBJ_ENDPOINT ? r10 : 0;
+  return (int) rax;
+}
+
 #endif
