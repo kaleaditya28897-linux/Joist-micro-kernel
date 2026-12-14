@@ -1273,3 +1273,124 @@ isn't done; **threads' stacks are still never freed** (the `signals` mode's
 240 threads are its image's whole budget); `fork` must make the child's
 signal thread, fault thread and three ports anew (`_hurdsig_init` runs
 once; `setitimer`'s fork hook is the only part written for a second run).
+
+### Step 5, part 2: the design of freeing threads' stacks (2026-12-14, accepted)
+
+Accepted by the owner, 2026-12-14, as written, with items 6 (a supplied
+stack and `pthread_join`) and 7 (`setitimer`'s wait).
+
+On Joist a thread's stack stays mapped after the thread has ended, for the
+program's life: Phase 5 step 7 left it so, as htl does where the kernel has
+no `thread_terminate_release`. Each is two of `mm`'s regions (the stack
+and its guard page) and the pages it touched. `mm` gives a task 256 regions
+(`MM_REGIONS`), so a program can make little more than a hundred threads in
+all, however few run at once; then `pthread_create` returns EAGAIN. Step
+5's test image needs 768. A server that makes a thread per request would
+stop serving, so this is goal 1's, and it comes before step 6 (`fork` copies
+every region, the dead stacks' too). Only glibc's `sysdeps/joist` changes: no
+kernel, `mm` or decision change.
+
+**1. Why the thread can't do it itself.** The end of a thread is a system
+call made on its own stack. Unmapping first would take the stack from under
+it; and `vm_deallocate` takes the reservation table's lock, whose wait and
+release need a stack. So another thread unmaps it, and must know when the
+dying thread has used its stack for the last time. `terminated`
+(`__pthread_dealloc_finish`) doesn't say that: it is set by a function still
+running on the stack.
+
+**2. The last word.** 64 bytes at the top of each stack htl allocates are
+kept for a record (`pt-setup.c` starts the thread below them): the next
+record, the stack's base and size, its guard's size, and a word `off`. An
+ending thread puts its record on a list of idle stacks, `off` 0, before it
+takes its last lock (`__joist_thread_free_last`). Its very last step becomes
+a few instructions of assembly that use registers only: store 1 in `off`,
+then `cap_delete` of the thread's own capability, which ends it. After the
+store it touches no memory. Nothing else can use that stack then: its
+signal state has ended, so no handler is begun on it, and the kernel saves a
+thread's registers in its own memory. Whoever reads `off` as 1 may unmap the
+stack or give it to a new thread. If the delete fails, the thread stops at
+an illegal instruction, where today it asserts.
+
+**3. Used again, or unmapped.** `__pthread_stack_alloc` first looks for an
+idle stack of the size asked, with `off` 1; that also saves a new thread the
+`vm_map` and its first page faults. A stack used again isn't cleared, as in
+nptl. At most **16 idle stacks and 40 MiB of addresses** are kept (40 MiB is
+nptl's limit, about four stacks of the default 8 MiB; 16 because small stacks
+would otherwise keep hundreds of regions). What is over the limit is
+unmapped by the next thread to end or to be created, outside the list's
+lock; an ending thread does it while it can still make calls. If `mm` has
+no room for a new stack, every idle one is unmapped and the map tried once
+more before EAGAIN. Stacks whose threads are still between the list and
+`off` are counted when they are next looked at, so for a moment the total can
+pass the limit by the number of threads ending at once.
+
+**4. The guard page.** A stack used again may have been made with another
+guard size. The record keeps the old one; `stack_setup` compares, changes
+nothing if they are equal (one call to `mm` less), and otherwise makes the old
+guard accessible and protects the new one. A fresh stack's record reads as
+zeros.
+
+**5. Threads that never ran.** `pthread_create`'s failure paths end the
+kernel thread from outside; the stack is then unmapped directly, after the
+thread is gone. Today it leaks there too.
+
+**6. A stack the program supplied** (`pthread_attr_setstack`) isn't ours to
+free, but it has the same fault from the other side: `pthread_join` returns
+when the thread has *said* it is ending, while it still runs on the
+program's stack for some microseconds. POSIX lets the program reuse or free
+that memory after the join, and doing so can corrupt the ending thread. The
+Hurd has this too; read in the code, not seen. Proposed: for such a thread
+the last store of item 2 goes to `terminated`, and a Joist copy of
+`pt-join.c` waits for it (giving up the CPU a few times, then sleeping a
+millisecond at a time) before it returns. Threads on htl's own stacks join as
+they do now. For the owner's list of upstream reports.
+
+**7. `setitimer`'s wait.** Step 5's waits for an alarm on its way by giving up
+the CPU again and again, which lets only threads of the same priority run.
+Every glibc thread has the same priority today (`pthread_setschedparam` is
+ENOSYS), so it works; with priorities it could keep the timer's thread from
+ever running. The same wait as item 6's replaces it.
+
+**8. For step 6.** In a `fork`'s child only the calling thread exists, and no
+other thread's `off` will ever be stored: the child's fork hook must take
+every other thread's stack as idle. Written down here, built there.
+
+**9. Tests.**
+
+- glibctest, a new mode `stacks` on 1, 2 and 4 CPUs, with **`mm`'s default
+  256 regions**: 2 000 threads made and joined, 2 000 detached, and several
+  threads making and ending others at once, none refused; the program's
+  regions (`vm_region`'s walk) no more at the end than after the first
+  round and the limit. 60 threads alive at once, then ended: the idle
+  stacks come down to the limit at the next creation.
+- A stack used again with a larger, a smaller and no guard: a touch of the
+  guard is SIGSEGV, the pages above it are usable.
+- `pthread_create` failing at each of its steps: no region left behind.
+- A program's own stack overwritten as soon as `pthread_join` returns, many
+  times.
+- Mutants: `off` stored before the last use of the stack, and the idle list
+  taken without looking at `off` (both with a build that unmaps at once); no
+  limit; the old guard left; a failed creation's stack left; the join's wait
+  taken out.
+- The `signals` image's `MM_REGIONS` and `GT_MM_TABLES` brought back down as
+  far as they go. `kernel check`, glibc's signal/posix/rt/htl tests and
+  libports' seeds, no result worse; `tlsbench`'s `pthread_create` and
+  create-and-join before and after.
+
+**10. How it ranks.** Goal 1: a long-running program no longer runs out of
+threads. Goal 3: joins on a supplied stack as POSIX has them. Goal 4: one
+more copied htl file (`pt-join.c`). Goal 5: expected to make creating a thread
+cheaper; to be measured.
+
+**Rejected:**
+
+- *A kernel call that ends a thread and unmaps its stack* (Mach's way):
+  `mm` owns the mappings, not the kernel (0023).
+- *A thread that only frees stacks:* one more thread in every program, and
+  stacks wait for it to be scheduled.
+- *Unmapping always, keeping none:* simpler, but each creation pays for the
+  map and the faults again.
+- *Keeping each stack with htl's thread structure,* which is reused already:
+  a program that once had 200 threads would keep 200 stacks.
+
+Built by a P53 hand-off, on step 5's commit.
