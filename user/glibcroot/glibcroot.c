@@ -85,7 +85,14 @@
  * With GT_PROC too (step 5's, the design's item 1; no step 4 test builds
  * it), module 6 is procstub (user/procstub), started as stubfs is, which
  * hands the root the first process's port; the program gets it as
- * INIT_PORT_PROC, with which glibc starts its signal thread. */
+ * INIT_PORT_PROC, with which glibc starts its signal thread.
+ *
+ * With GT_SIGV too (Phase 7 step 5; with GT_PROC and GT_FS_VICTIM), the
+ * second client is a process as well: procstub is started as "procstub 2",
+ * hands over a second process's port (the first one's child, in its
+ * session), and the second client, started as "glibctest sigvictim", gets
+ * it as INIT_PORT_PROC. The program signals it (stopped, continued, ended
+ * by a signal's default action); its end is no failure then. */
 #define TEST_NAME "glibcroot"
 #ifdef GT_PAGER
 #define GT_HELLO 1
@@ -180,6 +187,7 @@ _Static_assert(GT_STACK_PAGES >= 1u && GT_STACK_PAGES <= 768u, "the stack must f
 #define GT_STUBREG      47200u /* stubreg.defs' routine */
 #define STUBREG_FS      1
 #define STUBREG_PROC    2
+#define STUBREG_PROC2   3 /* GT_SIGV: the second client's process port */
 
 /* Hurd's numbers (hurd/hurd_types.h). */
 #define INIT_PORT_CRDIR 0u
@@ -309,13 +317,25 @@ static uint64_t put_args(uint64_t nmods, uint64_t *s, uint64_t *v)
 #ifdef GT_FS
     if (lay_mod == GT_MOD_PROCSTUB) {
         v[0] = put_str(s, "procstub");
+#ifdef GT_SIGV
+        /* A second process, the first one's child: the second client's. */
+        v[1] = put_str(s, "2");
+        v[2] = 0;
+        v[3] = 0;
+        return 2;
+#else
         v[1] = 0;
         v[2] = 0;
         return 1;
+#endif
     }
     if (lay_mod == GT_MOD_VICTIM) {
         v[0] = put_str(s, "glibctest");
+#ifdef GT_SIGV
+        v[1] = put_str(s, "sigvictim");
+#else
         v[1] = put_str(s, "filesvictim");
+#endif
         v[2] = 0;
         v[3] = 0;
         return 2;
@@ -423,6 +443,13 @@ static uint64_t lay_out(uint64_t task, uint64_t entry, uint64_t nmods)
         put32(4u * INIT_PORT_CWDIR, GT_SLOT_CWDIR);
 #ifdef GT_PROC
         if (lay_mod == 1) {
+            put32(4u * INIT_PORT_PROC, GT_SLOT_PROC);
+        }
+#endif
+#ifdef GT_SIGV
+        /* Phase 7 step 5: the second client a process too (procstub's
+         * second), so that the program can signal it. */
+        if (lay_mod == GT_MOD_VICTIM) {
             put32(4u * INIT_PORT_PROC, GT_SLOT_PROC);
         }
 #endif
@@ -608,13 +635,13 @@ static void landed(uint64_t caps)
 /* stubreg.defs' server (joistmig's, GLIBC_FS) and its routine: a stub's
  * first port, kept (the slot it landed in). */
 int stubreg_server(struct joist_mig_msg *in, struct joist_mig_msg *out) __attribute__((weak));
-static uint64_t stub_port[3]; /* by STUBREG_* */
+static uint64_t stub_port[4]; /* by STUBREG_* */
 static int stub_exited[3];    /* stubfs, procstub, the second client: ended (never, in a good run) */
 static uint64_t victim_kill(int mid_request);
 int stub_register(uint32_t boot, int kind, uint32_t port);
 int stub_register(uint32_t boot, int kind, uint32_t port)
 {
-    if ((kind != STUBREG_FS && kind != STUBREG_PROC) || port == 0 || stub_port[kind] != 0 ||
+    if ((kind != STUBREG_FS && kind != STUBREG_PROC && kind != STUBREG_PROC2) || port == 0 || stub_port[kind] != 0 ||
         boot != (kind == STUBREG_FS ? GT_BADGE_FS : GT_BADGE_PROC)) {
         return 0x40000016; /* EINVAL */
     }
@@ -1436,6 +1463,9 @@ static void stub_start(unsigned n, uint64_t mod, uint64_t badge, uint64_t nmods)
     if (mod == GT_MOD_VICTIM) {
         must(j_cap_give(k->task, stub_port[STUBREG_FS], GT_SLOT_CRDIR, J_R_SEND | J_R_GRANT), "cap_give (the second client's root directory)");
         must(j_cap_give(k->task, stub_port[STUBREG_FS], GT_SLOT_CWDIR, J_R_SEND | J_R_GRANT), "cap_give (its working directory)");
+#ifdef GT_SIGV
+        must(j_cap_give(k->task, stub_port[STUBREG_PROC2], GT_SLOT_PROC, J_R_SEND | J_R_GRANT), "cap_give (the second client's process port)");
+#endif
     }
     must(j_thread_spawn(k->task, k->thread, entry, sp), "thread_spawn (a stub)");
     must(j_cap_give(k->task, k->task, 1, J_R_ALL), "cap_give (a stub's own)");
@@ -1459,9 +1489,12 @@ static void stubs_start(uint64_t task, uint64_t nmods)
 #else
     stub_port[STUBREG_PROC] = ~0ull; /* none wanted */
 #endif
+#ifndef GT_SIGV
+    stub_port[STUBREG_PROC2] = ~0ull; /* none wanted */
+#endif
     uint64_t t0, now, ncpu;
     must(j_clock(&t0, &ncpu), "clock");
-    while (stub_port[STUBREG_FS] == 0 || stub_port[STUBREG_PROC] == 0) {
+    while (stub_port[STUBREG_FS] == 0 || stub_port[STUBREG_PROC] == 0 || stub_port[STUBREG_PROC2] == 0) {
         must(j_clock(&now, &ncpu), "clock");
         if (now - t0 >= GT_WAIT_NS || stub_exited[0] || stub_exited[1]) {
             die("a stub ended or never handed over its port");
@@ -1487,7 +1520,8 @@ static void stubs_start(uint64_t task, uint64_t nmods)
 #ifdef GT_FS_VICTIM
     stub_start(2, GT_MOD_VICTIM, GT_BADGE_VICTIM, nmods);
     victim_live = 1;
-    run_base.threads += 1u; /* its one thread (no signal thread: no process port) */
+    run_base.threads += 1u; /* its one thread (no signal thread: no process port; with GT_SIGV it has
+                             * one, but with GT_FS the count isn't what says the program ended) */
     j_puts("glibcroot: the second client started\n");
 #endif
 }
@@ -1550,6 +1584,9 @@ static void stubs_end(void)
     (void)j_cap_delete(stub_port[STUBREG_FS]);
 #ifdef GT_PROC
     (void)j_cap_delete(stub_port[STUBREG_PROC]);
+#endif
+#ifdef GT_SIGV
+    (void)j_cap_delete(stub_port[STUBREG_PROC2]);
 #endif
     for (unsigned i = 0; i < 2u; i++) {
         if (land[i] != 0) {
@@ -1719,7 +1756,12 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     (void)j_cap_delete(k.sc);
     (void)j_cap_delete(k.task);
 #ifdef GT_FS
+#ifdef GT_SIGV
+    /* The second client ends by the program's signals: that is the test. */
+    check(!stub_exited[0] && !stub_exited[1], "a stub ended before the program");
+#else
     check(!stub_exited[0] && !stub_exited[1] && !stub_exited[2], "a stub ended before the program");
+#endif
     stubs_end();
 #endif
     int more = 1;

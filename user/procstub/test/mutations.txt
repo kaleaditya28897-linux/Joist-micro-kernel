@@ -1,0 +1,151 @@
+# Injected bugs in ../proctab.c that the host test must catch (make mutate).
+# Each block: '== name FILE' (FILE relative to user/procstub/), then
+# '-- find' and the text (found exactly once), then '-- replace' and its
+# replacement. Phase 7 step 5 (the work's item 5: "one for procstub's
+# argument checks"): each takes away one check of what a client sends, or
+# one rule of the table.
+
+== caller-index-unchecked proctab.c
+-- find
+    return i >= 0 && (uint32_t)i < PROCSTUB_PROCS && t->p[i].used;
+-- replace
+    return t->p[i].used;
+
+== caller-not-in-use proctab.c
+-- find
+    return i >= 0 && (uint32_t)i < PROCSTUB_PROCS && t->p[i].used;
+-- replace
+    return i >= 0 && (uint32_t)i < PROCSTUB_PROCS;
+
+== pgrppids-count-unchecked proctab.c
+-- find
+            if (count < max) {
+                pids[count] = t->p[k].pid;
+            }
+-- replace
+            pids[count] = t->p[k].pid;
+
+== pgrp-negative-taken proctab.c
+-- find
+    if (pgrp < 0) {
+        return t->e.einval;
+    }
+-- replace
+
+== pgrp-of-nobody-found proctab.c
+-- find
+    if (count == 0) {
+        return t->e.esrch;
+    }
+-- replace
+
+== pid-below-the-first-looked-up proctab.c
+-- find
+    if (pid < PT_FIRST_PID) {
+        return -1;
+    }
+    for (uint32_t i = 0; i < PROCSTUB_PROCS; i++) {
+        if (t->p[i].used && t->p[i].pid == pid) {
+-- replace
+    for (uint32_t i = 0; i < PROCSTUB_PROCS; i++) {
+        if (t->p[i].pid == pid) {
+
+== msgport-of-pid-0-the-caller proctab.c
+-- find
+    int k = pt_by_pid(t, pid);
+    if (k < 0 || t->p[k].exited) {
+-- replace
+    int k = named(t, i, pid);
+    if (k < 0 || t->p[k].exited) {
+
+== msgport-of-the-exited proctab.c
+-- find
+    if (k < 0 || t->p[k].exited) {
+-- replace
+    if (k < 0) {
+
+== stop-signal-unchecked proctab.c
+-- find
+    if (signo < 1 || signo > PT_MAX_SIGNO) {
+        return t->e.einval;
+    }
+-- replace
+
+== stop-signal-upper-bound proctab.c
+-- find
+    if (signo < 1 || signo > PT_MAX_SIGNO) {
+-- replace
+    if (signo < 1) {
+
+== stop-of-the-exited proctab.c
+-- find
+    if (t->p[i].exited) {
+        return t->e.esrch;
+    }
+    t->p[i].stopped = 1;
+-- replace
+    t->p[i].stopped = 1;
+
+== exit-status-unchecked proctab.c
+-- find
+    if ((status & 0xff) == WSTOPPED_BYTE || (status & ~0xffff) != 0) {
+        return t->e.einval;
+    }
+-- replace
+
+== exit-status-wide proctab.c
+-- find
+    if ((status & 0xff) == WSTOPPED_BYTE || (status & ~0xffff) != 0) {
+-- replace
+    if ((status & 0xff) == WSTOPPED_BYTE) {
+
+== exit-leaves-stopped proctab.c
+-- find
+    t->p[i].exited = 1;
+    t->p[i].stopped = 0;
+-- replace
+    t->p[i].exited = 1;
+
+== dostop-without-a-thread proctab.c
+-- find
+    if (!have_thread) {
+        return t->e.einval;
+    }
+-- replace
+
+== setowner-flag-unchecked proctab.c
+-- find
+    if (clear != 0 && clear != 1) {
+        return t->e.einval;
+    }
+-- replace
+
+== parent-unchecked proctab.c
+-- find
+    if (parent != -1 && !valid(t, parent)) {
+        return -1;
+    }
+-- replace
+    if (parent != -1 && (parent < 0 || (uint32_t)parent >= PROCSTUB_PROCS)) {
+        return -1;
+    }
+
+== pid-used-again proctab.c
+-- find
+    if (valid(t, i)) {
+        t->p[i] = (struct pt_proc){0};
+    }
+-- replace
+    if (valid(t, i)) {
+        if (t->p[i].pid == t->next_pid - 1) {
+            t->next_pid--;
+        }
+        t->p[i] = (struct pt_proc){0};
+    }
+
+== no-pid-left-unchecked proctab.c
+-- find
+    if (t->next_pid < PT_FIRST_PID || t->next_pid == INT32_MAX) {
+        return -1; /* no pid left: never used again */
+    }
+-- replace

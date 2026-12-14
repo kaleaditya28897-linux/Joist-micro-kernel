@@ -39,6 +39,8 @@
    step 3): its record, as for every Joist lock.  */
 #define JG_CRIT_ENTER() __joist_crit_enter (__joist_thread_self ())
 #define JG_CRIT_LEAVE() __joist_crit_leave (__joist_thread_self ())
+#define JG_WAIT_ENTER() __joist_wait_enter (__joist_thread_self ())
+#define JG_WAIT_LEAVE() __joist_wait_leave (__joist_thread_self ())
 #include "joist-gsync.c"
 
 #define JOIST_SYS_SIGNAL	14
@@ -124,22 +126,62 @@ rtld_hidden_def (__joist_thread_make)
 /* Its names under one lock: a wait for the lock needs T whole when T is
    the calling thread's own (pt-thread-terminate.c).  Its reply object
    too: a reply still saved there wakes its caller (E_PEER) as it goes.  */
-void
-__joist_thread_free (struct joist_thread *t)
+static void
+thread_free_locked (struct jn_table *tab, struct joist_thread *t)
 {
-  uint32_t names[4] = { t->sig_htl, t->sig_gsync, t->recv, t->reply_obj };
-  struct jn_table *tab = __joist_ports_lock ();
-  for (unsigned int i = 0; i < 4; i++)
+  uint32_t names[5] = { t->sig_htl, t->sig_gsync, t->sig_wake, t->recv,
+			t->reply_obj };
+  for (unsigned int i = 0; i < 5; i++)
     if (names[i] != 0)
       {
 	(void) __joist_sys (JOIST_SYS_CAP_DELETE, names[i], 0, 0, 0, NULL);
 	__jn_unpin (tab, names[i]);
       }
+}
+
+void
+__joist_thread_free (struct joist_thread *t)
+{
+  struct jn_table *tab = __joist_ports_lock ();
+  thread_free_locked (tab, t);
   __joist_ports_unlock ();
-  t->recv = t->sig_gsync = t->sig_htl = 0;
+  t->recv = t->sig_gsync = t->sig_htl = t->sig_wake = 0;
   t->reply_obj = t->reply_saved = 0;
 }
 rtld_hidden_def (__joist_thread_free)
+
+/* The same for an ending thread's own record T, and its thread
+   capability THREAD's name forgotten (__joist_thread_forget's result),
+   under ONE hold of the names lock, the last lock the thread takes
+   (pt-thread-terminate.c).  T is whole until the lock is held: the wait
+   for it is on T's notification.  A thread that waited for a lock after
+   its notification was given back made another (a wait does, for a
+   record that has none: __joist_gsync_wait_call), which nothing gave
+   back; and making it takes the names lock, so a wait for that lock made
+   one more at each turn of its own wait (seen: Phase 7 step 5's faults
+   found in review: 224 notifications left by 52 ending threads, 4 CPUs;
+   the program's quota of objects ran out and pthread_create was refused).
+   After it the thread waits for nothing: the unlock wakes, and the
+   section's end polls the signal thread if the thread was marked, a Call
+   on registers alone.  */
+kern_return_t
+__joist_thread_free_last (struct joist_thread *t, thread_t thread)
+{
+  struct jn_table *tab = __joist_ports_lock ();
+  uint32_t type;
+  thread_free_locked (tab, t);
+  int known = __jn_type (tab, thread, &type) == JN_OK;
+  if (known)
+    __jn_unpin (tab, thread);
+  /* Gone from T before the lock is let go, as __joist_thread_free
+     leaves them: another thread's wake of this one (its record's names)
+     must not signal a name that is somebody else's by then.  */
+  t->recv = t->sig_gsync = t->sig_htl = t->sig_wake = 0;
+  t->reply_obj = t->reply_saved = 0;
+  __joist_ports_unlock ();
+  return known ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
+}
+rtld_hidden_def (__joist_thread_free_last)
 
 static uint64_t
 now (void)
@@ -194,9 +236,76 @@ reply_save (struct joist_thread *t)
   return 0;
 }
 
+/* A thread's wait on its own notification (Phase 7 step 5): the kernel's
+   Wait, from a stub whose places the signal thread knows.  MARK (the
+   thread's crit_pending while its waiter is in a futex queue and the
+   wait's end would act on the mark: __joist_thread_wait; a zero
+   otherwise) is looked at just before the call: set, there is no wait
+   and the result is "aborted".  A thread stopped between that look and
+   the call (__joist_wait_about_to up to __joist_wait_sys) can't see a
+   mark set then: the signal thread moves it to __joist_wait_in_trap
+   itself, with that result (joist-intr.c's __joist_sig_prepare; as
+   joist-mig.c's joist_call).  */
+extern uint64_t joist_wait_call (uint32_t recv, uint64_t timeout,
+				 uint64_t *bits, const uint32_t *mark)
+  attribute_hidden;
+extern const char __joist_wait_about_to[] attribute_hidden;
+extern const char __joist_wait_sys[] attribute_hidden;
+extern const char __joist_wait_in_trap[] attribute_hidden;
+__asm__ (".text\n"
+	 ".type joist_wait_call, @function\n"
+	 ".hidden joist_wait_call\n"
+	 "joist_wait_call:\n"
+	 "	pushq %rbx\n"
+	 "	pushq %rbp\n"
+	 "	pushq %r12\n"
+	 "	pushq %r13\n"
+	 "	pushq %r14\n"
+	 "	pushq %r15\n"
+	 "	movq %rdx, %rbx\n"		/* &bits */
+	 "	movq %rcx, %rbp\n"		/* the mark (the call clobbers rcx) */
+	 "	xorl %edx, %edx\n"
+	 "	xorl %r10d, %r10d\n"
+	 "	xorl %r8d, %r8d\n"
+	 "	xorl %r9d, %r9d\n"
+	 "	movl $15, %eax\n"		/* JOIST_SYS_WAIT */
+	 ".hidden __joist_wait_about_to\n"
+	 "__joist_wait_about_to:\n"
+	 "	cmpl $0, (%rbp)\n"
+	 "	jne 2f\n"
+	 ".hidden __joist_wait_sys\n"
+	 "__joist_wait_sys:\n"
+	 "	syscall\n"
+	 ".hidden __joist_wait_in_trap\n"
+	 "__joist_wait_in_trap:\n"
+	 "	movq %rdx, (%rbx)\n"
+	 "	popq %r15\n"
+	 "	popq %r14\n"
+	 "	popq %r13\n"
+	 "	popq %r12\n"
+	 "	popq %rbp\n"
+	 "	popq %rbx\n"
+	 "	ret\n"
+	 "2:	movl $14, %eax\n"		/* JOIST_E_ABORTED */
+	 "	xorl %edx, %edx\n"
+	 "	jmp __joist_wait_in_trap\n"
+	 ".size joist_wait_call, .-joist_wait_call\n");
+_Static_assert (JOIST_SYS_WAIT == 15 && JOIST_E_ABORTED == 14,
+		"joist_wait_call's numbers");
+
+void
+__joist_wait_intr_pcs (uintptr_t pc[3])
+{
+  pc[0] = (uintptr_t) __joist_wait_about_to;
+  pc[1] = (uintptr_t) __joist_wait_sys;
+  pc[2] = (uintptr_t) __joist_wait_in_trap;
+}
+rtld_hidden_def (__joist_wait_intr_pcs)
+
 int
 __joist_thread_wait (struct joist_thread *t, uint64_t bit, uint64_t timeout)
 {
+  static const uint32_t no_mark;
   if (t->kept & bit)
     {
       t->kept &= ~bit;
@@ -219,7 +328,24 @@ __joist_thread_wait (struct joist_thread *t, uint64_t bit, uint64_t timeout)
 	  left = deadline - n;
 	}
       uint64_t bits = 0;
-      uint64_t e = __joist_sys (JOIST_SYS_WAIT, t->recv, left, 0, 0, &bits);
+      /* The mark is looked at only when the end of this wait would act on
+	 it: the waiter in a futex queue, and the thread in no critical
+	 section and no Call's region (the test __joist_wait_leave makes,
+	 which then clears the mark and polls).  A wait for a Joist lock is
+	 inside a critical section (the names lock's inside a Call's region
+	 too): a mark set there stays set until the section ends, so a wait
+	 that looked at it returned "aborted" at once, each time it was made
+	 again, until the lock was free: a marked thread span where it
+	 should have waited, and kept a holder of lower priority on the same
+	 CPU from ever running (found in review, 2026-12-13).  Such a wait
+	 looks at nothing and is ended by nothing: the signal thread only
+	 marks a thread in a critical section (__joist_sig_prepare), and the
+	 mark is acted on when the count reaches 0 (__joist_crit_leave, or
+	 the region's end).  The three are the thread's own, written by it
+	 alone, so they are as read here when the stub looks at the mark.  */
+      int look = t->in_wait != 0 && t->crit == 0 && t->in_ipc == 0;
+      uint64_t e = joist_wait_call (t->recv, left, &bits,
+				    look ? &t->crit_pending : &no_mark);
       if (e == JOIST_E_STATE && reply_save (t) == 0)
 	continue;		/* serving a call: its reply saved, again */
       if (e == JOIST_E_ABORTED)
@@ -267,21 +393,51 @@ __joist_gsync_wait (uint64_t notif, uint64_t timeout)
   return e == JOIST_E_ABORTED ? JOIST_WAIT_ABORTED : e != JOIST_OK;
 }
 
-/* The mark the signal thread left found as the calling thread T leaves
-   its last critical section (joist-thread.h; Phase 7 step 3, the
-   design's item 1).  The Hurd's _hurd_critical_section_unlock then posts
-   the pending signals to the task's message port (msg_sig_post), so that
-   the signal thread delivers them now.  There is no signal thread yet
-   (Phase 7 step 5 brings it, and this post with it): until then the mark
-   is cleared and counted, which is all a test can see, and nothing is
-   delivered.  No lock and no wait: it runs as the last lock is let go,
-   anywhere a Joist lock is taken.  */
+/* A thread lowered its count to 0 with the mark set (joist-thread.h): a
+   signal came for it while it held a Joist lock, or while it was in a
+   Call the signal thread could not end (hurdsig.c), and waits in its
+   sigstate.  The mark is cleared and counted, then libc's hook polls the
+   signal thread (Phase 7 step 5: msg_sig_post with signal 0, what the
+   Hurd's _hurd_critical_section_unlock does), which delivers what is
+   pending now: the thread holds no Joist lock here, so the poll's own RPC
+   and the handler's are safe.  A program with no signal thread has no
+   hook.  It runs as the last lock is let go, anywhere a Joist lock is
+   taken.  */
+void (*__joist_crit_hook) (void);
+rtld_hidden_data_def (__joist_crit_hook)
+
 void
 __joist_crit_pending (struct joist_thread *t)
 {
   __joist_crit_clear (t);
+  void (*hook) (void) = __joist_crit_hook;
+  if (hook != NULL)
+    hook ();
 }
 rtld_hidden_def (__joist_crit_pending)
+
+/* T's capability to signal JOIST_BIT_SIGWAKE (Phase 7 step 5): minted
+   from its notification at its first need, kept until the thread ends.  */
+uint32_t
+__joist_thread_sigwake (struct joist_thread *t)
+{
+  if (t->sig_wake != 0)
+    return t->sig_wake;
+  if (t->recv == 0 && __joist_thread_make (t, t->self) != 0)
+    return 0;
+  uint32_t s = 0;
+  if (pinned (&s) != JN_OK)
+    return 0;
+  if (__joist_sys (JOIST_SYS_CAP_MINT, t->recv, s, JOIST_R_SEND,
+		   JOIST_BIT_SIGWAKE, NULL) != JOIST_OK)
+    {
+      unpin (s);
+      return 0;
+    }
+  t->sig_wake = s;
+  return s;
+}
+rtld_hidden_def (__joist_thread_sigwake)
 
 uint64_t
 __joist_gsync_now (void)

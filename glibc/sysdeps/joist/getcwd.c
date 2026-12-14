@@ -15,10 +15,10 @@
    License along with the GNU C Library; if not, see
    <https://www.gnu.org/licenses/>.  */
 
-/* Joist's copy of sysdeps/mach/hurd/getcwd.c (Phase 7 step 4, part 2;
-   glibc 2.43's, with Joist's patch 0007: its cleanup a macro), changed in
-   three places, each a fault of glibc's own in the Hurd's file, not
-   Joist's (the Hurd has all three too).  To be reported upstream; this
+/* Joist's copy of sysdeps/mach/hurd/getcwd.c (Phase 7 step 4, part 2, and
+   step 5; glibc 2.43's, with Joist's patch 0007: its cleanup a macro),
+   changed in six places, each a fault of glibc's own in the Hurd's file,
+   not Joist's (the Hurd has all six too).  To be reported upstream; this
    copy goes when glibc's file has them mended.
 
    1. At the root, the size was never checked.  When the directory is
@@ -48,7 +48,33 @@
       (a look-up or io_identity failing, a directory unlinked) leaked
       them.  Here the array is freed whenever getcwd allocated it
       (ALLOCATED), whatever SIZE was, and never when it is the
-      caller's.  */
+      caller's.
+
+   4. The two early failures leaked the array.  When the root
+      directory's io_identity failed (a program with no root directory
+      port, for one), or the directory's own, the original returned with
+      the array it had just allocated (getcwd (NULL, n), any n) still
+      allocated.  Here it is freed first, if getcwd allocated it.
+
+   5. A failed look-up of a directory entry leaked two ports.  In the
+      search of the parent directory, when the look-up of an entry failed
+      the original went to `lose', past the two lines that give back the
+      parent's identity port and its filesystem's (DOTID, DOTDEVID), which
+      every other failure there goes through (inner_errlose).  Here they
+      are given back first; errno stays the look-up's.
+
+   6. A failed realloc leaked everything but the array.  With no size
+      given (SIZE 0), when the array had to grow and realloc failed, the
+      original freed the array and returned: every port held (the parent
+      directory; DOTID, DOTDEVID; THISID, THISDEVID; ROOTID) and the
+      directory data stayed.  Here DOTID and DOTDEVID are given back and
+      the rest goes the way of every failure (lose: the array, which
+      realloc left as it was, then cleanup); errno stays as realloc left
+      it.
+
+   On every failing path errno is the failure's own: what gives things
+   back afterwards (free, mach_port_deallocate, vm_deallocate) runs with
+   errno kept (`lose' and the places marked put it back).  */
 
 #include <errno.h>
 #include <sys/types.h>
@@ -133,7 +159,13 @@ __hurd_canonicalize_directory_name_internal (file_t thisdir,
 
   if (err = __USEPORT (CRDIR, __io_identity (port,
 					     &rootid, &rootdevid, &rootino)))
-    return __hurd_fail (err), NULL;
+    {
+      /* Joist: the array, if it was allocated here (the original
+	 returned with it; fault 4).  Before errno is set.  */
+      if (allocated)
+	free (file_name);
+      return __hurd_fail (err), NULL;
+    }
   __mach_port_deallocate (__mach_task_self (), rootdevid);
 
   /* Stat the port to the directory of interest.  */
@@ -141,6 +173,9 @@ __hurd_canonicalize_directory_name_internal (file_t thisdir,
   if (err = __io_identity (thisdir, &thisid, &thisdevid, &thisino))
     {
       __mach_port_deallocate (__mach_task_self (), rootid);
+      /* Joist: and the array (fault 4).  */
+      if (allocated)
+	free (file_name);
       return __hurd_fail (err), NULL;
     }
 
@@ -230,7 +265,16 @@ __hurd_canonicalize_directory_name_internal (file_t thisdir,
 		  file_t id, devid;
 		  ino64_t fileno;
 		  if (try == MACH_PORT_NULL)
-		    goto lose;
+		    {
+		      /* Joist: DOTID and DOTDEVID first (the original went
+			 to `lose' with them held; fault 5), errno the
+			 look-up's.  */
+		      int saved = errno;
+		      __mach_port_deallocate (__mach_task_self (), dotid);
+		      __mach_port_deallocate (__mach_task_self (), dotdevid);
+		      __set_errno (saved);
+		      goto lose;
+		    }
 		  err = __io_identity (try, &id, &devid, &fileno);
 		  __mach_port_deallocate (__mach_task_self (), try);
 		  if (err)
@@ -282,8 +326,17 @@ __hurd_canonicalize_directory_name_internal (file_t thisdir,
 		  buf = realloc (file_name, size);
 		  if (buf == NULL)
 		    {
-		      free (file_name);
-		      return NULL;
+		      /* Joist: not a return with the array alone freed (the
+			 original's; fault 6).  FILE_NAME is still the array
+			 (a failed realloc leaves it), which `lose' frees
+			 (SIZE 0: getcwd allocated it) with everything
+			 cleanup gives back; DOTID and DOTDEVID here.  errno
+			 as realloc left it.  */
+		      int saved = errno;
+		      __mach_port_deallocate (__mach_task_self (), dotid);
+		      __mach_port_deallocate (__mach_task_self (), dotdevid);
+		      __set_errno (saved);
+		      goto lose;
 		    }
 		  file_namep = &buf[offset + size / 2];
 		  file_name = buf;
@@ -337,9 +390,14 @@ __hurd_canonicalize_directory_name_internal (file_t thisdir,
   /* Joist: whatever SIZE was (the original: only when it was 0, so
      getcwd (NULL, n) leaked its array on every failure), and never the
      caller's.  */
-  if (allocated)
-    free (file_name);
-  cleanup ();
+  {
+    /* (errno is the failure's: nothing below may change it.)  */
+    int saved = errno;
+    if (allocated)
+      free (file_name);
+    cleanup ();
+    __set_errno (saved);
+  }
   return NULL;
 #undef cleanup
 }

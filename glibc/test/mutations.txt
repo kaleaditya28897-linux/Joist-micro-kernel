@@ -68,6 +68,7 @@
       if (load_relaxed (&self->queued) == 0)
 	{
 	  bucket_unlock (b);
+	  JG_WAIT_LEAVE ();
 	  return JG_WOKEN;
 	}
 -- replace
@@ -380,22 +381,26 @@
 
 == crit-mark-ignored sysdeps/joist/joist-thread.h
 -- find
-  if (n == 0 && __atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED))
+  if (n == 0 && __atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED)
+      && t->in_ipc == 0 && t->in_wait == 0)
 -- replace
   if (0)
 
 == crit-hook-at-any-depth sysdeps/joist/joist-thread.h
 -- find
-  if (n == 0 && __atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED))
+  if (n == 0 && __atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED)
+      && t->in_ipc == 0 && t->in_wait == 0)
 -- replace
-  if (__atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED))
+  if (__atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED)
+      && t->in_ipc == 0 && t->in_wait == 0)
 
 == crit-mark-read-before-count sysdeps/joist/joist-thread.h
 -- find
   uint32_t n = t->crit - 1;
   __atomic_store_n (&t->crit, n, __ATOMIC_RELAXED);
   __atomic_signal_fence (__ATOMIC_SEQ_CST);
-  if (n == 0 && __atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED))
+  if (n == 0 && __atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED)
+      && t->in_ipc == 0 && t->in_wait == 0)
     __joist_crit_pending (t);
 -- replace
   uint32_t n = t->crit - 1;
@@ -404,7 +409,7 @@
   for (volatile int i = 0; i < 8; i++)
     ;
   __atomic_store_n (&t->crit, n, __ATOMIC_RELAXED);
-  if (n == 0 && p)
+  if (n == 0 && p && t->in_ipc == 0 && t->in_wait == 0)
     __joist_crit_pending (t);
 
 == crit-hook-keeps-mark sysdeps/joist/joist-thread.h

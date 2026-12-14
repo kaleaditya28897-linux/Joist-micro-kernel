@@ -934,6 +934,43 @@ static void names(void)
     check(allfail && okfit && pn0 != 0 && pn1 == pn0 && pr1 == pr0,
           "names: 300 failing getcwd (NULL, n) off the root, each ERANGE, leave the port names and their references as they were");
     check(allfail && heap1 == heap0, "names: and the heap in use as it was (the array given back each time)");
+    /* The directory's own io_identity failing, after the root's worked
+     * (sysdeps/joist/getcwd.c's fourth change, Phase 7 step 5: glibc's own
+     * returned with the array it had allocated): the walk asked of a null
+     * port, with no buffer, size 0 and size 64. One of each first, as
+     * above; then 300: errno the failure's each time (the send to a null
+     * port: EIEIO), the port names, their references and the heap in use
+     * as they were. */
+    {
+        extern char *_hurd_canonicalize_directory_name_internal(file_t thisdir, char *buf, size_t size);
+        volatile size_t zero = 0, some = 64;
+        volatile mach_port_t nodir = MACH_PORT_NULL;
+        errno = 0;
+        char *n1 = _hurd_canonicalize_directory_name_internal(nodir, nobuf, zero);
+        int ne = errno;
+        char *n2 = _hurd_canonicalize_directory_name_internal(nodir, nobuf, some);
+        int nfail = n1 == NULL && n2 == NULL;
+        unsigned qn0 = 0, qn1 = 0;
+        unsigned long qr0 = 0, qr1 = 0;
+        port_census(&qn0, &qr0);
+        size_t qh0 = mallinfo2().uordblks;
+        for (int i = 0; i < 300; i++) {
+            errno = 0;
+            char *lf = _hurd_canonicalize_directory_name_internal(nodir, nobuf, i % 2 != 0 ? zero : some);
+            if (lf != NULL || errno != EIEIO) {
+                nfail = 0;
+                free(lf);
+            }
+        }
+        size_t qh1 = mallinfo2().uordblks;
+        port_census(&qn1, &qr1);
+        (void)snprintf(line, sizeof line,
+                       "files: (names: 300 getcwd walks from a null port: errno %d; port names %u, then %u; their references %lu, then %lu; the heap in use %lu, then %lu bytes)\n",
+                       ne, qn0, qn1, qr0, qr1, (unsigned long)qh0, (unsigned long)qh1);
+        gt_say(line);
+        check(nfail && ne == EIEIO && qn0 != 0 && qn1 == qn0 && qr1 == qr0 && qh1 == qh0,
+              "names: 300 getcwd walks whose directory's io_identity fails (a null port), each EIEIO, leave the port names, their references and the heap in use as they were");
+    }
     char *g3 = chdir("..") == 0 ? getcwd(cwd, sizeof cwd) : NULL;
     int ok3 = g3 != NULL && strcmp(g3, "/data") == 0;
     char *g4 = mkdir("/tmp/cwd", 0755) == 0 && chdir("/tmp/cwd") == 0 ? getcwd(cwd, sizeof cwd) : NULL;

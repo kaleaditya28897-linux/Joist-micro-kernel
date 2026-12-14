@@ -32,7 +32,9 @@ kern_return_t
 __thread_set_state (thread_t thread, int flavor, thread_state_t state,
 		    mach_msg_type_number_t count)
 {
-  if (flavor == i386_THREAD_STATE ? count < i386_THREAD_STATE_COUNT
+  /* i386_REGS_SEGS_STATE: as i386_THREAD_STATE (RPC_thread_get_state.c).  */
+  if (flavor == i386_THREAD_STATE || flavor == i386_REGS_SEGS_STATE
+      ? count < i386_THREAD_STATE_COUNT
       : flavor == i386_FSGS_BASE_STATE ? count < i386_FSGS_BASE_STATE_COUNT
       : 1)
     return KERN_INVALID_ARGUMENT;

@@ -16,5 +16,6 @@ void procstub_end(procstub_proc_t p);
 /* stubreg.defs' kinds. */
 #define STUBREG_FS   1
 #define STUBREG_PROC 2
+#define STUBREG_PROC2 3 /* "procstub 2": the second process's port */
 
 #endif

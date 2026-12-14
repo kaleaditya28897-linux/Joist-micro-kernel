@@ -21,6 +21,7 @@
  * critical sections and aborted waits) and "abortbench" (abortbench.c). */
 #include <errno.h>
 #include <mach.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -50,6 +51,7 @@ void gt_say(const char *s)
 int abort_mode(void);
 int abortbench(void);
 int files_mode(const char *mode);
+int signals_mode(const char *mode);
 
 static void check(int ok, const char *what)
 {
@@ -394,6 +396,9 @@ int main(int argc, char **argv)
     if (argc == 2 && strncmp(argv[1], "files", 5) == 0) {
         return files_mode(argv[1]);
     }
+    if (argc == 2 && strncmp(argv[1], "sig", 3) == 0) {
+        return signals_mode(argv[1]);
+    }
     say("glibc: main reached\n");
     check(argc == 2 && strcmp(argv[0], "glibctest") == 0 && strcmp(argv[1], "joist") == 0, "argv");
     const char *e = getenv("JOIST");
@@ -457,6 +462,37 @@ int main(int argc, char **argv)
     /* fork is refused in Phase 5 (the design's item 10): an error, not a
      * hang (glibc/sysdeps/joist/_Fork.c). */
     check(fork() == -1 && errno == ENOSYS, "fork refused");
+    /* getcwd with no root directory port (this program has none): the
+     * root's io_identity fails, the first thing getcwd asks. glibc's own
+     * returned there with the array it had just allocated
+     * (sysdeps/joist/getcwd.c's fourth change, Phase 7 step 5). With no
+     * buffer, size 0 (4097 bytes allocated) and size 64; one of each
+     * first (what malloc keeps for good), then 300: errno the failure's
+     * each time, the heap in use as it was. */
+    {
+        char *volatile nobuf = NULL;
+        volatile size_t zero = 0, some = 64;
+        errno = 0;
+        char *c1 = getcwd(nobuf, zero);
+        int ce = errno;
+        char *c2 = getcwd(nobuf, some);
+        int cfail = c1 == NULL && c2 == NULL && ce != 0;
+        size_t h0 = mallinfo2().uordblks;
+        for (int i = 0; i < 300; i++) {
+            errno = 0;
+            char *lf = getcwd(nobuf, i % 2 != 0 ? zero : some);
+            if (lf != NULL || errno != ce) {
+                cfail = 0;
+                free(lf);
+            }
+        }
+        size_t h1 = mallinfo2().uordblks;
+        char line[160];
+        (void)snprintf(line, sizeof line, "glibc: (getcwd with no root directory: errno %d; the heap in use %lu, then %lu bytes)\n", ce,
+                       (unsigned long)h0, (unsigned long)h1);
+        say(line);
+        check(cfail && ce == EIEIO && h1 == h0, "getcwd with no root directory: 300 failures, each EIEIO, the heap in use as it was");
+    }
 
     /* stdout is the root's console: io_write through joistmig's stubs. A
      * write longer than a message carries in line (4096 bytes) is written

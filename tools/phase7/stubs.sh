@@ -29,6 +29,7 @@
 #   HURDLIBS   tools/phase5/hurd-libs.sh's output
 #   STUBFS_CFLAGS (environment): more flags for stubfs
 #   STUBFS_SRC (environment): stubfs's sources from there, not user/stubfs
+#   PROCSTUB_SRC (environment): procstub's the same way
 #              (tools/phase7/mutants.sh: a mutant's copy)
 set -eu
 [ $# -eq 3 ] || { echo "usage: $0 GLIBCWORK HURDLIBS OUT" >&2; exit 2; }
@@ -63,6 +64,7 @@ stub() { # NAME "DEFS..." [OUTNAME "SOURCES..." "FLAGS..." "LIBS..."]
     libs=${6:-}
     P=$repo/user/$name
     [ "$name" = stubfs ] && P=${STUBFS_SRC:-$P}
+    [ "$name" = procstub ] && P=${PROCSTUB_SRC:-$P}
     G=$OUT/gen-$out
     rm -rf "$G"
     mkdir -p "$G"
@@ -129,9 +131,8 @@ stub() { # NAME "DEFS..." [OUTNAME "SOURCES..." "FLAGS..." "LIBS..."]
 
 stub stubfs "fs io" stubfs "stubfs.c fstree.c" "${STUBFS_CFLAGS:-}" "$HL/libpager.a"
 stub stubfs "fs io" stubfs-extra "stubfs.c fstree.c" "-DSTUBFS_EXTRA ${STUBFS_CFLAGS:-}" "$HL/libpager.a"
-# procstub is step 5's (the design's item 1): if it stops building, said,
-# and the rest goes on.
-(stub procstub "process") || echo "procstub: DID NOT BUILD (step 5's; no step 4 test uses it)"
+# procstub (Phase 7 step 5: its table is proctab.c, which the host tests).
+stub procstub "process" procstub "procstub.c proctab.c"
 
 # The root's side: stubreg's server, with glibc's types, as console.defs'
 # (tools/phase5/glibc-test.sh), freestanding.

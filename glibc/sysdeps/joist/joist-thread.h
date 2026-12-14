@@ -52,6 +52,9 @@
 /* A bit no one signals: a sleep's wait (clock_nanosleep.c), which only
    its time running out or an abort ends.  */
 #define JOIST_BIT_SLEEP		4u
+/* The signal thread's wake-up of a sigsuspend or sigtimedwait (Phase 7
+   step 5; the message the Hurd's sends to ss->suspended).  */
+#define JOIST_BIT_SIGWAKE	8u
 
 struct joist_thread
 {
@@ -85,10 +88,52 @@ struct joist_thread
   uint32_t crit;
   uint32_t crit_pending;	/* 1: a signal waits for CRIT to reach 0 */
   uint32_t crit_fired;		/* times __joist_crit_pending ran (tests) */
-  /* The port of the RPC the thread is in (Phase 7 step 3, the design's
-     item 2; the Hurd's ss->intr_port): set by __joist_mig_call just
-     before its Call, cleared just after; 0 when in none.  */
+  /* The port of the interruptible RPC the thread is in (Phase 7 step 3,
+     the design's item 2; the Hurd's ss->intr_port): set by
+     __joist_mig_intr_call just before its Call, cleared just after; 0 when
+     in none.  Phase 7 step 5: only the stubs of the Hurd's interruptible
+     interfaces set it (intr-rpc.h), as on the Hurd; the signal thread
+     clears it when the signal taken ends the RPC with EINTR (no
+     SA_RESTART), and a signal's frame keeps it across the handler.  */
   uint32_t intr_port;
+  /* Phase 7 step 5.  The port of the Call the thread is in, whichever
+     stub made it (joist-mig.c's mig_call), set just before the Call and
+     cleared just after: by it the signal thread knows the thread whose
+     own msg_sig_post it is serving.  */
+  uint32_t call_port;
+  /* 1 while what a Call holds for the thread outside its registers is in
+     use: from before the request's words go into the IPC buffer and its
+     receive slots are named to the kernel, until the reply's words are
+     out of the buffer (joist-mig.c's mig_call).  No handler runs on the
+     thread meanwhile (it would use the buffer and the slots for its own
+     RPCs): the signal thread, having ended the Call if it is an
+     interruptible RPC's, marks CRIT_PENDING, which the names lock mig_call
+     takes next finds.  One exception, the thread's own msg_sig_post being
+     served, whose reply has no words and no rights: answered, the handler
+     run with IN_IPC 0, and sigreturn sets it again.  Written by the
+     thread (and by the signal thread while it is suspended).  */
+  uint32_t in_ipc;
+  /* The thread's two windows as it last set them (thread_window: 0 read,
+     1 write; joist-mig.c's __joist_mig_window).  A handler's RPCs set and
+     clear them for themselves, so a signal's frame keeps them and
+     sigreturn sets them again (__joist_sig_restore).  */
+  uint64_t win_va[2];
+  uint64_t win_n[2];
+  /* The capability that signals JOIST_BIT_SIGWAKE to the thread (minted
+     at its first sigsuspend or sigtimedwait; the Hurd's ss->suspended is
+     its name while the thread waits): 0 none yet.  */
+  uint32_t sig_wake;
+  /* Nonzero while the thread's waiter is in a futex queue (joist-gsync.c's
+     __jg_wait, from before it queues itself until it is off the queue;
+     Phase 7 step 5).  No handler runs on the thread meanwhile: its own
+     lock waits would queue the one waiter a second time.  The signal
+     thread ends the wait (thread_abort, or the wait's stub moved past its
+     call: joist-sync.c) and marks CRIT_PENDING; the wait's end, off the
+     queue, finds the mark.  Inside a critical section (a wait for a Joist
+     lock) the wait is neither ended nor looks at the mark: the mark waits
+     for the section's end (__joist_thread_wait).  (libports' cancel ends
+     such a wait as before: it looks at CRIT alone.)  */
+  uint32_t in_wait;
 };
 
 /* The mark found: what the Hurd's _hurd_critical_section_unlock does when
@@ -101,8 +146,8 @@ extern void __joist_crit_pending (struct joist_thread *t);
 rtld_hidden_proto (__joist_crit_pending)
 #endif
 
-/* What __joist_crit_pending does until the signal thread exists (Phase 7
-   step 5): the mark cleared, the firing counted.  */
+/* The mark cleared, the firing counted: what __joist_crit_pending does
+   first (and all it does in a program with no signal thread).  */
 static inline void __attribute__ ((unused))
 __joist_crit_clear (struct joist_thread *t)
 {
@@ -120,7 +165,9 @@ __joist_crit_enter (struct joist_thread *t)
 }
 
 /* T leaves one: after the lock is released.  At 0 with the mark set, the
-   hook, once (it clears the mark).  The count is stored before the mark
+   hook, once (it clears the mark); not inside a Call's region (IN_IPC:
+   the hook makes a Call of its own), whose end looks at the mark itself
+   (joist-mig.c's ipc_leave).  The count is stored before the mark
    is read: a signal thread that suspends T between the two sees 0 and
    doesn't mark; one that suspends it before sees 1 and marks, and T then
    reads the mark.  */
@@ -131,9 +178,46 @@ __joist_crit_leave (struct joist_thread *t)
   uint32_t n = t->crit - 1;
   __atomic_store_n (&t->crit, n, __ATOMIC_RELAXED);
   __atomic_signal_fence (__ATOMIC_SEQ_CST);
-  if (n == 0 && __atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED))
+  if (n == 0 && __atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED)
+      && t->in_ipc == 0 && t->in_wait == 0)
     __joist_crit_pending (t);
 }
+
+/* T's waiter goes into a futex queue, and is out of it (IN_WAIT, above):
+   at its end the mark is looked at, as at a critical section's.  */
+static inline void __attribute__ ((unused))
+__joist_wait_enter (struct joist_thread *t)
+{
+  __atomic_store_n (&t->in_wait, 1, __ATOMIC_RELAXED);
+  __atomic_signal_fence (__ATOMIC_SEQ_CST);
+}
+
+static inline void __attribute__ ((unused))
+__joist_wait_leave (struct joist_thread *t)
+{
+  __atomic_signal_fence (__ATOMIC_SEQ_CST);
+  __atomic_store_n (&t->in_wait, 0, __ATOMIC_RELAXED);
+  __atomic_signal_fence (__ATOMIC_SEQ_CST);
+  if (t->crit == 0 && t->in_ipc == 0
+      && __atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED))
+    __joist_crit_pending (t);
+}
+
+/* What __joist_crit_pending calls after clearing the mark, if not null
+   (Phase 7 step 5): libc's poll of its signal thread (hurdsig.c's
+   _hurdsig_init sets it; a program with no signal thread has none).  A
+   pointer, since the mark's hook is ld.so's in a dynamic program and the
+   signal code libc's.  */
+extern void (*__joist_crit_hook) (void);
+#ifdef rtld_hidden_proto
+rtld_hidden_proto (__joist_crit_hook)
+#endif
+/* T's capability to signal JOIST_BIT_SIGWAKE to it, minted if it has
+   none (T the calling thread's record): its name, or 0.  */
+extern uint32_t __joist_thread_sigwake (struct joist_thread *t);
+#ifdef rtld_hidden_proto
+rtld_hidden_proto (__joist_thread_sigwake)
+#endif
 
 /* The first thread's record until its TLS is set up (tls.h).  */
 extern struct joist_thread __joist_thread0;

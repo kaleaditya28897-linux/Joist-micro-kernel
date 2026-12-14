@@ -11,7 +11,8 @@
 # usage: tools/phase5/glibc-tests-run.sh TESTS CONSOLE OUT [JOBS] [CPUS]
 #   TESTS: glibc-tests-link.sh's OUT; CONSOLE: glibc-test.sh's
 #   OUT.console.o; OUT: a directory, given OUT/results.txt (a line a
-#   test: "SUBDIR/TEST RESULT", RESULT one of PASS, FAIL (its exit code),
+#   test: "SUBDIR/TEST RESULT", RESULT one of PASS, FAIL (its exit code, or
+#   "signal N" if a signal ended it),
 #   UNSUPPORTED (77), TIMEOUT, NO-STATUS (it ended, or the run did, with no
 #   status), and OUT/logs/SUBDIR/TEST.log, each run's serial output.
 #   JOBS: runs at once (default 4); CPUS: each machine's (default 1).
@@ -34,6 +35,11 @@
 #   (".../build/SUBDIR/x": where the Makefile has a test write) names
 #   /tmp/x. GT_SRC: glibc's source tree (needed with GT_STUBFS).
 #   Without GT_STUBFS: as before, no filesystem.
+#   GT_PROC (with GT_STUBFS; Phase 7 step 5): not empty, the stub process
+#   server under each test too (GT_STUBFS's procstub.elf): glibcroot is
+#   built with GT_PROC and gives the test a process port, so glibc starts
+#   its signal thread and signals work. Without it: no process port, as
+#   before.
 # Run from anywhere; it builds the kernel and glibcroot here first.
 set -eu
 TESTS=$(cd "$1" && pwd)
@@ -79,6 +85,16 @@ if [ -n "${GT_STUBFS:-}" ]; then
     mods="mm glibctest glibcargs glibcstdin stubfs fsarchive"
     fsmake="STUBS=$GT_STUBFS"
     GT_UEXTRA="-DGT_FS ${GT_UEXTRA:-}"
+    if [ -n "${GT_PROC:-}" ]; then
+        [ -f "$GT_STUBFS/procstub.elf" ] || { echo "no procstub.elf in $GT_STUBFS"; exit 1; }
+        # procstub after the archive (glibcroot's seventh module).
+        b=build/glibc-tests-proc
+        mods="$mods procstub"
+        GT_UEXTRA="-DGT_PROC $GT_UEXTRA"
+        # A fourth task: the sizes of the selftest's signals image (with
+        # the ones below the root's task_create is refused, JOIST_E_NOMEM).
+        GT_KSIZES=${GT_KSIZES:--DJOIST_MAX_OBJECTS=8192u -DJOIST_MAX_CSPACES=64u -DJOIST_MAX_THREADS=128u -DJOIST_MAX_LEAVES=256u -DJOIST_MAX_REGIONS=128u -DROOT_BUDGET=16384u}
+    fi
 fi
 # Afresh: make doesn't see flags change.
 rm -rf "$K/$b" "$K/../user/$b"
@@ -157,13 +173,19 @@ one() { # SLOT SUBDIR/TEST: its result line
         -display none -no-reboot -serial file:"$log" -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         > /dev/null 2>&1 || true
     code=$(sed -n 's/^glibcroot: exit status [0-9]*, code \([0-9]*\).*/\1/p' "$log" | tr -d '\r' | head -1)
-    if [ -n "$code" ]; then
+    # The wait status itself: a program with a process port (GT_PROC) can
+    # end by a signal (Phase 7 step 5), whose "code" is 0.
+    status=$(sed -n 's/^glibcroot: exit status \([0-9]*\), code [0-9]*.*/\1/p' "$log" | tr -d '\r' | head -1)
+    if [ -n "$code" ] && [ $((${status:-0} & 127)) -ne 0 ]; then
+        r="FAIL signal $((status & 127))"
+    elif [ -n "$code" ]; then
         case $code in 0) r=PASS ;; 77) r=UNSUPPORTED ;; *) r="FAIL $code" ;; esac
         # Its output (what the console wrote between the root's lines) against
-        # what its Makefile's -cmp test expects.
+        # what its Makefile's -cmp test expects. (With GT_PROC procstub's
+        # line of the program's exit comes between them too: not the test's.)
         if [ "$r" = PASS ] && [ -n "$spec" ] && [ -f "$spec.expect" ]; then
             tr -d '\r' < "$log" | sed -n '/^glibcroot: started$/,/^glibcroot: the program ended$/p' |
-                sed '1d;$d' > "$log.out"
+                sed '1d;$d' | sed '/^procstub: pid [0-9]* marked its exit, status [0-9]*$/d' > "$log.out"
             cmp -s "$log.out" "$spec.expect" || r="FAIL output"
         fi
     elif grep -a -q 'glibcroot: TIMEOUT' "$log"; then

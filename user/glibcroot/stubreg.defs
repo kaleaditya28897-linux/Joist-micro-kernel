@@ -23,4 +23,6 @@ routine stub_register(
 
 /* The kinds:
    1  STUBREG_FS    stubfs: its root directory, open for reading
-   2  STUBREG_PROC  procstub: the first program's process port (pid 2) */
+   2  STUBREG_PROC  procstub: the first program's process port (pid 2)
+   3  STUBREG_PROC2 procstub started as "procstub 2": the second program's
+                    process port (pid 3, the first one's child) */

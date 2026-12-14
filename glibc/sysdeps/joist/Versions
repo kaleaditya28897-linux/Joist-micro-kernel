@@ -6,8 +6,10 @@ ld {
     __jn_insert_right; __jn_mod_refs; __jn_move_member; __jn_reply_name;
     __jn_set_payload; __jn_type;
     __jn_send_prepare; __jn_send_done; __jn_landing; __jn_arrived; __jn_unland;
-    __jn_pinned; __jn_unpin;
+    __jn_pinned; __jn_unpin; __jn_badge;
     # MIG's runtime (joist-mig.c): RPCs from libc.so and libhurduser.
+    __joist_mig_intr_call; __joist_mig_intr_pcs; __joist_sig_restore;
+    __joist_wait_intr_pcs;
     __joist_mig_call; __joist_mig_call_timed; __joist_mig_allocate; __joist_mig_deallocate;
     __joist_mig_window; __joist_mig_window_allocate; __joist_mig_window_free;
     __joist_brk_hold; __joist_brk_grow;
@@ -17,9 +19,12 @@ ld {
     __joist_ipc_make; __joist_ipc_free;
     # Threads' notifications and the gsync calls (joist-sync.c).
     __joist_thread0; __joist_thread_make; __joist_thread_free;
+    __joist_thread_free_last;
     __joist_thread_wait; __joist_thread_signal; __joist_sync_init;
     # Critical sections' hook (joist-thread.h; Phase 7 step 3).
     __joist_crit_pending;
+    # Phase 7 step 5: the mark's hook, a thread's wake-up capability.
+    __joist_crit_hook; __joist_thread_sigwake;
     __joist_sc_reuse; __joist_sc_keep; __joist_bootstrap; __joist_report_exit; __joist_ask_pid;
     __joist_gsync_wait_call; __joist_gsync_wake_call; __joist_gsync_requeue_call;
     # The address reservations, the same way.
@@ -33,5 +38,10 @@ libc {
     # A thread stopped or deferred as the signal thread will (joist-intr.c;
     # Phase 7 step 3); libports' cancel.
     __joist_pthread_record; __joist_thread_interrupt; __joist_thread_cancel;
+    # Phase 7 step 5: what the signal thread does to a thread (joist-intr.c).
+    __joist_thread_record; __joist_thread_record_hold;
+    __joist_sig_prepare; __joist_sig_poll;
+    __joist_sig_end_rpc;
+    __joist_sig_poll_port;
   }
 }
