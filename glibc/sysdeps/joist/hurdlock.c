@@ -49,7 +49,13 @@ compute_reltime (const struct timespec *abstime, clockid_t clk)
       ts.tv_nsec += 1000000000;
     }
 
-  return ts.tv_sec < 0 ? -1 : (int)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+  /* Joist: the part of a millisecond counted as a whole one.  The Hurd's
+     drops it, so a timed lock or semaphore wait could end up to a
+     millisecond before its time (Mach's coarse clock hides it there);
+     POSIX has no wait end early (seen: glibc's htl/tst-mutex5 and
+     tst-sem5, Phase 7 step 5).  */
+  return ts.tv_sec < 0 ? -1
+	 : (int)(ts.tv_sec * 1000 + (ts.tv_nsec + 999999) / 1000000);
 }
 
 int

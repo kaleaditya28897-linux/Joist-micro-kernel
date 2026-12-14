@@ -57,6 +57,8 @@ rtld_hidden_proto (__jn_landing)
 rtld_hidden_proto (__jn_arrived)
 rtld_hidden_proto (__jn_unland)
 rtld_hidden_proto (__jn_pinned)
+/* (Phase 7 step 5: the signal thread tells its ports apart by it.)  */
+rtld_hidden_proto (__jn_badge)
 rtld_hidden_proto (__jn_unpin)
 /* MIG's runtime (joist-mig.c, joist_mig.h): one in a program, as the
    table.  */
@@ -70,6 +72,25 @@ extern void *__joist_mig_allocate (size_t size);
 extern void __joist_mig_deallocate (void *p, size_t size);
 rtld_hidden_proto (__joist_mig_call)
 rtld_hidden_proto (__joist_mig_call_timed)
+/* Phase 7 step 5.  An interruptible RPC's call (the stubs of the Hurd's
+   interruptible interfaces: intr-rpc.h): its port the thread's intr_port
+   meanwhile, and sent again when a signal ended it and the signal thread
+   left intr_port set.  */
+extern int __joist_mig_intr_call (uint32_t port, struct joist_mig_msg *m);
+rtld_hidden_proto (__joist_mig_intr_call)
+/* Where every RPC's Call is, for the signal thread: PC[0] from where an
+   interruptible one looks at the pending mark for the last time, PC[1]
+   the Call's instruction, PC[2] where it returns to.  */
+extern void __joist_mig_intr_pcs (uintptr_t pc[3]);
+rtld_hidden_proto (__joist_mig_intr_pcs)
+/* The same of a thread's wait on its own notification (joist-sync.c's
+   joist_wait_call).  */
+extern void __joist_wait_intr_pcs (uintptr_t pc[3]);
+rtld_hidden_proto (__joist_wait_intr_pcs)
+/* sigreturn's: the calling thread's two windows set again as a signal's
+   frame kept them (VA and N: the record's win_va and win_n then).  */
+extern void __joist_sig_restore (const uint64_t va[2], const uint64_t n[2]);
+rtld_hidden_proto (__joist_sig_restore)
 /* The server's side (joist-mig.c; libports on Joist): receive a request on
    the port or port set NAME for at most TIMEOUT nanoseconds (JOIST_FOREVER:
    no limit); answer the request received last and receive the next; or
@@ -103,6 +124,8 @@ struct joist_thread;
 extern struct joist_thread __joist_thread0;
 extern int __joist_thread_make (struct joist_thread *t, uint32_t self);
 extern void __joist_thread_free (struct joist_thread *t);
+extern kern_return_t __joist_thread_free_last (struct joist_thread *t,
+					       thread_t thread);
 extern int __joist_thread_wait (struct joist_thread *t, uint64_t bit,
 				uint64_t timeout);
 extern void __joist_thread_signal (const struct joist_thread *t,
@@ -138,6 +161,7 @@ extern kern_return_t __joist_gsync_requeue_call (mach_port_t task,
 rtld_hidden_proto (__joist_thread0)
 rtld_hidden_proto (__joist_thread_make)
 rtld_hidden_proto (__joist_thread_free)
+rtld_hidden_proto (__joist_thread_free_last)
 rtld_hidden_proto (__joist_thread_wait)
 rtld_hidden_proto (__joist_thread_signal)
 rtld_hidden_proto (__joist_reply_obj_make)

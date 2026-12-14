@@ -26,7 +26,10 @@ __thread_get_state (thread_t thread, int flavor, thread_state_t state,
 		    mach_msg_type_number_t *count)
 {
   struct joist_regs j;
-  if (flavor == i386_THREAD_STATE)
+  /* i386_REGS_SEGS_STATE (the signal code's flavour: Phase 7 step 5) is
+     the same structure; Joist has no segment registers to tell them
+     apart by.  */
+  if (flavor == i386_THREAD_STATE || flavor == i386_REGS_SEGS_STATE)
     {
       if (*count < i386_THREAD_STATE_COUNT)
 	return MIG_ARRAY_TOO_LARGE;

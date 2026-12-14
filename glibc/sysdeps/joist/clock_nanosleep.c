@@ -64,6 +64,13 @@ nanosleep_call (clockid_t clock_id, const struct timespec *req, struct timespec 
 	  __clock_gettime (clock_id, &after);
 	  timespec_sub (&elapsed, &after, &before);
 	  timespec_sub (rem, req, &elapsed);
+	  /* The abort may come when the time is already out (the kernel's
+	     timeout is the next tick's, and a timer's signal comes with a
+	     tick): nothing is left then, not less than nothing (a negative
+	     time given back to nanosleep is EINVAL for ever; Phase 7 step
+	     5's timer test).  */
+	  if (rem->tv_sec < 0)
+	    rem->tv_sec = rem->tv_nsec = 0;
 	}
 
       return EINTR;

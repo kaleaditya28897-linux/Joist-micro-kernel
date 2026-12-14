@@ -132,31 +132,122 @@ ipc_buffer (void)
 
 /* Call on SLOT for at most TIMEOUT nanoseconds (JOIST_FOREVER: no
    limit): registers R and the capabilities and word count in *R9 go out,
-   the reply comes back in them.  */
-static uint64_t
-joist_call (uint32_t slot, uint64_t r[4], uint64_t *r9, uint64_t timeout)
+   the reply comes back in them.
+
+   Every RPC's Call is this one instruction (Phase 7 step 5), so the
+   signal thread knows a thread stopped in an RPC's Call by its pc
+   (__joist_call_in_trap, where the Call returns to; a thread in a fault's
+   call, or in another system call, is elsewhere), as the Hurd's knows
+   _hurd_intr_rpc_msg_in_trap.  MARK not null (an interruptible RPC's:
+   the thread's crit_pending): a signal marked pending since the thread
+   last looked must not wait for the Call to return, which may be never
+   (a read of a terminal), so the mark is looked at last thing, and the
+   Call not made if it is set (JOIST_E_ABORTED, as if it had been made and
+   aborted at once: the caller runs the handler, then sends again, or
+   returns EINTR).  A thread stopped between the look and the Call
+   (__joist_call_about_to up to __joist_call_sys) can't see a mark set
+   then: the signal thread moves it to __joist_call_in_trap itself, with
+   that result (the Hurd's _hurd_intr_rpc_msg_about_to).  */
+extern uint64_t joist_call (uint32_t slot, uint64_t timeout, uint64_t r[4],
+			    uint64_t *r9, const uint32_t *mark)
+  attribute_hidden;
+extern const char __joist_call_about_to[] attribute_hidden;
+extern const char __joist_call_sys[] attribute_hidden;
+extern const char __joist_call_in_trap[] attribute_hidden;
+__asm__ (".text\n"
+	 ".type joist_call, @function\n"
+	 ".hidden joist_call\n"
+	 "joist_call:\n"
+	 "	pushq %rbx\n"
+	 "	pushq %rbp\n"
+	 "	pushq %r12\n"
+	 "	pushq %r13\n"
+	 "	pushq %r14\n"
+	 "	pushq %r15\n"
+	 "	movq %rdx, %rbx\n"		/* r[] */
+	 "	movq %rcx, %rbp\n"		/* &r9 */
+	 "	movq %r8, %rcx\n"		/* the mark (the Call clobbers rcx) */
+	 "	movq (%rbp), %r9\n"
+	 "	movq 0(%rbx), %r12\n"
+	 "	movq 8(%rbx), %r13\n"
+	 "	movq 16(%rbx), %r14\n"
+	 "	movq 24(%rbx), %r15\n"
+	 "	xorl %edx, %edx\n"
+	 "	xorl %r10d, %r10d\n"
+	 "	xorl %r8d, %r8d\n"
+	 "	movl $10, %eax\n"		/* JOIST_SYS_CALL */
+	 "	testq %rcx, %rcx\n"
+	 "	jz __joist_call_sys\n"
+	 ".hidden __joist_call_about_to\n"
+	 "__joist_call_about_to:\n"
+	 "	cmpl $0, (%rcx)\n"
+	 "	jne 2f\n"
+	 ".hidden __joist_call_sys\n"
+	 "__joist_call_sys:\n"
+	 "	syscall\n"
+	 ".hidden __joist_call_in_trap\n"
+	 "__joist_call_in_trap:\n"
+	 "	movq %r12, 0(%rbx)\n"
+	 "	movq %r13, 8(%rbx)\n"
+	 "	movq %r14, 16(%rbx)\n"
+	 "	movq %r15, 24(%rbx)\n"
+	 "	movq %r9, (%rbp)\n"
+	 "	popq %r15\n"
+	 "	popq %r14\n"
+	 "	popq %r13\n"
+	 "	popq %r12\n"
+	 "	popq %rbp\n"
+	 "	popq %rbx\n"
+	 "	ret\n"
+	 "2:	movl $14, %eax\n"		/* JOIST_E_ABORTED */
+	 "	jmp __joist_call_in_trap\n"
+	 ".size joist_call, .-joist_call\n");
+_Static_assert (JOIST_SYS_CALL == 10 && JOIST_E_ABORTED == 14,
+		"joist_call's numbers");
+
+void
+__joist_mig_intr_pcs (uintptr_t pc[3])
 {
-  register uint64_t rr9 __asm__ ("r9") = *r9;
-  register uint64_t r12 __asm__ ("r12") = r[0];
-  register uint64_t r13 __asm__ ("r13") = r[1];
-  register uint64_t r14 __asm__ ("r14") = r[2];
-  register uint64_t r15 __asm__ ("r15") = r[3];
-  register uint64_t r10 __asm__ ("r10") = 0;
-  register uint64_t r8 __asm__ ("r8") = 0;
-  uint64_t rax = JOIST_SYS_CALL, rdi = slot, rsi = timeout, rdx = 0;
-  __asm__ volatile ("syscall"
-		    : "+a" (rax), "+D" (rdi), "+S" (rsi), "+d" (rdx),
-		      "+r" (r10), "+r" (r8), "+r" (rr9), "+r" (r12),
-		      "+r" (r13), "+r" (r14), "+r" (r15)
-		    :
-		    : "rcx", "r11", "memory");
-  r[0] = r12;
-  r[1] = r13;
-  r[2] = r14;
-  r[3] = r15;
-  *r9 = rr9;
-  return rax;
+  pc[0] = (uintptr_t) __joist_call_about_to;
+  pc[1] = (uintptr_t) __joist_call_sys;
+  pc[2] = (uintptr_t) __joist_call_in_trap;
 }
+rtld_hidden_def (__joist_mig_intr_pcs)
+
+/* The region in which what a Call holds outside the thread's registers
+   is in use (joist-thread.h's in_ipc): no handler runs on the thread
+   inside it, and a signal marked pending meanwhile is found as it
+   ends.  */
+static inline void
+ipc_enter (struct joist_thread *self)
+{
+  __atomic_store_n (&self->in_ipc, 1, __ATOMIC_RELAXED);
+  __atomic_signal_fence (__ATOMIC_SEQ_CST);
+}
+
+static inline void
+ipc_leave (struct joist_thread *self)
+{
+  __atomic_signal_fence (__ATOMIC_SEQ_CST);
+  __atomic_store_n (&self->in_ipc, 0, __ATOMIC_RELAXED);
+  __atomic_signal_fence (__ATOMIC_SEQ_CST);
+  if (self->crit == 0
+      && __atomic_load_n (&self->crit_pending, __ATOMIC_RELAXED))
+    __joist_crit_pending (self);
+}
+
+/* The task's own task port as a reference port (Phase 7 step 5).  The
+   Hurd's msg routines take "refport == mach_task_self ()" for the task's
+   own authority (signal_allowed, AUTHCHECK), and a program proves it to
+   its own signal thread by sending its task port.  A task capability has
+   no identity on Joist (cap_read), so the one that arrives gets a new
+   name, never the task's own.  So in a message a task sends to a receive
+   right of its own, a private port (SELF_PORT, a receive right whose send
+   rights are never given to another task: it only ever goes into messages
+   to the task's own ports) goes in the task capability's place, and when
+   that port arrives its name is changed back to the task's own.  Another
+   task can't make it arrive: it has no right to it.  */
+static mach_port_t self_port;
 
 /* The rights a disposition passes: a send-once right can't be passed on
    (it has no GRANT).  */
@@ -200,11 +291,15 @@ mach_error_of (uint64_t e)
     }
 }
 
+/* INTR: an interruptible RPC's (__joist_mig_intr_call).  *AGAIN set if
+   its Call was ended by a signal and must be made again.  */
 static int
-mig_call (uint32_t port, struct joist_mig_msg *m, uint64_t timeout)
+mig_call (uint32_t port, struct joist_mig_msg *m, uint64_t timeout, int intr,
+	  int *again)
 {
   uint32_t slot[JOIST_MIG_CAPS], land[JOIST_MIG_CAPS];
-  int temp[JOIST_MIG_CAPS];
+  uint32_t sent_as[JOIST_MIG_CAPS];
+  int temp[JOIST_MIG_CAPS], sdisp[JOIST_MIG_CAPS], extra[JOIST_MIG_CAPS];
   uint32_t n = 0, nland = 0;
   int err = KERN_SUCCESS;
 
@@ -215,18 +310,46 @@ mig_call (uint32_t port, struct joist_mig_msg *m, uint64_t timeout)
     return MACH_SEND_NO_BUFFER;
   joist_mig_nulls_out (m);	/* null ports: marked, not sent */
 
+  struct joist_thread *self = __joist_thread_self ();
+  ipc_enter (self);
   struct jn_table *t = __joist_ports_lock ();
   uint32_t type;
   if (__jn_type (t, port, &type) != JN_OK || !(type & JN_TYPE_SEND))
     err = MACH_SEND_INVALID_DEST;
   for (; err == KERN_SUCCESS && n < m->ncaps; n++)
-    if (__jn_send_prepare (t, m->cap[n], m->disp[n], &slot[n], &temp[n])
-	!= JN_OK)
-      err = MACH_SEND_INVALID_RIGHT;
-  if (err == KERN_SUCCESS)
-    n = m->ncaps;
-  else if (n > 0)
-    n--;			/* the one that failed made nothing */
+    {
+      sent_as[n] = m->cap[n];
+      sdisp[n] = m->disp[n];
+      extra[n] = 0;
+      if (m->cap[n] == JOIST_SLOT_TASK && (type & JN_TYPE_RECEIVE)
+	  && m->disp[n] == MACH_MSG_TYPE_COPY_SEND)
+	{
+	  /* The task's own port to a port of its own: the self port in its
+	     place (above).  */
+	  if (self_port == MACH_PORT_NULL
+	      && __jn_allocate (t, JN_RIGHT_RECEIVE, &self_port) != JN_OK)
+	    self_port = MACH_PORT_NULL;
+	  if (self_port != MACH_PORT_NULL)
+	    {
+	      sent_as[n] = self_port;
+	      sdisp[n] = MACH_MSG_TYPE_MAKE_SEND;
+	    }
+	}
+      if (intr && sdisp[n] == MACH_MSG_TYPE_MOVE_SEND
+	  && __jn_mod_refs (t, sent_as[n], JN_RIGHT_SEND, 1) == JN_OK)
+	/* An interruptible RPC may be sent again after its server took
+	   the request and its right (the Hurd's intr-msg.h): one more
+	   reference, given back below unless that happens.  */
+	extra[n] = 1;
+      if (__jn_send_prepare (t, sent_as[n], sdisp[n], &slot[n], &temp[n])
+	  != JN_OK)
+	{
+	  if (extra[n])
+	    (void) __jn_deallocate (t, sent_as[n]);
+	  err = MACH_SEND_INVALID_RIGHT;
+	  break;			/* this one made nothing */
+	}
+    }
   while (err == KERN_SUCCESS && nland < JOIST_MIG_CAPS)
     {
       if (__jn_landing (t, &land[nland]) != JN_OK)
@@ -237,6 +360,7 @@ mig_call (uint32_t port, struct joist_mig_msg *m, uint64_t timeout)
   __joist_ports_unlock ();
 
   uint64_t r9 = 0, e = JOIST_E_GONE;
+  uint32_t got = 0, len = 0;
   if (err == KERN_SUCCESS)
     {
       (void) __joist_sys (JOIST_SYS_RECV_SLOTS, land[0], land[1],
@@ -244,31 +368,51 @@ mig_call (uint32_t port, struct joist_mig_msg *m, uint64_t timeout)
       r9 = n;
       for (uint32_t i = 0; i < n; i++)
 	r9 |= (uint64_t) slot[i] << (2 + 20 * i)
-	      | mask_of (m->disp[i]) << (18 + 20 * i);
+	      | mask_of (sdisp[i]) << (18 + 20 * i);
       r9 |= (uint64_t) m->len << 48;
       if (m->len > 0)
 	memcpy (buf, m->buf, (size_t) m->len * 8);
-      /* The port the thread is blocked on, for the signal thread (Phase 7
-	 step 3, the design's item 2; the Hurd's ss->intr_port, which
-	 intr-msg.c sets before mach_msg).  In Joist's record, not the
-	 sigstate: this runs in ld.so too (a dynamic program's RPCs), where
-	 there is none, and before the signal state exists (start-up), and
-	 _hurd_self_sigstate makes it at first use, with a lock and a
-	 malloc: neither belongs in every RPC.  */
-      struct joist_thread *self = __joist_thread_self ();
-      __atomic_store_n (&self->intr_port, port, __ATOMIC_RELAXED);
+      /* The port of the Call the thread is in, for the signal thread
+	 (joist-thread.h).  In Joist's record, not the sigstate: this runs
+	 in ld.so too (a dynamic program's RPCs), where there is none, and
+	 before the signal state exists (start-up).  */
+      __atomic_store_n (&self->call_port, port, __ATOMIC_RELAXED);
       __atomic_signal_fence (__ATOMIC_SEQ_CST);
-      e = joist_call (port, m->r, &r9, timeout);
+      e = joist_call (port, timeout, m->r, &r9,
+		      intr ? &self->crit_pending : NULL);
       __atomic_signal_fence (__ATOMIC_SEQ_CST);
-      __atomic_store_n (&self->intr_port, 0, __ATOMIC_RELAXED);
+      __atomic_store_n (&self->call_port, 0, __ATOMIC_RELAXED);
       err = mach_error_of (e);
+      if (e == JOIST_OK)
+	{
+	  got = (uint32_t) (r9 & 3);
+	  len = (uint32_t) ((r9 >> 48) & 0x3ff);
+	  if (len > JOIST_MIG_BUF_WORDS)
+	    len = 0;
+	  if (len > 0)
+	    memcpy (m->buf, buf, (size_t) len * 8);
+	}
     }
+
+  /* An interruptible RPC a signal ended, which the signal thread left to
+     be sent again (intr_port still set: the Hurd's intr-msg.h): the Call
+     aborted, or answered EINTR by its server with nothing else.  */
+  int redo = 0;
+  if (intr && __atomic_load_n (&self->intr_port, __ATOMIC_RELAXED) != 0
+      && (e == JOIST_E_ABORTED
+	  || (e == JOIST_OK && got == 0 && len == 0
+	      && (uint32_t) m->r[0] == (uint32_t) EINTR
+	      && (m->r[0] >> 32) == 0)))
+    redo = 1;
 
   t = __joist_ports_lock ();
   for (uint32_t i = 0; i < n; i++)
-    __jn_send_done (t, m->cap[i], m->disp[i], slot[i], temp[i],
-		    e == JOIST_OK);
-  uint32_t got = e == JOIST_OK ? (uint32_t) (r9 & 3) : 0;
+    {
+      __jn_send_done (t, sent_as[i], sdisp[i], slot[i], temp[i],
+		      e == JOIST_OK);
+      if (extra[i] && !(redo && e == JOIST_OK))
+	(void) __jn_deallocate (t, sent_as[i]);
+    }
   for (uint32_t i = 0; i < nland; i++)
     {
       uint32_t s = i < got ? (uint32_t) ((r9 >> (2 + 20 * i)) & 0xffff)
@@ -286,15 +430,19 @@ mig_call (uint32_t port, struct joist_mig_msg *m, uint64_t timeout)
 	}
     }
   __joist_ports_unlock ();
+  /* Nothing of the Call is left outside M: a signal marked pending while
+     it was is taken here (its handler may not return: a longjmp).  */
+  ipc_leave (self);
 
+  if (redo)
+    {
+      *again = 1;
+      return EINTR;
+    }
   if (err != KERN_SUCCESS)
     return err;
   m->ncaps = got;
-  m->len = (uint32_t) ((r9 >> 48) & 0x3ff);
-  if (m->len > JOIST_MIG_BUF_WORDS)
-    m->len = 0;
-  if (m->len > 0)
-    memcpy (m->buf, buf, (size_t) m->len * 8);
+  m->len = len;
   (void) joist_mig_nulls_in (m);	/* the reply's null ports back in place */
   return KERN_SUCCESS;
 }
@@ -302,9 +450,43 @@ mig_call (uint32_t port, struct joist_mig_msg *m, uint64_t timeout)
 int
 __joist_mig_call (uint32_t port, struct joist_mig_msg *m)
 {
-  return mig_call (port, m, JOIST_FOREVER);
+  int again;
+  return mig_call (port, m, JOIST_FOREVER, 0, &again);
 }
 rtld_hidden_def (__joist_mig_call)
+
+/* An interruptible RPC's call (Phase 7 step 5; the Hurd's
+   _hurd_intr_rpc_mach_msg, hurd/intr-msg.c): the stubs of the Hurd's
+   interruptible interfaces make it (sysdeps/joist/intr-rpc.h).  The port
+   is recorded as the thread's intr_port for the Call, by which the signal
+   thread knows it may end it (interrupt_operation to the server, then
+   thread_abort); ended, it is sent again after the handler, unless the
+   signal thread cleared intr_port (a handler without SA_RESTART: EINTR).
+   Sent again, the message is as the stub made it: its header kept here
+   (the first attempt marks its null ports and an answer overwrites the
+   registers), its words untouched (a Call that is sent again brought no
+   words back).  */
+int
+__joist_mig_intr_call (uint32_t port, struct joist_mig_msg *m)
+{
+  struct joist_thread *self = __joist_thread_self ();
+  struct joist_mig_msg keep = *m;
+  for (;;)
+    {
+      int again = 0;
+      __atomic_store_n (&self->intr_port, port, __ATOMIC_RELAXED);
+      __atomic_signal_fence (__ATOMIC_SEQ_CST);
+      int err = mig_call (port, m, JOIST_FOREVER, 1, &again);
+      __atomic_signal_fence (__ATOMIC_SEQ_CST);
+      if (!again)
+	{
+	  __atomic_store_n (&self->intr_port, 0, __ATOMIC_RELAXED);
+	  return err;
+	}
+      *m = keep;
+    }
+}
+rtld_hidden_def (__joist_mig_intr_call)
 
 /* A routine's waittime (Phase 7 step 3, part 2; the owner, 2026-12-03),
    MS milliseconds, as the Call's own timeout (the kernel's, in
@@ -317,7 +499,8 @@ __joist_mig_call_timed (uint32_t port, struct joist_mig_msg *m, uint64_t ms)
   uint64_t ns = ms == 0 ? 1
 		: ms >= JOIST_FOREVER / 1000000u ? JOIST_FOREVER
 		: ms * 1000000u;
-  return mig_call (port, m, ns);
+  int again;
+  return mig_call (port, m, ns, 0, &again);
 }
 rtld_hidden_def (__joist_mig_call_timed)
 
@@ -451,8 +634,8 @@ answer_send (struct joist_thread *self, const uint64_t r_in[4], uint64_t r9,
    the receive's); one without, with the receive in one step.  An answer
    whose reply was saved goes alone too (answer_send).  */
 static int
-server_ipc (struct joist_mig_msg *out, mach_port_t name,
-	    struct joist_mig_msg *in, uint64_t timeout)
+server_ipc_in (struct joist_thread *self, struct joist_mig_msg *out,
+	       mach_port_t name, struct joist_mig_msg *in, uint64_t timeout)
 {
   uint32_t slot[JOIST_MIG_CAPS], land[JOIST_MIG_CAPS], recv = 0;
   int temp[JOIST_MIG_CAPS];
@@ -462,7 +645,6 @@ server_ipc (struct joist_mig_msg *out, mach_port_t name,
   if (out != NULL)
     joist_mig_nulls_out (out);	/* the answer's null ports: marked, not sent */
 
-  struct joist_thread *self = __joist_thread_self ();
   if (out == NULL && self->reply_obj == 0)
     /* A server thread's first receive (it holds no reply: it may wait):
        its reply object, for reply_save (joist-sync.c) to use later.  Not
@@ -537,7 +719,16 @@ server_ipc (struct joist_mig_msg *out, mach_port_t name,
       uint32_t s = i < got ? (uint32_t) ((r9 >> (2 + 20 * i)) & 0xffff)
 			   : JOIST_SLOT_NONE16;
       if (s != JOIST_SLOT_NONE16 && s == land[i])
-	in->cap[i] = __jn_arrived (t, s);	/* the port's name (above) */
+	{
+	  in->cap[i] = __jn_arrived (t, s);	/* the port's name (above) */
+	  if (self_port != MACH_PORT_NULL && in->cap[i] == self_port)
+	    {
+	      /* The task's own port, sent by the task itself (self_port,
+		 above): its own name for it, as on Mach.  */
+	      (void) __jn_deallocate (t, self_port);
+	      in->cap[i] = JOIST_SLOT_TASK;
+	    }
+	}
       else
 	{
 	  __jn_unland (t, land[i]);
@@ -557,6 +748,22 @@ server_ipc (struct joist_mig_msg *out, mach_port_t name,
     memcpy (in->buf, buf, (size_t) in->len * 8);
   (void) joist_mig_nulls_in (in);	/* the request's null ports back in place */
   return 0;
+}
+
+/* The whole of it in the region no handler runs in (in_ipc): the
+   answer's words and the request's are in the IPC buffer, the receive
+   slots named.  A thread stopped in the receive itself is aborted by the
+   signal thread (MACH_RCV_INTERRUPTED), so the region ends and the
+   handler runs.  */
+static int
+server_ipc (struct joist_mig_msg *out, mach_port_t name,
+	    struct joist_mig_msg *in, uint64_t timeout)
+{
+  struct joist_thread *self = __joist_thread_self ();
+  ipc_enter (self);
+  int r = server_ipc_in (self, out, name, in, timeout);
+  ipc_leave (self);
+  return r;
 }
 
 int
@@ -696,13 +903,43 @@ rtld_hidden_def (__joist_mig_deallocate)
 #define JOIST_SYS_REPLY_WRITE	88
 #define JOIST_SLOT_NONE32	0xffffffffu
 
+/* The window as the thread set it is kept in its record (Phase 7 step
+   5): a signal's frame saves the two, and sigreturn sets them again
+   (__joist_sig_restore), since a handler's RPCs set and clear their
+   own.  Recorded before the kernel is told when it is being set, after
+   when it is being cleared: a frame made in between sets again a window
+   that is at most about to be cleared.  */
 int
 __joist_mig_window (unsigned int kind, const void *va, size_t bytes)
 {
-  return __joist_sys (JOIST_SYS_THREAD_WINDOW, kind, (uintptr_t) va, bytes,
-		      0, NULL) == JOIST_OK ? 0 : -1;
+  struct joist_thread *self = __joist_thread_self ();
+  if (kind < 2 && bytes != 0)
+    {
+      self->win_va[kind] = (uintptr_t) va;
+      self->win_n[kind] = bytes;
+      __atomic_signal_fence (__ATOMIC_SEQ_CST);
+    }
+  int r = __joist_sys (JOIST_SYS_THREAD_WINDOW, kind, (uintptr_t) va, bytes,
+		       0, NULL) == JOIST_OK ? 0 : -1;
+  if (kind < 2 && (bytes == 0 || r != 0))
+    {
+      __atomic_signal_fence (__ATOMIC_SEQ_CST);
+      self->win_va[kind] = 0;
+      self->win_n[kind] = 0;
+    }
+  return r;
 }
 rtld_hidden_def (__joist_mig_window)
+
+void
+__joist_sig_restore (const uint64_t va[2], const uint64_t n[2])
+{
+  struct joist_thread *self = __joist_thread_self ();
+  for (unsigned int k = 0; k < 2; k++)
+    if (self->win_va[k] != va[k] || self->win_n[k] != n[k])
+      (void) __joist_mig_window (k, (const void *) (uintptr_t) va[k], n[k]);
+}
+rtld_hidden_def (__joist_sig_restore)
 
 /* The write window's memory (the owner's choice of 2026-11-16): a write
    window must lie in one of the task's regions (0030, 0032), and libc's

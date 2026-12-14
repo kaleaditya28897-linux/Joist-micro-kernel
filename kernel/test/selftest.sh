@@ -159,6 +159,30 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
         xmake="GLIBC_MODE=files STUBS=$STUBFS"
         [ "$n" = stubfs-extra ] && { uextra="-DGT_FS -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=16384u -DGT_MM_TABLES=80u"; ubuild=build/stubfs-extra
             xmake="GLIBC_MODE=filesextra STUBS=$STUBFS STUBFS_ELF=stubfs-extra"; } ;;
+    # Phase 7 step 5: signals (the plan's design of step 5, item 6) under
+    # glibctest's "signals" mode (user/glibctest/signals.c): the stubfs
+    # runs' arrangement with procstub a module too, started as "procstub
+    # 2" (GT_PROC, GT_SIGV): the program has a process port, so glibc
+    # starts its signal thread, and the root's second program is
+    # "glibctest sigvictim", procstub's second process. sigbomb: the same
+    # image alone ("glibctest sigbomb": a handler whose stack isn't there;
+    # the program ends by SIGILL). sigoom: the same image alone again
+    # ("glibctest sigoom": more pages written than mm lets a task have;
+    # the program ends by SIGBUS).
+    signals|sigbomb|sigoom) kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=20480u"; root=glibcroot
+        mods="$gmods stubfs fsarchive procstub"
+        uextra="-DGT_FS -DGT_PROC -DGT_FS_VICTIM -DGT_SIGV -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=16384u -DGT_MM_TABLES=240u"
+        # MM_REGIONS: the program makes about 240 threads in its life (160
+        # until the faults found in review, whose tests make 70 more: with
+        # 512 regions the mode's last thread was refused in every boot), and
+        # Joist's htl never frees a thread's stack (two regions each).
+        mmflags="-DMM_MAX_TASKS=4u -DMM_TASK_PAGES=16384u -DMM_PAGES=16384u -DMM_REGIONS=768u"; ubuild=build/signals; tmo=1500
+        ksizes=$big
+        [ -n "${STUBFS:-}" ] && [ -n "${GLIBCTEST:-}" ] ||
+            { echo "selftest $full: SKIPPED (STUBFS or GLIBCTEST unset: tools/phase7/stubs.sh)"; return; }
+        xmake="GLIBC_MODE=signals STUBS=$STUBFS"
+        [ "$n" != signals ] && { uextra="-DGT_FS -DGT_PROC -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=16384u -DGT_MM_TABLES=240u"; ubuild=build/$n
+            xmake="GLIBC_MODE=$n STUBS=$STUBFS"; } ;;
     [0-9]*) kextra="-DJOIST_SELFTEST=$n"; root=hello ;;
     ubsan-[0-9]*) kextra="$ub -DJOIST_SELFTEST=${n#ubsan-}"; root=hello ;;
     ubsan-*) kextra="$ub"; root=${n#ubsan-} ;;
@@ -447,12 +471,13 @@ run chk-kvm-smp2-cow3 1 "cow: all ok" "root task exited with code 0"
 # slice of libc's window region (decision 0032), which vm_deallocate and
 # vm_protect refuse.
 run glibc 1 "glibc: main reached" "glibc: malloc ok" "glibc: malloc in a region ok" "glibc: nanosleep ok" "glibc: fork refused ok" \
+    "glibc: getcwd with no root directory: 300 failures, each EIEIO, the heap in use as it was ok" \
     "glibc: printf through the console" "glibc: a write past 4 KiB, whole ok" "glibc: a long write ok" "glibc: a long read ok" \
     "glibc: window region held ok" "glibc: stdin at its end ok" \
     "glibc: pthread_join ok" "glibc: mutex ok" "glibc: pid ok" "glibc: robust mutex excludes ok" \
     "glibc: a thread's write ok" "glibc: all ok" "glibcroot: exit status 0, code 0" \
     "glibcroot: all ok" "root task exited with code 0"
-run kvm-smp1-glibc 1 "glibc: a long read ok" "glibc: all ok" "glibcroot: exit status 0, code 0" "glibcroot: all ok" "root task exited with code 0"
+run kvm-smp1-glibc 1 "glibc: a long read ok" "glibc: getcwd with no root directory: 300 failures, each EIEIO, the heap in use as it was ok" "glibc: all ok" "glibcroot: exit status 0, code 0" "glibcroot: all ok" "root task exited with code 0"
 run kvm-smp2-glibc 1 "glibc: a long read ok" "glibc: all ok" "glibcroot: exit status 0, code 0" "glibcroot: all ok" "root task exited with code 0"
 run kvm-smp4-glibc 1 "glibc: a long read ok" "glibc: all ok" "glibcroot: exit status 0, code 0" "glibcroot: all ok" "root task exited with code 0"
 run kvm-smp1-glibc-clockstop 1 "glibc: nanosleep ok" "glibc: a long read ok" "glibc: all ok" "glibcroot: all ok" "root task exited with code 0"
@@ -566,6 +591,7 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
         "files: names: getcwd at the root with a size of 1 ERANGE (no buffer, and a buffer: nothing written before it); with 2 it fits ok" \
         "files: names: 300 failing getcwd (NULL, n) off the root, each ERANGE, leave the port names and their references as they were ok" \
         "files: names: and the heap in use as it was (the array given back each time) ok" \
+        "files: names: 300 getcwd walks whose directory's io_identity fails (a null port), each EIEIO, leave the port names, their references and the heap in use as they were ok" \
         "files: names: getcwd after chdir (to .., to a directory made, back to the root) ok" \
         "files: names: dir_rename into another directory and into the root (stubfs finds its own port by its name) ok" \
         "files: writable: 50 000 bytes in one write, the whole count ok" \
@@ -597,5 +623,148 @@ for cpus in "" kvm-smp2-; do
         "files: added: statfs (file_statfs): the pool but the one page in use ok" \
         "files: added: tmpfile (dir_mkfile): a file with no name ok" \
         "files: all ok" "glibcroot: exit status 0, code 0" "glibcroot: all ok" "root task exited with code 0"
+done
+# Phase 7 step 5: signals (glibctest's "signals" mode, user/glibctest/
+# signals.c): the Hurd's signal machinery on Joist (glibc's
+# sysdeps/joist/hurdsig.c, trampoline.c, sigreturn.c and the rest) with
+# procstub (decision 0034) under it. The program has a process port, so
+# its signal thread runs: raise, kill of itself and of its process group
+# through procstub, sigaction's flags, the masks, sigsuspend and the
+# sigwait family, the alternate stack, pthread_kill to a thread in a futex
+# wait, a sleep and an RPC, SA_RESTART and EINTR across a slow server's RPC,
+# a handler that writes to a file while the signalled thread is inside a
+# Joist critical section, the races (400 signals to a thread making port
+# and file calls; 200 to one that holds htl's cancel_lock much of the time,
+# which the handler's own write takes; 300 to the process while 50 threads start, are signalled
+# and end), real faults with their codes and addresses, faults a program
+# recovers from by a signal preemptor (pager_memcpy's case), the timers,
+# the FPU and SSE registers across a handler, the message port's and
+# procstub's checks of their arguments, SIGSTOP and SIGCONT with a second
+# process, and default actions (the second process ends by SIGSEGV, the
+# program by SIGTERM: "exit status 15"). 1, 2 and 4 CPUs, emulated and
+# under KVM. Skipped where STUBFS or GLIBCTEST is unset.
+for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
+    run ${cpus}signals 1 \
+        "glibcroot: stubfs and procstub started, their ports given" \
+        "signals: a process port: a message port, the pid procstub's ok" \
+        "signals: raise: the handler ran before raise returned, on the raising thread ok" \
+        "signals: raise again: signal's handler stays installed ok" \
+        "signals: kill of itself (the message port from procstub): SA_SIGINFO's handler ran before kill returned, si_signo, si_code SI_USER ok" \
+        "signals: the signal itself is blocked inside its handler, another isn't ok" \
+        "signals: and not after it ok" \
+        "signals: kill of its process group (proc_getpgrppids) reaches it ok" \
+        "signals: kill with signal 0: 0; of a pid nobody has: ESRCH ok" \
+        "signals: kill with a signal number out of range: EINVAL ok" \
+        "signals: kill of the other process with SIGUSR2: EPERM (no task port for it: only SIGCONT, by the session port) ok" \
+        "signals: sigaction: the old action; SA_NODEFER leaves the signal unblocked in its handler, sa_mask's is blocked ok" \
+        "signals: sa_mask's signal is unblocked after the handler ok" \
+        "signals: SA_RESETHAND: the action is the default after one delivery ok" \
+        "signals: SIG_IGN: raise and kill do nothing ok" \
+        "signals: default actions that ignore (SIGCHLD, SIGWINCH, SIGURG): the program goes on ok" \
+        "signals: SIGKILL and SIGSTOP are neither caught nor blocked ok" \
+        "signals: a handler raises another signal: its handler runs inside the first ok" \
+        "signals: sigprocmask: a blocked signal is pending, not delivered ok" \
+        "signals: unblocked: delivered (once) before sigprocmask returned ok" \
+        "signals: and no longer pending ok" \
+        "signals: two of a blocked signal sent to the process: pending, then delivered once at the unblocking ok" \
+        "signals: one sent to the thread and one to the process, blocked: both delivered before the unblocking returned ok" \
+        "signals: raise of a signal blocked by the raising thread, another thread in pause: pending for it alone, its own handler at the unblocking ok" \
+        "signals: the same with a thread ended and not joined, and the pausing thread only just made ok" \
+        "signals: pthread_sigmask: blocked, then SIG_SETMASK delivers ok" \
+        "signals: sigsuspend: waits for another thread's kill, the handler runs, EINTR, the mask is the old one after ok" \
+        "signals: sigsuspend with a signal pending: delivered at once ok" \
+        "signals: sigwaitinfo: the signal taken, its handler not run ok" \
+        "signals: sigwait of a pending signal ok" \
+        "signals: sigtimedwait: no signal, EAGAIN after its time ok" \
+        "signals: after the timeout a blocked signal is still blocked and stays pending ok" \
+        "signals: sigtimedwait with no time takes the pending one ok" \
+        "signals: sigtimedwait with a timeout of 2^63-1 s and of 18446744073 s: waits for the signal sent 60 ms later, no EAGAIN at once ok" \
+        "signals: sigtimedwait with tv_nsec of 1000000000, of -1, and tv_sec of -1: EINVAL, at once ok" \
+        "signals: pause: ended by pthread_kill's signal, EINTR ok" \
+        "signals: sigaltstack and SA_ONSTACK: the handler ran on the alternate stack ok" \
+        "signals: pthread_kill to a thread in sem_wait: the handler runs on it while it waits (sem_wait: EINTR, or it waits on) ok" \
+        "signals: pthread_kill to a thread in pthread_mutex_lock: the handler runs, the lock is taken only when free ok" \
+        "signals: pthread_kill to a thread in nanosleep: the handler runs, EINTR, the time left given ok" \
+        "signals: pthread_kill to a thread in an RPC that can't be interrupted: its answer whole, the handler run by the time it returns ok" \
+        "signals: an interruptible RPC, no SA_RESTART: interrupt_operation to the server, EINTR, the handler run ok" \
+        "signals: an interruptible RPC, SA_RESTART: interrupted, the handler run, sent again (the server saw it twice), its answer whole ok" \
+        "signals: an interruptible RPC to a server deaf to interrupt_operation: aborted after the timeout, EINTR, the handler run ok" \
+        "signals: a signal to a thread in a Joist critical section (the names lock's): its handler (which writes to a file) waits for its end, and has run when the leaving returns ok" \
+        "signals: 400 signals to a thread making port and file calls: every handler ran and wrote, no call of either failed ok" \
+        "signals: 200 signals to a thread in and out of htl's cancel_lock (cancellation points), the handler a cancellation point itself (pwrite): every handler ran, none waits for the lock its thread holds ok" \
+        "signals: 400 signals to a thread in and out of a Hurd critical section: every handler ran, none inside a section ok" \
+        "signals: a thread marked in a critical section, then waiting 150 ms for a Joist lock another thread holds: blocked in its wait (sampled), the handler run when it is out ok" \
+        "signals: a thread marked while it waits for a Joist lock, then woken with the lock still held: blocked in its wait again (sampled), the handler run when it is out ok" \
+        "signals: the same as the first with the lock's holder at a lower priority: the holder runs, the waiter has the lock when it is let go ok" \
+        "signals: 300 signals to the process while two threads make and join threads: each handled, on the one thread that has it unblocked ok" \
+        "signals: pthread_kill to each of the 50 threads made meanwhile, as it starts: its handler ran on it, once, before it ended ok" \
+        "signals: and the 50 threads, ended, left no notification behind (the program's capabilities to notifications as before) ok" \
+        "signals: signals to the process while 60 threads that have it unblocked are made and end: each handled once, by a thread about to end or by another, none lost with a thread ok" \
+        "signals: and no signal state of an ended thread is left on the list ok" \
+        "signals: and the 60 threads, ended, left no notification behind ok" \
+        "signals: 400 signals to the process while three threads that have it unblocked are in critical sections and poll in turn: each handled, none left to wait while they poll ok" \
+        "signals: 60 signals to the process, each chosen for a thread that ends as the signal thread comes back to it: each handled once, by that thread or by the one that stays ok" \
+        "signals: a read of an unmapped address: SIGSEGV, SEGV_MAPERR, si_addr the address ok" \
+        "signals: a write through a null pointer: SIGSEGV, SEGV_MAPERR, si_addr ok" \
+        "signals: siglongjmp out of the handler: SIGSEGV isn't left blocked ok" \
+        "signals: a write to a read-only page: SIGSEGV, SEGV_ACCERR, si_addr the address ok" \
+        "signals: the handler makes the page writable and returns: the write runs again and is done, once ok" \
+        "signals: a jump to an unmapped address: SIGSEGV, si_addr the address ok" \
+        "signals: a read of a file's mapping past its end: SIGBUS, BUS_ADRERR, si_addr the address (its first page reads) ok" \
+        "signals: an integer division by zero: SIGFPE, FPE_INTDIV ok" \
+        "signals: ud2: SIGILL, ILL_ILLOPC ok" \
+        "signals: int3: SIGTRAP, TRAP_BRKPT, and on after the handler returns ok" \
+        "signals: a signal preemptor (hurd_safe_copyin, _copyout, _memset): a fault in its range is its error, the SIGSEGV handler not run; no fault, no error ok" \
+        "signals: a preemptor over a file's mapping (pager_memcpy's case): a page past the end is its error (SIGBUS's), a page of the file is copied ok" \
+        "signals: after them a fault is the handler's again ok" \
+        "signals: setitimer(ITIMER_REAL), an interval of 20 ms: SIGALRM again and again, no oftener than that; getitimer; stopped, no more come ok" \
+        "signals: 200 timers stopped at about the time an alarm is due: no alarm after setitimer has returned ok" \
+        "signals: a one-shot timer of 50 ms ends a sleep at its time, once ok" \
+        "signals: alarm: the time left of the one before; SIGALRM after a second ends pause ok" \
+        "signals: the FPU: XMM0-15, MXCSR, the x87 control word and st(0) as they were after a handler that overwrote them all, 100 times ok" \
+        "signals: the FPU: the x87 operand pointer, above 4 GB, as it was after a handler that ran an x87 instruction of its own (compared where this machine keeps it: said below) ok" \
+        "signals: msg_sig_post with a stranger's port, or none, as its proof: EPERM, nothing delivered; with the task's: delivered ok" \
+        "signals: msg_sig_post with a signal number out of range: EINVAL (0: nothing, no error) ok" \
+        "signals: 12 routines of the message port, each with a stranger's port and with none where the task's or the auth port belongs: EPERM, nothing done; the 4 with arrays of ports MIG_BAD_ARGUMENTS whoever asks ok" \
+        "signals: msg_get_env_variable answers whoever has the message port, as on the Hurd (no proof is asked for) ok" \
+        "signals: with the task's port: msg_get_init_int answers; an index out of range EINVAL, a descriptor out of range EBADF ok" \
+        "signals: a forged fault message to the message port: MIG_BAD_ID, no signal ok" \
+        "signals: procstub refuses bad pids (ESRCH), process groups, signal numbers, wait statuses and flags (EINVAL), a routine it doesn't serve (MIG_BAD_ID, decision 0034) and a port that is no process (EOPNOTSUPP) ok" \
+        "signals: procstub: a routine's number with no arguments, too many, or a false length MIG_BAD_ARGUMENTS, a number that is nobody's MIG_BAD_ID ok" \
+        "signals: procstub: the process is as it was after them (its pids, its message port; kill of itself finds it) ok" \
+        "signals: the other process: procstub's second (its pid, its parent this one, the same process group and session), at work ok" \
+        "sigvictim: SIGUSR1 to its parent refused (EPERM) ok" \
+        "signals: SIGTERM and SIGKILL to the other process refused, its SIGUSR1 to this one too (it says so): both go on ok" \
+        "signals: SIGSTOP to itself: stopped, every thread (a spinning one saw the gap), until the other process's SIGCONT; its handler ran ok" \
+        "signals: the other process stops itself (its count stands still) and goes on at this one's SIGCONT (by the session port); its handler ran ok" \
+        "signals: the other process ends by a fault with SIGSEGV at its default (the root and procstub say its status); kill of it then: ESRCH ok" \
+        "procstub: pid 2 marked stopped by signal 17" \
+        "procstub: pid 2 marked continued" \
+        "procstub: pid 3 marked stopped by signal 17" \
+        "procstub: pid 3 marked continued" \
+        "procstub: pid 3 marked its exit, status 11" \
+        "glibcroot: the second client ended, exit status 11" \
+        "signals: all ok" \
+        "procstub: pid 2 marked its exit, status 15" \
+        "glibcroot: exit status 15, code 0" \
+        "glibcroot: all ok" \
+        "root task exited with code 0"
+done
+# A handler whose stack isn't mapped ("glibctest sigbomb"): the frame can't
+# be written, and the program ends by SIGILL, as on the Hurd.
+for cpus in "" kvm-smp2-; do
+    run ${cpus}sigbomb 1 "sigbomb: a signal whose handler's stack isn't mapped" \
+        "procstub: pid 2 marked its exit, status 4" "glibcroot: exit status 4, code 0" \
+        "glibcroot: all ok" "root task exited with code 0"
+done
+# More pages written than mm lets the task have ("glibctest sigoom", 96 MiB
+# against MM_TASK_PAGES' 64): mm passes the fault on, and the program ends
+# by SIGBUS (10, as the Hurd numbers it). It hung before the signal thread
+# and the fault thread had their stacks' pages from the start: each faulted
+# for a stack page of its own, which mm had none for either.
+for cpus in "" kvm-smp2-; do
+    run ${cpus}sigoom 1 "sigoom: writing more pages than there are" \
+        "procstub: pid 2 marked its exit, status 10" "glibcroot: exit status 10, code 0" \
+        "glibcroot: all ok" "root task exited with code 0"
 done
 exit $fail

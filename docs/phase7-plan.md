@@ -1124,3 +1124,152 @@ the selftest list and `tools/phase7/mutants.sh`.
   in `getcwd.c`, on rarer failure paths (the two `io_identity` calls before
   the loop failing; an entry's look-up failing; `realloc` failing): to be mended
   in step 5's hand-off, and for the upstream report with the other three.
+
+### Step 5: signals and `procstub` (2026-12-12; the review's faults mended 2026-12-13)
+
+The design accepted 2026-12-08; built by one P53 hand-off
+(`/srv/joist/handoff/p7-signals`), reviewed, and the review's faults mended
+by a second (`/srv/joist/handoff/p7-signals2`). No kernel, `mm`, decision,
+joistmig or Hurd file changed; glibc's `sysdeps/joist`, `procstub`, the test
+root, glibctest, the selftest list, `tools/phase7/mutants.sh`, a build check
+(`tools/phase7/sigreturn-check.sh`), libports' test.
+
+Where it differs from the design as written (1-5 accepted by the owner
+2026-12-13; 6-8 came with the review's faults and were committed with the
+owner's go-ahead of 2026-12-14):
+
+1. No handler runs while a Call's buffer or slots are in use (`in_ipc`);
+   the frame keeps `intr_port` and the two windows only.
+2. A fault in the signal thread is served by a second small thread, the
+   fault thread, which ends the task.
+3. The mark's poll is a bare Call on a third port of the set, not
+   `msg_sig_post`.
+4. `__joist_sig_prepare`, not step 3's `__joist_thread_interrupt`.
+5. `procstub` serves four routines the design doesn't list
+   (`proc_getpgrp`, `proc_getsid`, `proc_get_arg_locations`,
+   `proc_mark_exit`).
+6. A thread's signal state is used again, never freed: at most 1 992 bytes
+   for each of the most threads the program had at once.
+7. `setitimer` waits for an alarm already on its way.
+8. Phase 5's leak of notifications by an ending thread is mended here,
+   because this step's tests can't pass without it.
+
+- **The signal thread** (`hurdsig.c`, `msgportdemux.c`): one endpoint, a
+  port set of three ports told apart by badge: the message port
+  (`msg.defs`; `msg_sig_post` answers for itself on the saved reply
+  capability), the fault port (the task's exception handler, 0027) and the
+  poll port. Nothing else in the signal path needed `mach_msg`: the Hurd
+  files that use it are replaced by `sysdeps/joist` ones or are outside the
+  path.
+- **Faults become signals**: Joist's fault message, its kind and the pager's
+  code, made SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGTRAP with `si_code` and
+  `si_addr`, delivered to the faulting thread, the fault answered "resume".
+  The kernel didn't change. A fault in the signal thread is served by a
+  second small thread and ends the task with the signal's status. Faults a
+  program recovers from by a signal preemptor work with no more.
+- **Delivery** (`joist-intr.c`'s `__joist_sig_prepare`): the thread
+  suspended and read, the Hurd's critical section lock with it (read
+  before the suspend at first: a handler could begin inside a section; 3
+  boots of 130 on 2 emulated CPUs hung by it); in a critical section, in a
+  Call's region (`in_ipc`) or with its waiter queued (`in_wait`), marked
+  and resumed, the handler entered when the region ends, from the thread's
+  poll (a bare Call on the poll port); in an interruptible RPC,
+  `interrupt_operation` first and `thread_abort` only without an answer,
+  sent again after `SA_RESTART`; in another wait, aborted first. No handler
+  runs while a Call's buffer or slots are in use, so the frame keeps
+  `intr_port` and the two windows only; a signal to a thread in an RPC that
+  can't be interrupted waits for it (a difference from the Hurd). A thread
+  in a Call no poll follows, in its poll not yet received, or holding htl's
+  `cancel_lock`, is left unmarked and tried again (when a poll is next
+  served, and a millisecond later).
+- **A marked thread that waits for a Joist lock waits** (`joist-sync.c`):
+  the futex wait looks at the mark only where its end can act on it (no
+  critical section, no Call's region). Before, it returned "aborted" round
+  and round until the lock was free; with the holder at a lower priority
+  on one CPU, for ever.
+- **Signal states are never freed** (`hurdsig.c`): an ending thread's state
+  is marked ended under its own lock, taken off the list and used again by
+  a later thread; the signal thread, which keeps pointers to states with
+  the list's lock let go, finds an ended one ended. A signal sent to the
+  process that met an ending thread goes back to the process and every
+  thread is looked at again. The siglock is taken inside a Joist critical
+  section by the two functions a thread's own code calls
+  (`_hurd_thread_sigstate`, `_hurd_sigstate_delete`): a handler begun with
+  it held waited for it for ever in `sigreturn`.
+- **The FPU and SSE registers**: `fxsave64` in the handler's entry stub,
+  `fxrstor64` in Joist's `sigreturn.c`, in user mode (item 4 as accepted).
+  Nothing after the restore may touch them: the functions are compiled
+  `general-regs-only`, and the build follows every call after the restore
+  in the linked program and stops at an x87, SSE or AVX register.
+- **`sigtimedwait`**: a bad `timespec` is EINVAL; a timeout too large to
+  add to the clock is no limit. **`setitimer`**: no alarm after the call
+  that stopped the timer has returned (it waits for one on its way).
+- **`procstub`** (0034): 14 routines on a host-tested table (`proctab.c`),
+  every argument checked there; the rest `MIG_BAD_ID`. The test root gives a
+  program its port as `INIT_PORT_PROC` (`GT_PROC`) and can start a second
+  process. `kill` of another task is EPERM but for SIGCONT: a task
+  capability has no identity (a decision for step 6).
+- **`getcwd.c`**: three more leaks of glibc's own mended (six in all, listed
+  in its header for upstream); two of the six paths can't be reached on
+  Joist and are by reading.
+- **An ending thread leaked notifications** (Phase 5 step 7's
+  `pt-thread-terminate.c`: the record given back before the last wait for
+  the names lock, which made its notifications again): a program that made
+  and ended a few hundred threads while others used the names lock ran out
+  of its 512 kernel objects. The record's objects are now freed and the
+  thread's name forgotten under one hold of the lock
+  (`__joist_thread_free_last`). Found by this step's tests; not a fault of
+  the step.
+- **Tests**: glibctest's `signals` mode (92 checks: every case of the
+  design's item 6, the races, the message port's and `procstub`'s argument
+  checks, a second process stopped, continued and ended by SIGSEGV; a
+  marked thread waiting for a lock, sampled; threads ending while signals
+  are sent to the process; threads that poll in turn; a thread ending as
+  the signal thread comes back to it; a thread in and out of a Hurd
+  critical section; timers stopped as an alarm is due) on 1, 2 and 4 CPUs,
+  emulated and under KVM, with `sigbomb` and `sigoom`, in `kernel check`;
+  the image built with `-DMM_REGIONS=768u -DGT_MM_TABLES=240u` (the mode
+  makes about 240 threads). The whole mode 30 of 30 boots at the end and
+  100 of 100 on 2 emulated CPUs. Twenty-six mutants in
+  `tools/phase7/mutants.sh` (three of them `getcwd`'s leaks, built on
+  request; one stopped by the build's check), all caught but one of chance
+  (`sig-queued-poll-marked`: about one boot in two on 4 emulated CPUs);
+  `procstub`'s
+  host test 19 of 19 mutations. glibc's own signal/posix/rt/htl tests: 182
+  pass with no process port (Phase 6: 169; none lost), 220 with one;
+  io/dirent/stdio-common 125 and 166 as step 4, part 2.
+- **Found in glibc itself** (the Hurd has them; mended in Joist's copies
+  unless said, none reported): `sigtimedwait` leaving a taken signal
+  pending, and not checking its timeout; `sigreturn`'s stack probe clearing
+  the end of the saved FPU state, and its 32-bit `fxrstor`;
+  `_S_msg_sig_post` losing a code's sign; a lock order between
+  `_hurd_thread_sigstate` and `post_signal`; `compute_reltime` rounding a
+  timeout down; htl's `cancel_lock`, taken outside any critical section by
+  every cancellation point; `_hurd_sigstate_delete` freeing a state the
+  signal thread may be using; the siglock taken outside any critical
+  section (`hurd_preempt_signals` still does: not mended); `pthread_kill`
+  and `__pthread_do_cancel` looking a state up and locking it later (not
+  mended: the signal is lost with the thread, memory-safe on Joist now).
+- **The first hand-off's one unexplained failure** ("an interruptible RPC
+  to a server deaf to interrupt_operation", once in ten boots, no log
+  kept) **has not come again and is not explained**: the case alone 680
+  rounds over 1, 2 and 4 CPUs, emulated and under KVM, and every boot of
+  the whole mode since (some 500), none failed.
+- **Measured** (1 CPU, KVM): `raise` 18.2 µs, `kill` of itself through
+  `procstub` 21.9 µs, a fault to its handler and back 13.6 µs (4.2 µs out by
+  `siglongjmp`); the review's mends cost `raise` and `kill` about 2 %. A
+  bare Call 956 ns (945 before the step); open + close, read and write
+  within 2 % of before the step.
+- **Runs**: `make -C kernel check` exit 0 on joist-dev2 with the rebuilt
+  programs (141 selftests); `make -C model check`, `make -C glibc/test
+  check` and `mutate` (62 of 62), stubfs's host tests (38 of 38),
+  libports' seeds 21 of 21.
+
+**For step 6:** a task capability needs an identity before `kill` can reach
+another task and before `proc_pid2task` means anything; `proc_child`,
+`proc_wait` and a real `proc_mark_exit` are `procstub`'s next routines (the
+table has parents, groups and sessions already); the Hurd's `abort_all_rpcs`
+isn't done; **threads' stacks are still never freed** (the `signals` mode's
+240 threads are its image's whole budget); `fork` must make the child's
+signal thread, fault thread and three ports anew (`_hurdsig_init` runs
+once; `setitimer`'s fork hook is the only part written for a second run).

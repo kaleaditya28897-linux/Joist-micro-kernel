@@ -1,10 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
-# mutants.sh - Phase 7 step 4 (docs/phase7-plan.md, step 4's design, item
-# 7): the three injected bugs the design names (four mutants: one of the
-# bugs is built two ways), and a fifth mutant, step 4, part 2's; each
-# built as programs for the `stubfs` selftest (kernel/test/selftest.sh),
-# which must fail with each of the five:
+# mutants.sh - Phase 7 steps 4 and 5. Step 4 (docs/phase7-plan.md, step
+# 4's design, item 7): the three injected bugs the design names (four
+# mutants: one of the bugs is built two ways), and a fifth mutant, step 4,
+# part 2's; each built as programs for the `stubfs` selftest
+# (kernel/test/selftest.sh), which must fail with each of the five:
 #
 #   read-not-looping        glibc's sysdeps/joist/fd-read.c doing one
 #                           io_read a read (a copy of GLIBCWORK, the one
@@ -21,6 +21,116 @@
 #                           getcwd (buf, 1) there writes the byte before
 #                           buf and succeeds); built as read-not-looping is
 #
+# Phase 7 step 5 (step 5's design, item 6, and the work's item 5): the four
+# injected bugs the design names, in glibc's signal code, and one of
+# procstub's argument checks; each built as programs for the `signals`
+# selftest, which must fail with each of the six:
+#
+#   sig-fpu-not-saved       sysdeps/joist/trampoline.c: a handler's frame
+#                           without the FPU and SSE registers (nothing
+#                           saved at its entry, nothing for sigreturn to
+#                           put back)
+#   sig-mark-never-posted   sysdeps/joist/joist-intr.c: a thread that finds
+#                           its pending mark doesn't poll the signal thread
+#   sig-in-critical-section sysdeps/joist/joist-intr.c: a handler run on a
+#                           thread inside a Joist critical section
+#   sig-restart-ignored     sysdeps/joist/joist-intr.c: an interrupted RPC
+#                           never sent again, whatever SA_RESTART says
+#   sig-cancel-lock-ignored sysdeps/joist/joist-intr.c: a handler run on a
+#                           thread that holds htl's cancel_lock (found by
+#                           `kernel check`, not one of the design's four:
+#                           a handler's cancellation point then waits for
+#                           the lock for ever)
+#   procstub-stop-unchecked user/procstub/proctab.c: proc_mark_stop taking
+#                           any signal number (the host test catches it
+#                           too: user/procstub/test/mutations.txt's
+#                           stop-signal-unchecked)
+#
+# Phase 7 step 5, the faults found in review (2026-12-13): each mend's
+# mutant, the fault put back (and one of Phase 5 step 7's, which this
+# step's tests showed: thread-end-notification-first); the `signals`
+# selftest must fail with each but the last, and the last must not build:
+#
+#   sig-lock-wait-looks     sysdeps/joist/joist-sync.c: a wait for a Joist
+#                           lock looks at the thread's mark inside a
+#                           critical section too (a marked thread spins
+#                           until the lock is free)
+#   sig-state-released-early  sysdeps/joist/hurdsig.c: an ended thread's
+#                           signal state is nobody's at once, though the
+#                           signal thread may hold it. Built with
+#                           JOIST_SIG_CHECK_STATES (hurdsig.c: such a
+#                           state is written over, and the signal thread
+#                           waits where it holds one unlocked), without
+#                           which the fault shows once in a great while.
+#                           Caught by signals.c's 5e (a thread that ends
+#                           as the signal thread comes back to it), 2 or 4
+#                           CPUs: the signal thread waits for ever for the
+#                           lock of what was a state
+#   sig-ended-signal-dropped  sysdeps/joist/hurdsig.c: a signal sent to the
+#                           process is dropped when the thread chosen for
+#                           it has ended (JOIST_SIG_CHECK_STATES too: the
+#                           signal thread meets an ended state in 5e;
+#                           2 or 4 CPUs)
+#   sig-siglock-no-section  sysdeps/joist/hurdsig.c: a thread making or
+#                           ending its signal state takes the siglock
+#                           outside any critical section (a handler begun
+#                           there waits for the siglock at its return, for
+#                           ever). JOIST_SIG_CHECK_STATES too: the thread
+#                           stays 200 us with the siglock held
+#   sig-queued-poll-marked  sysdeps/joist/joist-intr.c: a thread found in
+#                           its poll, not yet received, is marked (threads
+#                           polling in turn mark one another, and a signal
+#                           to the process is handled by none)
+#   sigtimedwait-overflow   sysdeps/joist/sigtimedwait.c: a timeout too
+#                           long to add to the clock is added to it
+#   sigtimedwait-no-einval  sysdeps/joist/sigtimedwait.c: a timeout that
+#                           is no time is not refused
+#   thread-end-notification-first  sysdeps/joist/pt-thread-terminate.c: an
+#                           ending thread gives its notification back
+#                           before its last waits for a lock (Phase 5 step
+#                           7's order: each such wait makes another, which
+#                           nobody gives back; the tests of threads made
+#                           and ended while others take the names lock
+#                           showed it, 2 and 4 CPUs)
+#   itimer-stop-no-wait     sysdeps/joist/setitimer.c: setitimer doesn't
+#                           wait for an alarm on its way (one comes after
+#                           the timer was stopped; a boot of the whole mode
+#                           in about forty failed by it, 4 CPUs emulated)
+#   sig-hurd-crit-read-early  sysdeps/joist/hurdsig.c: the signal thread
+#                           looks at the thread's Hurd critical section
+#                           before it stops the thread, not after (a
+#                           thread that enters one between the two has
+#                           the handler run in it; two boots of the whole
+#                           mode in five hung by it, 2 CPUs emulated)
+#   sig-fxrstor-32          sysdeps/joist/sigreturn.c: the FPU state put
+#                           back with the 32-bit fxrstor (caught under
+#                           KVM on a CPU that keeps the x87 operand
+#                           pointer at an exception; the emulation keeps
+#                           none and can't show it)
+#   sig-sse-after-restore   sysdeps/joist/joist-sync.c: an SSE register
+#                           written in a function that runs after
+#                           sigreturn has restored them (the futex wake of
+#                           the state's unlock). Not a program to run: the
+#                           build must stop at tools/phase7/
+#                           sigreturn-check.sh, and this script says
+#                           whether it did
+#
+# And three of sysdeps/joist/getcwd.c's leaks (Phase 7 step 4's faults 3
+# and 4), built only with GETCWD_LEAK_MUTANTS=1 in the environment or when
+# named (each is a glibc build more, and step 4's tests have not changed
+# since they were shown caught):
+#
+#   getcwd-root-identity-leaks  the root's io_identity failing returns
+#                           with the array: the `glibc` selftest must fail
+#                           (a program with no root directory; `stubfs`
+#                           doesn't reach it)
+#   getcwd-dir-identity-leaks   the directory's io_identity failing
+#                           returns with the array: `stubfs` must fail (a
+#                           walk from a null port; `glibc` doesn't reach
+#                           it)
+#   getcwd-lose-leaks       `lose' frees the array only when SIZE was 0:
+#                           `stubfs` must fail
+#
 # The two bugs of stubfs (its three mutants) are
 # user/stubfs/test/mutations.txt's (which the host test catches: make -C
 # user/stubfs/test mutate); fd-read.c and getcwd.c have no host test, so
@@ -31,21 +141,27 @@
 #   BINS  the directory with the unmutated glibctest.elf (and its
 #         .console.o), stubfs.elf and fsroot.o
 #   OUT   OUT/NAME/ gets each mutant's set (glibctest.elf, its .console.o,
-#         stubfs.elf, stubfs-extra.elf, fsroot.o): the selftest's GLIBCTEST
-#         and STUBFS. OUT/read-not-looping-wg and
-#         OUT/getcwd-root-unchecked-wg are the copies of GLIBCWORK (one
-#         for each of glibc's two mutants).
+#         stubfs.elf, stubfs-extra.elf, procstub.elf, fsroot.o): the
+#         selftest's GLIBCTEST and STUBFS. OUT/NAME-wg is the copy of
+#         GLIBCWORK of each of glibc's mutants.
+#   $5... (optional) the mutants to build; without, the twenty-three (the
+#         three of getcwd's leaks too with GETCWD_LEAK_MUTANTS=1).
 # The working tree is never touched. Then, where QEMU is, from kernel/, for
 # each NAME (a build directory of its own, or make keeps the last ELFs):
 #   GLIBCTEST=OUT/NAME/glibctest.elf STUBFS=OUT/NAME test/selftest.sh
-# or the hand-off's scripts/mutrun.sh, which runs the one selftest.
+# or the hand-off's scripts/mutrun.sh, which runs the one selftest (stubfs
+# for the first five, signals for step 5's; for getcwd's three the one
+# named above).
 set -eu
-[ $# -eq 4 ] || { echo "usage: $0 GLIBCWORK HURDLIBS BINS OUT" >&2; exit 2; }
+[ $# -ge 4 ] || { echo "usage: $0 GLIBCWORK HURDLIBS BINS OUT [NAME...]" >&2; exit 2; }
 W=$(cd "$1" && pwd)
 H=$(cd "$2" && pwd)
 BINS=$(cd "$3" && pwd)
 mkdir -p "$4"
 OUT=$(cd "$4" && pwd)
+shift 4
+ONLY=" $* "
+wanted() { [ "$ONLY" = "  " ] || case $ONLY in *" $1 "*) true ;; *) false ;; esac; }
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 
@@ -85,10 +201,29 @@ stubfs_mutant() { # NAME
     echo "$name: built in $OUT/$name"
 }
 
+# A procstub mutant: a copy of user/procstub, FILE changed, built by
+# stubs.sh (with the unmutated stubfs beside it).
+procstub_mutant() { # NAME FILE FIND REPLACE
+    name=$1
+    rm -rf "$OUT/$name" "$OUT/$name-src"
+    mkdir -p "$OUT/$name"
+    cp -r "$repo/user/procstub" "$OUT/$name-src"
+    swap "$OUT/$name-src/$2" "$3" "$4" || return 1
+    PROCSTUB_SRC="$OUT/$name-src" sh "$here/stubs.sh" "$W" "$H" "$OUT/$name" > "$OUT/$name/stubs.log" 2>&1 ||
+        { echo "$name: DID NOT BUILD ($OUT/$name/stubs.log)"; return 1; }
+    cp "$BINS/glibctest.elf" "$BINS/glibctest.elf.console.o" "$OUT/$name/"
+    echo "$name: built in $OUT/$name"
+}
+
+# hurdsig.c's line that turns its tests' build on (JOIST_SIG_CHECK_STATES).
+CHECK_OFF='/* #define JOIST_SIG_CHECK_STATES 1 */'
+CHECK_ON='#define JOIST_SIG_CHECK_STATES 1'
+
 # A mutant of glibc: GLIBCWORK copied, FILE of sysdeps/joist changed there
-# (FIND, exactly once, replaced by REPLACE), glibc made again and
-# installed, glibctest linked with it.
-glibc_mutant() { # NAME FILE FIND REPLACE
+# (FIND, exactly once, replaced by REPLACE; then each further FILE FIND
+# REPLACE), glibc made again and installed, glibctest linked with it.
+# MUTANT_STOPS=check: the link's check (sigreturn-check.sh) must stop it.
+glibc_mutant() { # NAME FILE FIND REPLACE [FILE FIND REPLACE]...
     name=$1
     M=$OUT/$name-wg
     rm -rf "$OUT/$name" "$M"
@@ -97,23 +232,161 @@ glibc_mutant() { # NAME FILE FIND REPLACE
     # (The copy's own paths: its build was configured in $W.)
     grep -rIl --null -F "$W" "$M/build" "$M/bin" 2>/dev/null | xargs -0 -r sed -i "s|$W|$M|g"
     cp -r "$repo/glibc/sysdeps/joist/." "$M/src/glibc-2.43/sysdeps/joist/"
-    swap "$M/src/glibc-2.43/sysdeps/joist/$2" "$3" "$4" || return 1
+    shift
+    while [ $# -ge 3 ]; do
+        swap "$M/src/glibc-2.43/sysdeps/joist/$1" "$2" "$3" || return 1
+        shift 3
+    done
     (cd "$M/build" && make -k -j"${MUTATE_JOBS:-4}" > "$OUT/$name/make.log" 2>&1) ||
         { echo "$name: glibc DID NOT BUILD ($OUT/$name/make.log)"; return 1; }
     (cd "$M/build" && make -k install DESTDIR="$M/sysroot" > "$OUT/$name/install.log" 2>&1) ||
         { echo "$name: glibc's install failed ($OUT/$name/install.log)"; return 1; }
+    if [ "${MUTANT_STOPS:-}" = check ]; then
+        if sh "$repo/tools/phase5/glibc-test.sh" "$M" "$OUT/$name/glibctest.elf" > "$OUT/$name/glibctest.log" 2>&1; then
+            echo "$name: BUILT: the build's check missed it (SURVIVED)"
+            return 1
+        fi
+        grep -q '^sigreturn-check: FAILED' "$OUT/$name/glibctest.log" ||
+            { echo "$name: glibctest DID NOT BUILD, and not by the check ($OUT/$name/glibctest.log)"; return 1; }
+        echo "$name: caught: the build stopped at its check: $(grep -A1 '^sigreturn-check: FAILED' "$OUT/$name/glibctest.log" | tail -1 | sed 's/^ *//')"
+        return 0
+    fi
     sh "$repo/tools/phase5/glibc-test.sh" "$M" "$OUT/$name/glibctest.elf" > "$OUT/$name/glibctest.log" 2>&1 ||
         { echo "$name: glibctest DID NOT BUILD ($OUT/$name/glibctest.log)"; return 1; }
-    cp "$BINS/stubfs.elf" "$BINS/stubfs-extra.elf" "$BINS/fsroot.o" "$OUT/$name/"
+    cp "$BINS/stubfs.elf" "$BINS/stubfs-extra.elf" "$BINS/procstub.elf" "$BINS/fsroot.o" "$OUT/$name/"
     echo "$name: built in $OUT/$name"
 }
 
 r=0
-stubfs_mutant ro-open-for-writing || r=1
-stubfs_mutant ro-write-served || r=1
-stubfs_mutant dotdot-out-of-the-root || r=1
-glibc_mutant read-not-looping fd-read.c '  while (done < *nbytes);' '  while (0);' || r=1
-glibc_mutant getcwd-root-unchecked getcwd.c '      if (file_namep == file_name)
+! wanted ro-open-for-writing || stubfs_mutant ro-open-for-writing || r=1
+! wanted ro-write-served || stubfs_mutant ro-write-served || r=1
+! wanted dotdot-out-of-the-root || stubfs_mutant dotdot-out-of-the-root || r=1
+! wanted read-not-looping || glibc_mutant read-not-looping fd-read.c '  while (done < *nbytes);' '  while (0);' || r=1
+! wanted getcwd-root-unchecked || glibc_mutant getcwd-root-unchecked getcwd.c '      if (file_namep == file_name)
 ' '      if (0)
 ' || r=1
+# Phase 7 step 5.
+! wanted sig-fpu-not-saved || glibc_mutant sig-fpu-not-saved trampoline.c '      scp->xstate = xs;
+      scp->sc_fpused = 0;
+' '      scp->xstate = NULL;
+      state->basic.r12 = 0;
+      scp->sc_fpused = 0;
+' || r=1
+! wanted sig-mark-never-posted || glibc_mutant sig-mark-never-posted joist-intr.c '  mach_port_t port = __joist_sig_poll_port;
+  if (port == MACH_PORT_NULL)
+    return;
+' '  mach_port_t port = __joist_sig_poll_port;
+  if (1 || port == MACH_PORT_NULL)
+    return;
+' || r=1
+! wanted sig-in-critical-section || glibc_mutant sig-in-critical-section joist-intr.c '  if (crit != 0)
+    goto defer;
+
+  if (in_wait != 0)
+' '  if (in_wait != 0)
+' || r=1
+! wanted sig-restart-ignored || glibc_mutant sig-restart-ignored joist-intr.c '  if (!restart)
+    __atomic_store_n (&rec->intr_port, 0, __ATOMIC_RELAXED);
+' '  (void) restart;
+  __atomic_store_n (&rec->intr_port, 0, __ATOMIC_RELAXED);
+' || r=1
+! wanted sig-cancel-lock-ignored || glibc_mutant sig-cancel-lock-ignored joist-intr.c '  int held = hold != NULL && __atomic_load_n (hold, __ATOMIC_RELAXED) != 0;
+' '  int held = 0;
+  (void) hold;
+' || r=1
+! wanted procstub-stop-unchecked || procstub_mutant procstub-stop-unchecked proctab.c '    if (signo < 1 || signo > PT_MAX_SIGNO) {
+        return t->e.einval;
+    }
+' '' || r=1
+# Phase 7 step 5, the faults found in review.
+! wanted sig-lock-wait-looks || glibc_mutant sig-lock-wait-looks joist-sync.c \
+    '      int look = t->in_wait != 0 && t->crit == 0 && t->in_ipc == 0;' '      int look = t->in_wait != 0;' || r=1
+! wanted sig-state-released-early || glibc_mutant sig-state-released-early hurdsig.c "$CHECK_OFF" "$CHECK_ON" \
+    hurdsig.c '  if (sig_serving)
+    {
+      ss->next = states_ended;' '  if (0)
+    {
+      ss->next = states_ended;' || r=1
+! wanted sig-ended-signal-dropped || glibc_mutant sig-ended-signal-dropped hurdsig.c "$CHECK_OFF" "$CHECK_ON" \
+    hurdsig.c '      __joist_sig_ended_met++;
+      if (global && _hurd_sigstate_is_global_rcv (ss))
+' '      __joist_sig_ended_met++;
+      if (0)
+' || r=1
+! wanted sig-siglock-no-section || glibc_mutant sig-siglock-no-section hurdsig.c "$CHECK_OFF" "$CHECK_ON" \
+    hurdsig.c '  __joist_crit_enter (__joist_thread_self ());
+  __mutex_lock (&_hurd_siglock);' '  __mutex_lock (&_hurd_siglock);' \
+    hurdsig.c '  __mutex_unlock (&_hurd_siglock);
+  __joist_crit_leave (__joist_thread_self ());' '  __mutex_unlock (&_hurd_siglock);' || r=1
+! wanted sig-queued-poll-marked || glibc_mutant sig-queued-poll-marked joist-intr.c \
+    '	  && st == JOIST_RS_BLOCKED_SEND)
+	goto wait;' '	  && st == JOIST_RS_BLOCKED_SEND)
+	goto defer;' || r=1
+! wanted sigtimedwait-overflow || glibc_mutant sigtimedwait-overflow sigtimedwait.c \
+    '      if (timeout && (uint64_t) timeout->tv_sec <= JOIST_SIGWAIT_LONGEST)' '      if (timeout)' || r=1
+! wanted sigtimedwait-no-einval || glibc_mutant sigtimedwait-no-einval sigtimedwait.c '  if (timeout != NULL
+      && (timeout->tv_sec < 0' '  if (0 && timeout != NULL
+      && (timeout->tv_sec < 0' || r=1
+! wanted sig-fxrstor-32 || glibc_mutant sig-fxrstor-32 sigreturn.c \
+    'asm volatile("fxrstor64 (%0)"' 'asm volatile("fxrstor (%0)"' || r=1
+! wanted thread-end-notification-first || glibc_mutant thread-end-notification-first pt-thread-terminate.c \
+    '      __joist_ipc_free (rec);
+      err = __joist_thread_free_last (rec, kernel_thread);' '      __joist_thread_free (rec);
+      __joist_ipc_free (rec);
+      err = __joist_thread_forget (kernel_thread);' || r=1
+! wanted itimer-stop-no-wait || glibc_mutant itimer-stop-no-wait setitimer.c \
+    '  if (new != NULL && itimer_posting)' '  if (0 && new != NULL && itimer_posting)' || r=1
+! wanted sig-hurd-crit-read-early || glibc_mutant sig-hurd-crit-read-early hurdsig.c \
+    '	  int crit = 0;
+	  int is_fault = fault_served != MACH_PORT_NULL
+			 && ss->thread == fault_served;
+	  prep = __joist_sig_prepare (ss->thread, rec,
+				      (action->sa_flags & SA_RESTART) != 0,
+				      is_fault, hurdsig_reply_cb, reply,
+				      hold_of (ss),
+				      (const unsigned int *)
+				      &ss->critical_section_lock);
+	  if (prep == JOIST_SIG_DELIVER)
+	    crit = __spin_lock_locked (&ss->critical_section_lock);
+' '	  int crit = __spin_lock_locked (&ss->critical_section_lock);
+	  int is_fault = fault_served != MACH_PORT_NULL
+			 && ss->thread == fault_served;
+	  prep = __joist_sig_prepare (ss->thread, rec,
+				      (action->sa_flags & SA_RESTART) != 0,
+				      is_fault, hurdsig_reply_cb, reply,
+				      hold_of (ss),
+				      (const unsigned int *)
+				      &ss->critical_section_lock);
+' || r=1
+MUTANT_STOPS=check
+! wanted sig-sse-after-restore || glibc_mutant sig-sse-after-restore joist-sync.c \
+    '__joist_gsync_wake_call (mach_port_t task, vm_offset_t addr, unsigned int val,
+			 int flags)
+{
+' '__joist_gsync_wake_call (mach_port_t task, vm_offset_t addr, unsigned int val,
+			 int flags)
+{
+  __asm__ volatile ("pxor %%xmm0, %%xmm0" : : : "xmm0");
+' || r=1
+MUTANT_STOPS=
+# Step 4's getcwd leaks: with GETCWD_LEAK_MUTANTS=1, or named.
+leak() { [ "$ONLY" != "  " ] && wanted "$1" || { [ "$ONLY" = "  " ] && [ "${GETCWD_LEAK_MUTANTS:-0}" = 1 ]; }; }
+! leak getcwd-root-identity-leaks || glibc_mutant getcwd-root-identity-leaks getcwd.c \
+    '      /* Joist: the array, if it was allocated here (the original
+	 returned with it; fault 4).  Before errno is set.  */
+      if (allocated)
+	free (file_name);
+' '' || r=1
+! leak getcwd-dir-identity-leaks || glibc_mutant getcwd-dir-identity-leaks getcwd.c \
+    '      /* Joist: and the array (fault 4).  */
+      if (allocated)
+	free (file_name);
+' '' || r=1
+! leak getcwd-lose-leaks || glibc_mutant getcwd-lose-leaks getcwd.c '    int saved = errno;
+    if (allocated)
+      free (file_name);
+    cleanup ();' '    int saved = errno;
+    if (orig_size == 0)
+      free (file_name);
+    cleanup ();' || r=1
 exit $r

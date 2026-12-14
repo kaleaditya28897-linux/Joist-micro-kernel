@@ -36,6 +36,15 @@
 # define JG_CRIT_ENTER() ((void) 0)
 # define JG_CRIT_LEAVE() ((void) 0)
 #endif
+/* The time a waiter is in a queue (Phase 7 step 5): the environment's to
+   mark, so that nothing else of the thread's (a signal handler) uses its
+   one waiter meanwhile (sysdeps/joist: joist-thread.h's in_wait; the host
+   tests and CBMC: nothing).  Raised before the waiter is queued, lowered
+   when it is off the queue, whoever took it off.  */
+#ifndef JG_WAIT_ENTER
+# define JG_WAIT_ENTER() ((void) 0)
+# define JG_WAIT_LEAVE() ((void) 0)
+#endif
 
 unsigned int
 __jg_bucket_of (uintptr_t addr)
@@ -178,6 +187,7 @@ __jg_wait (struct jg_table *t, struct jg_waiter *self, const void *addr,
       bucket_unlock (b);
       return JG_CHANGED;
     }
+  JG_WAIT_ENTER ();
   enqueue (b, self, key);
   bucket_unlock (b);
 
@@ -191,7 +201,10 @@ __jg_wait (struct jg_table *t, struct jg_waiter *self, const void *addr,
 	}
       int r = left == 0 ? 1 : __joist_gsync_wait (self->notif, left);
       if (load_acquire (&self->queued) == 0)
-	return JG_WOKEN;
+	{
+	  JG_WAIT_LEAVE ();
+	  return JG_WOKEN;
+	}
       if (r == 0)
 	/* A bit left by an earlier wait's wake-up (it timed out as it was
 	   woken): still queued, so wait again.  */
@@ -205,6 +218,7 @@ __jg_wait (struct jg_table *t, struct jg_waiter *self, const void *addr,
       if (load_relaxed (&self->queued) == 0)
 	{
 	  bucket_unlock (b);
+	  JG_WAIT_LEAVE ();
 	  return JG_WOKEN;
 	}
       struct jg_waiter *prev = NULL;
@@ -213,6 +227,7 @@ __jg_wait (struct jg_table *t, struct jg_waiter *self, const void *addr,
       unlink_after (b, prev, self);
       store_relaxed (&self->queued, 0);
       bucket_unlock (b);
+      JG_WAIT_LEAVE ();
       return r == 2 ? JG_ABORTED : JG_TIMEOUT;
     }
 }

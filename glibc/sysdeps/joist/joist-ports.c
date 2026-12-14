@@ -77,6 +77,7 @@ rtld_hidden_def (__jn_landing)
 rtld_hidden_def (__jn_arrived)
 rtld_hidden_def (__jn_unland)
 rtld_hidden_def (__jn_pinned)
+rtld_hidden_def (__jn_badge)
 rtld_hidden_def (__jn_unpin)
 
 /* The table's environment (joist-names.h): the kernel's calls on this

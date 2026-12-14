@@ -83,6 +83,13 @@ __pthread_setup (struct __pthread *thread,
   thread->tcb->joist.crit_pending = 0;
   thread->tcb->joist.crit_fired = 0;
   thread->tcb->joist.intr_port = 0;
+  /* Phase 7 step 5: in no Call, nothing set in the kernel for one.  */
+  thread->tcb->joist.call_port = 0;
+  thread->tcb->joist.in_ipc = 0;
+  thread->tcb->joist.win_va[0] = thread->tcb->joist.win_va[1] = 0;
+  thread->tcb->joist.win_n[0] = thread->tcb->joist.win_n[1] = 0;
+  thread->tcb->joist.sig_wake = 0;
+  thread->tcb->joist.in_wait = 0;
   /* Joist: its notification, before anything can wake it, and its IPC
      buffer (joist-mig.c).  */
   if (__joist_thread_make (&thread->tcb->joist, thread->kernel_thread) != 0)

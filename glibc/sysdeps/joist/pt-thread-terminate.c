@@ -43,18 +43,28 @@ __pthread_thread_terminate (struct __pthread *thread)
      free its TCB: when THREAD is the caller, its own TLS, which a lock's
      wait needs (its record).  So what takes a lock is done before, and
      only the kernel's calls after.  pthread_create's failure path has
-     freed the TCB already (pt-thread-start.c the record's names).  */
+     freed the TCB already (pt-thread-start.c the record's names).
+
+     And a wait for a lock is on the record's notification, so that is
+     given back last, with the thread's own name, under one hold of the
+     names lock (__joist_thread_free_last): every other lock (the kept
+     contexts', the IPC buffers') is taken before.  (Given back first, as
+     it was, a wait for a later lock made another, which nobody gave
+     back: joist-sync.c says what was seen.)  */
+  kern_return_t err;
   if (thread->tcb != NULL)
     {
       struct joist_thread *rec = &thread->tcb->joist;
       if (rec->sc != 0)
 	__joist_sc_keep (rec->sc);
       rec->sc = 0;
-      __joist_thread_free (rec);
-      /* Its IPC buffer: the calls left (the kernel's) carry no words.  */
+      /* Its IPC buffer: the calls left (the kernel's, and a lock's wait
+	 and wake) carry no words.  */
       __joist_ipc_free (rec);
+      err = __joist_thread_free_last (rec, kernel_thread);
     }
-  kern_return_t err = __joist_thread_forget (kernel_thread);
+  else
+    err = __joist_thread_forget (kernel_thread);
 
   __pthread_dealloc_finish (thread);
 

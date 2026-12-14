@@ -847,15 +847,21 @@ part_interrupt_blocked (void)
   spawn (&c.t, sleep_client, &c);
   CHECK (WAIT_FOR (__atomic_load_n (&arrived, __ATOMIC_SEQ_CST) > a0, 2000));
   sleep_ms (50);		/* in its sleep */
-  /* The client's thread waits in its Call, the port recorded.  */
+  /* The client's thread waits in its Call, the port recorded.  (Phase 7
+     step 5: lpt.defs is no interruptible interface, and since then only
+     those interfaces' stubs record INTR_PORT, as on the Hurd; every
+     Call's port is in CALL_PORT.  INTR_PORT's own tests are glibctest's
+     "signals".)  */
   struct joist_thread *rec = __joist_pthread_record (c.t, NULL);
-  uint32_t port = rec != NULL ? __atomic_load_n (&rec->intr_port,
+  uint32_t port = rec != NULL ? __atomic_load_n (&rec->call_port,
 						 __ATOMIC_SEQ_CST) : 0;
+  CHECK (rec != NULL && __atomic_load_n (&rec->intr_port,
+					 __ATOMIC_SEQ_CST) == 0);
   CHECK (port == s2);
   kern_return_t ir = interrupt_operation (s2, 1000);
   pthread_join (c.t, NULL);
   uint64_t took = now_ms () - t0;
-  uint32_t after = rec != NULL ? __atomic_load_n (&rec->intr_port,
+  uint32_t after = rec != NULL ? __atomic_load_n (&rec->call_port,
 						  __ATOMIC_SEQ_CST) : 1;
   printf ("interrupt, blocked: the RPC's port %s while it waited; "
 	  "interrupt_operation %d; answered %d, slept %d of %d ms, after %llu ms\n",

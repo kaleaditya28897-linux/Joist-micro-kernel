@@ -1,5 +1,6 @@
 /* Allocate a new stack.  Mach version (Joist's copy of
-   sysdeps/mach/htl/pt-stack-alloc.c: a resource shortage is EAGAIN).
+   sysdeps/mach/htl/pt-stack-alloc.c: a resource shortage is EAGAIN; a
+   stack is never executable).
    Copyright (C) 2000-2026 Free Software Foundation, Inc.
    This file is part of the GNU C Library.
 
@@ -35,8 +36,13 @@ __pthread_stack_alloc (void **stackaddr, size_t stacksize)
   error_t err;
   vm_prot_t prot = VM_PROT_READ | VM_PROT_WRITE;
 
-  if (GL(dl_stack_prot_flags) & PROT_EXEC)
-    prot |= VM_PROT_EXECUTE;
+  /* Joist: never executable, whatever dl_stack_prot_flags says (the
+     Hurd's file asks for PROT_EXEC then).  Joist's vm_map refuses memory
+     both writable and executable (W^X), and the flags are still the
+     machine's default, executable, when the first threads are made: the
+     signal thread's stack is asked for by _hurdsig_init, before
+     _dl_non_dynamic_init has read the program's PT_GNU_STACK (Phase 7
+     step 4 found pthread_create failing there; step 5).  */
 
   err = __vm_map (__mach_task_self (), (vm_offset_t *) stackaddr,
 		  stacksize, 0, TRUE, MEMORY_OBJECT_NULL, 0, FALSE,
