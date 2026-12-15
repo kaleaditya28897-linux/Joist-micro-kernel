@@ -318,6 +318,44 @@ default_sigaction (struct sigaction actions[NSIG])
    threads for ever (seen: the signals test's threads starting and ending,
    4 CPUs).  The actions are copied under the global state's lock alone,
    before the state is on the list.  */
+/* Joist (Phase 7 step 5, part 2): what _hurd_thread_sigstate gives for a
+   thread that has deleted its state and not yet ended: nobody's, never on
+   the list, dead from the start, every signal blocked.  A signal set
+   pending in it is lost with the thread, and a cancellation marked in it
+   reaches nobody; the signal thread never sees it.  Its lock is held only
+   for those few stores.  */
+static struct joist_sigstate ended_state
+  = { .ss = { .blocked = ~(sigset_t) 0, .lock = __SPIN_LOCK_INITIALIZER,
+	      .critical_section_lock = __SPIN_LOCK_INITIALIZER },
+      .dead = 1 };
+/* Times it was given (the tests read it).  */
+int __joist_sig_ended_asked;
+
+/* Whether THREAD, which has no signal state on the list, is to have none
+   made: it has deleted its own and is ending (joist-thread.h's
+   sig_ended), or, another thread than the caller, it is not in htl's
+   table under that name and not the thread the caller is making: it has
+   ended altogether since the caller read the name (pthread_kill and
+   pthread_cancel read it from the thread's structure with no lock), and a
+   state made now would wait, with what was sent, for the next thread
+   given the name (seen: one state left after 36000 signals, 2 emulated
+   CPUs).  A thread being made is not in the table when its maker asks for
+   its first state (__pthread_create_internal): the maker's record names
+   it (sig_making).  Not with the siglock held (the table's lock).  */
+static int
+thread_ending (thread_t thread)
+{
+  struct joist_thread *self = __joist_thread_self ();
+  struct joist_thread *rec = self;
+  if (self->self != thread)
+    {
+      rec = __joist_thread_record (thread);
+      if (rec == NULL)
+	return self->sig_making != thread;
+    }
+  return __atomic_load_n (&rec->sig_ended, __ATOMIC_ACQUIRE);
+}
+
 struct hurd_sigstate *
 _hurd_thread_sigstate (thread_t thread)
 {
@@ -327,6 +365,23 @@ _hurd_thread_sigstate (thread_t thread)
   for (ss = _hurd_sigstates; ss != NULL; ss = ss->next)
     if (ss->thread == thread)
        break;
+  /* Joist: none, and the thread has had one and deleted it: it is ending
+     (the mark is set, under the siglock, before the state leaves the
+     list: none found here means the mark is there to be read).  No second
+     state for it.  */
+  if (ss == NULL && thread != MACH_PORT_NULL)
+    {
+      siglock_unlock ();
+      if (thread_ending (thread))
+	{
+	  __atomic_add_fetch (&__joist_sig_ended_asked, 1, __ATOMIC_RELAXED);
+	  return &ended_state.ss;
+	}
+      siglock_lock ();
+      for (ss = _hurd_sigstates; ss != NULL; ss = ss->next)
+	if (ss->thread == thread)
+	  break;
+    }
   /* Joist: none: an ended thread's, if one is free (_hurd_sigstate_delete).  */
   if (ss == NULL && states_free != NULL)
     {
@@ -521,6 +576,15 @@ _hurd_sigstate_delete (thread_t thread)
     while (t1 - t0 < 200000u);
   }
 #endif
+  /* Joist (Phase 7 step 5, part 2): the thread itself, ending: marked
+     so, under the siglock, before its state leaves the list (step 2
+     below), so that nobody who finds no state for it makes it another
+     (_hurd_thread_sigstate).  */
+  {
+    struct joist_thread *self = __joist_thread_self ();
+    if (self->self == thread)
+      __atomic_store_n (&self->sig_ended, 1, __ATOMIC_RELEASE);
+  }
   siglock_unlock ();
   if (ss == NULL)
     return;

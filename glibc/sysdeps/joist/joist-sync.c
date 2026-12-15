@@ -153,7 +153,7 @@ rtld_hidden_def (__joist_thread_free)
 /* The same for an ending thread's own record T, and its thread
    capability THREAD's name forgotten (__joist_thread_forget's result),
    under ONE hold of the names lock, the last lock the thread takes
-   (pt-thread-terminate.c).  T is whole until the lock is held: the wait
+   (pt-thread-terminate.c); with KEEP, the name is only looked up.  T is whole until the lock is held: the wait
    for it is on T's notification.  A thread that waited for a lock after
    its notification was given back made another (a wait does, for a
    record that has none: __joist_gsync_wait_call), which nothing gave
@@ -165,13 +165,16 @@ rtld_hidden_def (__joist_thread_free)
    section's end polls the signal thread if the thread was marked, a Call
    on registers alone.  */
 kern_return_t
-__joist_thread_free_last (struct joist_thread *t, thread_t thread)
+__joist_thread_free_last (struct joist_thread *t, thread_t thread, int keep)
 {
   struct jn_table *tab = __joist_ports_lock ();
   uint32_t type;
   thread_free_locked (tab, t);
   int known = __jn_type (tab, thread, &type) == JN_OK;
-  if (known)
+  /* KEEP (Phase 7 step 5, part 2): the name stays taken, with the
+     thread's scheduling context in the list of kept ones, until the slot
+     is known to be empty (below, at the contexts).  */
+  if (known && !keep)
     __jn_unpin (tab, thread);
   /* Gone from T before the lock is let go, as __joist_thread_free
      leaves them: another thread's wake of this one (its record's names)
@@ -446,28 +449,60 @@ __joist_gsync_now (void)
 }
 
 /* Scheduling contexts terminated threads left (pt-thread-terminate.c):
-   a thread can't delete its own and go on, so it leaves it here, and the
-   next thread started takes it (pt-thread-start.c).  At most KEEP_SC; any
-   more are deleted (by their last thread, once it is gone: never, so
-   the list is the bound of what is left behind).  */
-#define KEEP_SC 16u
-static uint32_t kept_sc[KEEP_SC];
+   a thread can't delete its own and go on (the kernel frees a context
+   with its last capability, and a thread with none never runs again), so
+   it leaves it here, and the next thread started takes it
+   (pt-thread-start.c).
+
+   Phase 7 step 5, part 2: the list has room for every context there is,
+   and none is ever deleted.  It held 16 before, and a thread that found
+   it full deleted its own context: it stopped there for good, in the
+   middle of its end, with its kernel thread, its notification, its names
+   and its IPC buffer (seen: of 5 000 threads made and ended a few at a
+   time, some 75 to 100 stopped so, until the kernel had no thread left;
+   the list fills because a thread started while the last one is still
+   ending can't have that one's context yet, and made a new one).  Nobody
+   in the task can tell when an ending thread is gone, so nobody can
+   delete what it left either: the contexts kept are as many as the most
+   threads the program had at once, as its signal states are, 8 bytes and
+   one kernel object each.  The room is made by the thread that makes a
+   context (__joist_sc_need, __joist_sc_grow: it can allocate; an ending
+   thread can't be refused).
+
+   With each context stays the name of its thread's capability, still
+   taken in the names table.  The thread used to forget its name before
+   the delete that ends it (it can do nothing after): for those few
+   instructions the name was free in the table and its slot still full in
+   the kernel, and whoever was given the name meanwhile was refused there
+   (seen: one pthread_create in some thousands EAGAIN, 4 CPUs, threads
+   made and ended by four threads at once).  The kernel binds a context
+   to a new thread only when its last thread is gone, and a thread of
+   libc's is gone when its one capability is deleted: so a bind that
+   succeeds says the slot is empty, and the name is freed then
+   (pt-thread-start.c).  */
+#define KEEP_SC_FIRST 16u
+static struct joist_sc_kept kept_first[KEEP_SC_FIRST];
+static struct joist_sc_kept *kept_sc = kept_first;
+static unsigned int kept_cap = KEEP_SC_FIRST;	/* KEPT_SC's entries */
+static unsigned int kept_n;			/* those in use */
+static unsigned int sc_made;			/* contexts there are */
 __libc_lock_define_initialized (static, sc_lock)
 
 /* sc_lock: a critical section (Phase 7 step 3), as every Joist lock.  */
 uint32_t
-__joist_sc_reuse (void)
+__joist_sc_reuse (uint32_t *thread)
 {
   uint32_t sc = 0;
   struct joist_thread *self = __joist_thread_self ();
   __joist_crit_enter (self);
   __libc_lock_lock (sc_lock);
-  for (unsigned int i = 0; i < KEEP_SC && sc == 0; i++)
-    if (kept_sc[i] != 0)
-      {
-	sc = kept_sc[i];
-	kept_sc[i] = 0;
-      }
+  if (kept_n != 0)
+    {
+      /* The one kept longest: its thread is the likeliest to be gone.  */
+      sc = kept_sc[0].sc;
+      *thread = kept_sc[0].thread;
+      kept_sc[0] = kept_sc[--kept_n];
+    }
   __libc_lock_unlock (sc_lock);
   __joist_crit_leave (self);
   return sc;
@@ -475,24 +510,77 @@ __joist_sc_reuse (void)
 rtld_hidden_def (__joist_sc_reuse)
 
 void
-__joist_sc_keep (uint32_t sc)
+__joist_sc_keep (uint32_t sc, uint32_t thread)
 {
   struct joist_thread *self = __joist_thread_self ();
   __joist_crit_enter (self);
   __libc_lock_lock (sc_lock);
-  for (unsigned int i = 0; i < KEEP_SC; i++)
-    if (kept_sc[i] == 0)
-      {
-	kept_sc[i] = sc;
-	sc = 0;
-	break;
-      }
+  /* (Room for each was made when it was: a context with none, which
+     can't be, is left as it is, one object and a name lost; never
+     deleted, which would stop its thread.)  */
+  if (kept_n < kept_cap)
+    kept_sc[kept_n++] = (struct joist_sc_kept) { sc, thread };
   __libc_lock_unlock (sc_lock);
   __joist_crit_leave (self);
-  if (sc != 0)
-    unpin (sc);		/* the list is full: given up, unbound or not */
 }
 rtld_hidden_def (__joist_sc_keep)
+
+/* A context is about to be made: 0 if the list has room for it (it is
+   counted), else the entries the list should have, for __joist_sc_grow.  */
+unsigned int
+__joist_sc_need (void)
+{
+  unsigned int want = 0;
+  struct joist_thread *self = __joist_thread_self ();
+  __joist_crit_enter (self);
+  __libc_lock_lock (sc_lock);
+  if (sc_made < kept_cap)
+    sc_made++;
+  else
+    want = kept_cap * 2;
+  __libc_lock_unlock (sc_lock);
+  __joist_crit_leave (self);
+  return want;
+}
+rtld_hidden_def (__joist_sc_need)
+
+/* ARRAY, of CAP entries (the caller's, from malloc), becomes the list if
+   it is larger than the list is: what the caller is to free (the old
+   list, ARRAY itself if another thread was first, or NULL: the first
+   list is no allocation).  */
+struct joist_sc_kept *
+__joist_sc_grow (struct joist_sc_kept *array, unsigned int cap)
+{
+  struct joist_sc_kept *old = array;
+  struct joist_thread *self = __joist_thread_self ();
+  __joist_crit_enter (self);
+  __libc_lock_lock (sc_lock);
+  if (cap > kept_cap)
+    {
+      for (unsigned int i = 0; i < kept_n; i++)
+	array[i] = kept_sc[i];
+      old = kept_sc == kept_first ? NULL : kept_sc;
+      kept_sc = array;
+      kept_cap = cap;
+    }
+  __libc_lock_unlock (sc_lock);
+  __joist_crit_leave (self);
+  return old;
+}
+rtld_hidden_def (__joist_sc_grow)
+
+/* A context counted by __joist_sc_need wasn't made after all.  */
+void
+__joist_sc_unmade (void)
+{
+  struct joist_thread *self = __joist_thread_self ();
+  __joist_crit_enter (self);
+  __libc_lock_lock (sc_lock);
+  sc_made--;
+  __libc_lock_unlock (sc_lock);
+  __joist_crit_leave (self);
+}
+rtld_hidden_def (__joist_sc_unmade)
 
 int
 __joist_sync_init (void)

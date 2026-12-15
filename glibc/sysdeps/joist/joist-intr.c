@@ -169,13 +169,21 @@ __joist_thread_interrupt (thread_t thread, struct joist_thread *rec,
   return p != 0 ? JOIST_INTR_IN_RPC : JOIST_INTR_STOPPED;
 }
 
-/* The record of the thread whose kernel thread is THREAD, or NULL.  */
+/* The record of the thread whose kernel thread is THREAD, or NULL.
+   htl's table is walked as far as it is in use (dl_pthread_num_threads),
+   not as far as it is allocated (__pthread_max_threads): __pthread_alloc
+   sets an entry only when it gives the slot out, and a table it has
+   grown is malloc's memory beyond that, not zeros.  (Phase 7 step 5,
+   part 2: both walks went to __pthread_max_threads and read such an
+   entry as a thread's structure once a program had had more than 64
+   threads at once; seen as a general protection fault in pthread_create,
+   which asks for a new thread's record now, hurdsig.c.)  */
 static struct joist_thread *
 record_of (thread_t thread)
 {
   struct joist_thread *rec = NULL;
   __libc_rwlock_rdlock (GL (dl_pthread_threads_lock));
-  for (int i = 0; i < __pthread_max_threads && rec == NULL; i++)
+  for (int i = 0; i < GL (dl_pthread_num_threads) && rec == NULL; i++)
     {
       struct __pthread *p = GL (dl_pthread_threads)[i];
       if (p != NULL && p->kernel_thread == thread && p->tcb != NULL)
@@ -203,7 +211,7 @@ __joist_thread_record_hold (thread_t thread, const unsigned int **hold)
   struct joist_thread *rec = NULL;
   *hold = NULL;
   __libc_rwlock_rdlock (GL (dl_pthread_threads_lock));
-  for (int i = 0; i < __pthread_max_threads && rec == NULL; i++)
+  for (int i = 0; i < GL (dl_pthread_num_threads) && rec == NULL; i++)
     {
       struct __pthread *p = GL (dl_pthread_threads)[i];
       if (p != NULL && p->kernel_thread == thread && p->tcb != NULL)

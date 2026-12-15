@@ -1394,3 +1394,84 @@ cheaper; to be measured.
   a program that once had 200 threads would keep 200 stacks.
 
 Built by a P53 hand-off, on step 5's commit.
+
+### Step 5, part 2: freeing threads' stacks (2026-12-14)
+
+The design accepted 2026-12-14 with items 6 and 7; built by one P53
+hand-off (`/srv/joist/handoff/p7-stacks`) on df88475. Only glibc's
+`sysdeps/joist`, glibctest, the selftest list and
+`tools/phase7/mutants.sh` changed: no kernel, `mm`, decision, joistmig or
+Hurd file.
+
+**Built as designed.** Each stack htl allocates has a 64-byte record at
+its top (`joist-stack.h`); an ending thread puts it on the list of idle
+stacks before its last lock, and its last instructions
+(`__joist_thread_last`, assembly on registers alone) store 1 in the
+record's `off` and delete the thread's capability with the next
+instruction. `__pthread_stack_alloc` takes an idle stack of the size
+asked whose `off` is 1; at most 16 stacks and 40 MiB are kept, the rest
+unmapped by the next thread to end or be created, outside the list's
+lock; when `mm` has no room for a stack (or for its guard's region) every
+idle stack is unmapped and the call tried once more. A stack used again
+with another guard size has the old guard opened and the new one
+protected. A thread that never ran has its stack unmapped once it is
+gone. For a stack the program supplied, and the first thread, the last
+store goes to `terminated`, which a Joist copy of `pt-join.c` waits for
+(every join variant); `setitimer` uses the same wait (eight turns that
+give up the CPU, then a millisecond's sleep a turn) in place of its
+`sched_yield` loop. Item 8 (`fork`) is step 6's.
+
+**Four faults that were not the design's**, three of them main's, each
+mended with a test and a mutant: an ending thread that found the list of
+kept scheduling contexts full deleted its own context and stopped for
+ever half ended (Phase 5 step 7; contexts are never deleted now); an
+ending thread's capability name was free in glibc's table before the
+kernel's slot was (the name is kept until the old context's next bind
+shows the thread gone); `pthread_kill`, `pthread_cancel` and libports'
+cancel made a second signal state for a thread that had deleted its own,
+on which a handler could begin after the last store (step 5's; such a
+thread gets a dummy state); and `joist-intr.c` walked htl's table of
+threads past the entries in use, which faulted once a program had 65
+threads at once (step 3's; found by glibc's `tst-mutex7` and
+`tst-once2`).
+
+**Measured.** On main a program's 122nd `pthread_create` is EAGAIN with
+`mm`'s 256 regions; now the `stacks` mode makes 5 000 threads with none
+refused and ends with 51 to 57 regions (13 at its start). `pthread_create`
+costs 2.3 µs where it cost 6.5 (2.8 times less), create and join 5.6 µs
+where it cost 16.3 (KVM, 1 CPU). The `signals` image needs 40 of `mm`'s
+regions and 44 pages of tables where it needed 768 and 240; it is built
+with 64 and 64. A join on a supplied stack, the stack written over at
+once: on main every boot on 2 and 4 CPUs failed (8 of 8); now none (60
+of 60). `sigbench` and filesbench are as they were.
+
+**Tested.** `glibctest stacks` (43 checks: the 5 000 threads joined,
+detached and made by four makers at once; the limits; the guard used
+again larger, smaller and absent; alignment, stacks of 16 KiB and one
+page, a supplied stack's edges; 4 500 joins on a supplied stack written
+over at once, by all four joins; signals sent to threads as they end;
+`pthread_create` refused at each step with nothing left behind) on 1, 2
+and 4 CPUs emulated and under KVM, and `stacksmain` (68 threads at once
+into a table grown over dirty memory; the first thread's `pthread_exit`
+and its join): 8 selftests more, 149. From the final tree: `make -C
+kernel check` exit 0; the `stacks`, `signals` and `stacksmain` modes 30
+of 30 boots each; `make -C model check` 395 tests, 0 failed; `make -C
+glibc/test check` exit 0 and `mutate` 62 of 62; libports' seeds 21 of
+21; glibc's signal/posix/rt/htl tests 185 and 223 of 405 (182 and 220:
+three more pass, one that failed now runs out of time, none worse), io/
+dirent/stdio-common 125 and 166 of 416, no test different. 12 mutants
+more in `tools/phase7/mutants.sh` (38): every one caught; three by
+chance and only on 2 or 4 CPUs (`join-no-wait` every boot there,
+`thread-name-freed-early` 8 of 10 on 4 under KVM,
+`sig-state-for-ending` 18 of 20 on 2 under KVM). Not run: CBMC, the
+kernel's `mutate`, the model's full `mutate`.
+
+**Open, for the owner** (the hand-off's questions): contexts never
+deleted; the dummy signal state and the step 5 files it is in; the name
+kept until the next bind; the mutants' machines in the tree's script;
+the join of the first thread and the wait's missing limit.
+
+The owner accepted, 2026-12-15: the four mends outside the design (F1
+contexts kept for good, F2 a thread's name freed at its context's next bind,
+A the dummy signal state, F3 the table walks' bound) with this step, and the
+join's wait for the first thread and without a limit.

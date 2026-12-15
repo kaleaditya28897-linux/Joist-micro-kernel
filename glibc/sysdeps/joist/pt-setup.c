@@ -25,12 +25,16 @@
 #include <pt-internal.h>
 #include <tls.h>
 #include "joist-ports.h"
+#include "joist-stack.h"
 
 /* Joist's copy of sysdeps/mach/hurd/x86_64/htl/pt-setup.c (Phase 5 step 7,
    the design's item 7), changed in two places: a new thread's Joist
    record (its notification and IPC buffer) is made here, in its TCB, which
    htl has allocated by now, before its registers are set; and a guard page
-   that can't be made is EAGAIN, not an assertion (stack_setup).  */
+   that can't be made is EAGAIN, not an assertion (stack_setup).  Phase 7
+   step 5, part 2: a stack htl allocated has a record at its top
+   (joist-stack.h), the thread starts below it, and a stack used again
+   keeps its guard if the new thread's is the same size.  */
 
 /* Set up the stack for THREAD: its stack pointer in *SP.  Joist: 0, or
    EAGAIN if the guard page can't be made (mm out of regions or memory),
@@ -42,19 +46,63 @@ stack_setup (struct __pthread *thread, void **sp)
   error_t err;
   uintptr_t bottom, top;
 
-  /* Calculate the top of the new stack.  */
   bottom = (uintptr_t) thread->stackaddr;
-  top = bottom + thread->stacksize + round_page (thread->guardsize);
 
-  if (thread->guardsize)
+  if (!thread->stack)
     {
-      err = __vm_protect (__mach_task_self (), (vm_address_t) bottom,
-			  thread->guardsize, 0, 0);
-      if (err)
-	return EAGAIN;
+      /* The program's own stack (pthread_attr_setstack): no guard of
+	 ours (guardsize is 0), and no record: every byte of it is the
+	 program's, the last ones too.  */
+      top = bottom + thread->stacksize;
+      *sp = (void *) PTR_ALIGN_DOWN_8_16 (top);
+      return 0;
     }
 
-  *sp = (void *) PTR_ALIGN_DOWN_8_16 (top);
+  /* The mapping (__pthread_stack_alloc's: whole pages) and the record at
+     its top.  A new mapping's reads as zeros: no guard yet.  A stack used
+     again has its last thread's.  */
+  size_t guard = __joist_stack_guard (thread->guardsize);
+  size_t size = __joist_stack_size (thread->guardsize, thread->stacksize);
+  struct joist_stack *rec = __joist_stack_record ((void *) bottom, size);
+
+  if (rec->guard != guard)
+    {
+      if (rec->guard != 0)
+	{
+	  /* The old guard accessible again.  The whole mapping is asked
+	     for, not the guard alone: mm then holds it as one region
+	     again, as when it was new (it never joins two regions), so a
+	     stack used with one guard size after another stays two of
+	     mm's regions at most.  */
+	  err = __vm_protect (__mach_task_self (), (vm_address_t) bottom,
+			      size, 0, VM_PROT_READ | VM_PROT_WRITE);
+	  if (err)
+	    return EAGAIN;
+	  rec->guard = 0;
+	}
+      if (guard != 0)
+	{
+	  err = __vm_protect (__mach_task_self (), (vm_address_t) bottom,
+			      guard, 0, 0);
+	  /* The guard is one of mm's regions more.  No room for it: as
+	     for the stack itself (pt-stack-alloc.c), every idle stack is
+	     unmapped (this one is on no list) and it is tried once more.  */
+	  if (err && __joist_stack_flush () != 0)
+	    err = __vm_protect (__mach_task_self (), (vm_address_t) bottom,
+				guard, 0, 0);
+	  if (err)
+	    return EAGAIN;
+	  rec->guard = guard;
+	}
+    }
+  rec->next = NULL;
+  rec->base = bottom;
+  rec->size = size;
+  rec->off = 0;
+
+  /* Below the record, aligned as the ABI has a function's entry (the
+     record's address is a multiple of 16).  */
+  *sp = (void *) PTR_ALIGN_DOWN_8_16 ((uintptr_t) rec);
   return 0;
 }
 
@@ -90,6 +138,11 @@ __pthread_setup (struct __pthread *thread,
   thread->tcb->joist.win_n[0] = thread->tcb->joist.win_n[1] = 0;
   thread->tcb->joist.sig_wake = 0;
   thread->tcb->joist.in_wait = 0;
+  thread->tcb->joist.sig_ended = 0;
+  thread->tcb->joist.sig_making = 0;
+  /* Its maker may make its signal state by name (hurdsig.c).  */
+  if (thread->kernel_thread != __joist_thread_self ()->self)
+    __joist_thread_self ()->sig_making = thread->kernel_thread;
   /* Joist: its notification, before anything can wake it, and its IPC
      buffer (joist-mig.c).  */
   if (__joist_thread_make (&thread->tcb->joist, thread->kernel_thread) != 0)
