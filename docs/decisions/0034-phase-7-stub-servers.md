@@ -121,3 +121,21 @@ Reuse first in the shape of the work (the Hurd's interfaces and glibc's
 code kept), at the cost of throwaway servers; Reliability kept (passive
 stubs with fixed tables, never waiting on a client); the riskiest phase
 kept to its own scope.
+
+## Amendment (2026-12-15, accepted by the owner with Phase 7 step 6's design)
+
+Three points of `procstub`, as step 6's design (`docs/phase7-plan.md`)
+builds them:
+
+- **A process's death** is its process port losing its last sender (its
+  task's death drops the send right), not a dead-name notice on the task
+  capability: the kernel gives dead-name notices for endpoints only, and
+  `procstub` binds no-senders already.
+- **`SIGCHLD` is sent by a second thread of `procstub`'s**, the notifier,
+  as `msg_sig_post` with a timeout of 100 ms, one pending notice a parent:
+  Joist has no one-way send (every message is a `Call`), and the serving
+  thread never waits on a client.
+- **`proc_pid2task` gives a task capability without CONTROL** (GRANT
+  only): enough to name the task (0035) and prove a `kill`, no power over
+  it. With one user, the Hurd's rule would give every process control of
+  every other. Phase 8's `proc` decides again.

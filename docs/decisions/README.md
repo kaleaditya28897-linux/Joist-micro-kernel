@@ -42,7 +42,8 @@ permanent; a superseded decision keeps its number and gains a
 | 0031 | Reused Hurd code runs on glibc from Phase 5: the port starts early | accepted 2026-10-30 | Phases 5 and 7 |
 | 0032 | Bulk data crosses by a kernel copy through the caller's windows, not by moving pages | accepted 2026-11-14 (amends 0006's move-grant) | Phase 5 step 10 |
 | 0033 | The paging protocol: `mm` and the servers that back files | accepted 2026-11-21 (`cap_read` returns an endpoint's identity); amended 2026-11-29 (only `mm` may page) and 2026-12-01 (deaths read by a watcher) | Phase 6 steps 5-8 |
-| 0034 | Phase 7's stub servers: `proc`, `exec` and a filesystem on the Hurd's interfaces | accepted 2026-12-02 | Phase 7 (replaced in Phase 8) |
+| 0034 | Phase 7's stub servers: `proc`, `exec` and a filesystem on the Hurd's interfaces | accepted 2026-12-02; amended 2026-12-15 (death by no-senders, `SIGCHLD` by a notifier, `pid2task` without CONTROL) | Phase 7 (replaced in Phase 8) |
+| 0035 | An identity for every capability in `cap_read` | accepted 2026-12-15 | Phase 7 step 6 |
 
 **All entries were accepted on 2026-10-01** by the project owner, at the close
 of Phase 0 (`docs/phase0-exit.md`). The recommendations taken were: 0002 on
