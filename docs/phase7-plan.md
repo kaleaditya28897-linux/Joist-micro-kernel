@@ -1475,3 +1475,200 @@ The owner accepted, 2026-12-15: the four mends outside the design (F1
 contexts kept for good, F2 a thread's name freed at its context's next bind,
 A the dummy signal state, F3 the table walks' bound) with this step, and the
 join's wait for the first thread and without a limit.
+
+### Step 6: the design of `fork`, `wait` and `SIGCHLD` (2026-12-15, accepted)
+
+Accepted by the owner, 2026-12-15, as written, with decision 0035 and
+0034's amendment of 2026-12-15.
+
+What step 6 builds: glibc's `fork` on Joist (choice 3), `wait` and its
+relatives, `SIGCHLD`, and `kill` between processes (step 5 left it EPERM
+but for SIGCONT). Most of the pieces are there: `mm`'s clone with its
+pending child and confirmation (0011, 0023's amendment of 2026-10-29),
+`cap_copy_batch` (0022), `cap_give`, `thread_spawn`, `thread_write_regs`,
+`thread_set_tls`, `procstub`'s table of parents, groups and sessions, and
+its no-senders on each process's port (a task's death drops its send
+right). What is missing is below: one small kernel change (item 1), one
+in `mm` (item 2), and the rest in glibc and `procstub`.
+
+**1. An identity for every capability (a kernel change: a new decision,
+0035).** `cap_read` gives an endpoint's identity since 0033 (its object's
+index plus one and the index's generation, in `R10`) and 0 for everything
+but frames. A task capability needs one: `procstub` must know which task a
+capability names (`proc_child`, `proc_task2proc`), and a program must know
+whether the task capability `kill` sends as proof is its own (the Hurd's
+`msg_sig_post` check, step 5's EPERM). Thread capabilities need one too
+(step 5's fault path finds a thread by its TLS base for want of it).
+Proposed: `cap_read` returns the identity, by the same rule, for every
+capability but a frame's (which keeps its size): tasks, threads,
+notifications, reply objects, scheduling contexts, regions. The
+generation is kept for every object index already (`cspace.c`); the change
+is the one expression in `abi.c`, the model's `cap_read`, its tests and
+CBMC's proof of it. An identity grants nothing: it only says whether two
+capabilities name the same object. Rejected: an identity for tasks alone
+(the same cost, and the next type needing one would need another
+decision).
+
+**2. `mm`'s clone of file mappings.** `mm_clone` copies the parent's
+regions, file regions with them, but Phase 6 left their inheritance to
+this step: the file's records (its mappers, the pages' mappings, what a
+`PG_FLUSH` or an eviction unmaps, the dirty pages of a `MAP_SHARED` region
+now written from two tasks) must count the child. A `MAP_SHARED` region
+stays shared, a `MAP_PRIVATE` one is copied on write, as anonymous memory
+is. Model first: the refinement test's abstract machine gets `fork` with
+file mappings (the owner's rule of 2026-12-02), and `mm`'s mutations.
+
+**3. `_Fork` in the parent** (`sysdeps/joist/_Fork.c`, the Hurd's kept
+where it can be: its hooks, `_hurd_fork_locks`, its order):
+
+- The fork locks taken, Joist's own among them (the names table, the
+  reservation table, the kept contexts, the idle stacks, the IPC buffers),
+  so that no other thread holds one when it is stopped.
+- Every other thread stopped: htl's threads, the signal thread and the
+  fault thread, suspended by the caller through their capabilities. The
+  Hurd asks `proc_dostop` because only `proc` holds its task port; on Joist
+  the task holds its threads' capabilities itself.
+- `MM_REQ_CLONE`: the child, pending, with its memory and regions, and a
+  task capability.
+- `cap_copy_batch` over the caller's space, 32 slots a call, receive
+  rights skipped (Mach doesn't inherit them). Capabilities without GRANT
+  are skipped by the kernel: `mm`'s, and any the child must not have.
+- The child's fixed slots: its own task capability and its thread's
+  (`cap_give`); `mm` gave it `MM_SLOT`.
+- One thread in the child (`thread_spawn`), a scheduling context for it,
+  its TLS base the caller's TCB (the memory is the same), and registers
+  that make it return 0 from `_Fork` on the caller's stack: the caller
+  saves its callee-saved registers, stack pointer, MXCSR and x87 control
+  word in a buffer the child, starting at a small stub, loads.
+- `proc_task2proc` and `proc_child` to `procstub`, the child's process
+  port put in its `INIT_PORT_PROC` slot, the caller's copy deleted.
+- `MM_REQ_CLONE_DONE` keep, the child's thread resumed, the others
+  resumed, the locks let go. On any failure, `CLONE_DONE` cancel: `mm`
+  destroys the child, and nothing of it is left (`mm`'s pending rule
+  covers a parent killed half way).
+
+**4. The child's start** (`_Fork`'s child path, one thread, before
+anything else):
+
+- *What the copy brought that isn't the child's:* capabilities to the
+  parent's per-thread objects (notifications, reply objects, scheduling
+  contexts, thread capabilities: the other threads' records, the kept
+  contexts, the gsync buckets) and send rights to the parent's own
+  receive rights. Each name of the first kind is deleted and freed, by the
+  records that list them; or the objects are held without GRANT so that
+  the copy skips them (the hand-off chooses, and says why).
+- *Receive rights, as on Mach:* for each name that was a receive right in
+  the parent, a new endpoint at the same slot (the slot is empty: the copy
+  skipped it); each send right that named the parent's port is made again
+  from the new endpoint with the same badge, so the child's names mean
+  what the parent's did, about its own ports. The names table's index
+  (identity, badge) built again. This rewrite is a pure function of the
+  table and the kernel's answers: host-tested first (the plan's
+  *Testing*: "fork's name-table copy").
+- *Made again:* the thread's record (notification, IPC buffer), the gsync
+  buckets, the reservation table's held window region (its capability
+  came with the regions), the signal thread, the fault thread and their
+  three ports (`_hurdsig_init` and `hurdfault.c` made for a second run),
+  the message port given to `procstub` (`proc_setmsgport`), `setitimer`'s
+  fork hook (written in step 5).
+- *htl:* every thread but the caller gone from its table; their stacks
+  taken as idle (step 5 part 2's item 8: no other thread will ever store
+  its `off`), as are the kept contexts and their names; `sig_making`
+  cleared; `pthread_atfork`'s child handlers, as glibc runs them.
+
+**5. `procstub`'s new routines** (0034's list):
+
+- `proc_child (parent, task)`: a record for the child, its parent the
+  caller, pid new, process group and session the parent's; `procstub`
+  keeps the task capability (identity recorded). `proc_task2proc` gives
+  the child's process port, refused for a task that is no process's.
+- `proc_mark_exit (status)`: kept. The process's port losing its last
+  sender (the task gone) makes the record a **zombie**, with the status
+  marked, or "killed by SIGKILL" if none was (a task destroyed from
+  outside, or a fault that ended it before glibc could mark).
+- `proc_wait (pid, options)`: answered at once if a child of the caller
+  matches (`pid` > 0, -1, 0, < -1 by process group) and is a zombie, or
+  stopped and `WUNTRACED`; `WNOHANG` answers 0; no child at all is
+  ECHILD; otherwise the reply is saved (`reply_save`) and answered when a
+  child changes. A zombie waited for leaves the table. The waiter's own
+  death drops its saved reply.
+- A process that dies leaves its children to pid 1, which is nobody: they
+  are reaped by `procstub` when they die, as `init` would.
+- `proc_pid2task (pid)`: a capability to the task **without CONTROL**
+  (GRANT only): proof that names the task, enough for `kill`'s check, but
+  no power over it. The Hurd's gives a full task port to a process of the
+  same user; there is one user here, so a full one would give every
+  process control of every other (goal 1 over goal 4). Phase 8's `proc`,
+  with users, decides again.
+- **`SIGCHLD`** (0034 says "a one-way send", which Joist doesn't have:
+  every message is a `Call`): `procstub`'s serving thread never sends it.
+  A second thread of `procstub`'s, the notifier, sends `msg_sig_post
+  (SIGCHLD)` to the parent's message port with a timeout of 100 ms, one
+  pending notice a parent (signals don't queue: two children ending at
+  once are one `SIGCHLD`, as POSIX allows), the parent's task capability
+  as proof. A parent that doesn't answer costs the notifier its 100 ms,
+  never the server; its `wait` works all the same. (An amendment to 0034.)
+
+**6. `kill` of another process** (step 5's `kill.c`): `proc_getmsgport`
+and `proc_pid2task` as on the Hurd; the target's `msg_sig_post` compares
+the proof's identity with its own task's (item 1), so any process may
+signal any other, as one user may on the Hurd. `kill (0, ...)` and
+`kill (-pgrp, ...)` through the group's pids. Step 5's EPERM goes.
+
+**7. Tests.** A host test of the child's name-table rewrite (item 4), every
+kind of name and every badge, against an expected table. The model's and
+CBMC's for item 1; `mm`'s refinement test with forks of file mappings for
+item 2. On Joist, a glibctest mode `fork` with `procstub` and `stubfs`, on
+1, 2 and 4 CPUs, emulated and under KVM, in `kernel check`:
+
+- `fork`, `_exit`, `waitpid`: the status; `WNOHANG`, `WUNTRACED`, `wait`
+  with no child (ECHILD); 500 children one after another and 30 at once;
+  a child killed by SIGSEGV (`WIFSIGNALED`); a grandchild orphaned, then
+  reaped by `procstub`.
+- Memory: a write in either is not seen by the other; `MAP_SHARED` of a
+  file and of anonymous memory seen by both, `MAP_PRIVATE` copied; a file's
+  page flushed while two tasks map it.
+- A multithreaded parent: the child has one thread, can make threads, take
+  every lock (malloc's, stdio's, the names table's) and fork again;
+  `pthread_atfork`'s handlers in order.
+- Ports: the child's capability space read slot by slot after start: no
+  capability to the parent's per-thread objects, none to the parent's
+  receive rights; a descriptor shared (one offset, as POSIX has it); the
+  child's own message port answers.
+- `SIGCHLD` with `SA_SIGINFO` (`si_pid`, `si_status`, `si_code`); a parent
+  that ignores it; a parent whose signal thread is stopped does not stop
+  `procstub` serving others (the deaf-client rule of 0034).
+- `kill` of a child, of the parent, of a group; `proc_pid2task`'s
+  capability can't control the task.
+- Failures: `mm` out of tasks or pages (EAGAIN, nothing left behind); a
+  parent killed between `CLONE` and `CLONE_DONE` (the child gone with it).
+- Mutants in `tools/phase7/mutants.sh`; glibc's `posix/` tests (the fork
+  and wait ones were ENOSYS) against step 5 part 2's figures, every
+  difference explained.
+
+**8. Measured:** `fork` + `_exit` + `waitpid`, with a small and a large
+parent (1 MiB and 64 MiB touched), against GNU Mach's on the testbed and
+Linux's; 0011 expects Joist slower during bring-up and `posix_spawn` (step
+7) to be the fast path.
+
+**9. How it ranks.** Goal 3 first (`fork`, `wait`, `SIGCHLD`, `kill`).
+Goal 1: `procstub` never waits on a client; a fork that fails or whose
+parent dies leaves nothing; `pid2task` gives proof, not control. Goal 4:
+the Hurd's `_Fork` order and hooks kept, Joist's work under them. Goal 5:
+measured, with `posix_spawn` as the answer for `fork`-then-`exec`.
+
+**Rejected:**
+
+- *A kernel `fork`:* 0011's option A, an unbounded loop in the kernel.
+- *`procstub` sending `SIGCHLD` from its serving thread with a short
+  timeout:* every parent's slowness would be every client's wait.
+- *A dead-name notice on the task capability* (0034's text): the kernel
+  has dead-name notices for endpoints only, and the process port's
+  no-senders already says the same thing with nothing new.
+- *Receive rights not remade in the child* (a child's names for its
+  parent's ports meaning the parent's): libports and the Hurd's `_Fork`
+  expect Mach's rule.
+
+**Order of work:** item 1 (the kernel, with its decision) and item 2
+(`mm`) first, model first, by one hand-off; then items 3-8 by a second,
+on its commit.
