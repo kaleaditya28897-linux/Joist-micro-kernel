@@ -25,7 +25,7 @@ ld {
     __joist_crit_pending;
     # Phase 7 step 5: the mark's hook, a thread's wake-up capability.
     __joist_crit_hook; __joist_thread_sigwake;
-    __joist_sc_reuse; __joist_sc_keep; __joist_bootstrap; __joist_report_exit; __joist_ask_pid;
+    __joist_sc_reuse; __joist_sc_keep; __joist_sc_need; __joist_sc_grow; __joist_sc_unmade; __joist_bootstrap; __joist_report_exit; __joist_ask_pid;
     __joist_gsync_wait_call; __joist_gsync_wake_call; __joist_gsync_requeue_call;
     # The address reservations, the same way.
     __joist_vm_lock; __joist_vm_unlock;

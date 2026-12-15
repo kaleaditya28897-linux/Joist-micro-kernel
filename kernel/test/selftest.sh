@@ -171,18 +171,37 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     # the program ends by SIGBUS).
     signals|sigbomb|sigoom) kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=20480u"; root=glibcroot
         mods="$gmods stubfs fsarchive procstub"
-        uextra="-DGT_FS -DGT_PROC -DGT_FS_VICTIM -DGT_SIGV -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=16384u -DGT_MM_TABLES=240u"
-        # MM_REGIONS: the program makes about 240 threads in its life (160
-        # until the faults found in review, whose tests make 70 more: with
-        # 512 regions the mode's last thread was refused in every boot), and
-        # Joist's htl never frees a thread's stack (two regions each).
-        mmflags="-DMM_MAX_TASKS=4u -DMM_TASK_PAGES=16384u -DMM_PAGES=16384u -DMM_REGIONS=768u"; ubuild=build/signals; tmo=1500
+        uextra="-DGT_FS -DGT_PROC -DGT_FS_VICTIM -DGT_SIGV -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=16384u -DGT_MM_TABLES=64u"
+        # MM_REGIONS and GT_MM_TABLES: 768 and 240 until Phase 7 step 5,
+        # part 2 (the program makes about 240 threads in its life, and
+        # htl never freed a thread's stack: two regions each). With the
+        # stacks freed the mode passes with 40 regions and fails with 32
+        # (few of its threads live at once; the idle stacks are unmapped
+        # when mm has no room), and mm starts with 44 pages for its own
+        # tables and not with 40: 64 of each.
+        mmflags="-DMM_MAX_TASKS=4u -DMM_TASK_PAGES=16384u -DMM_PAGES=16384u -DMM_REGIONS=64u"; ubuild=build/signals; tmo=1500
         ksizes=$big
         [ -n "${STUBFS:-}" ] && [ -n "${GLIBCTEST:-}" ] ||
             { echo "selftest $full: SKIPPED (STUBFS or GLIBCTEST unset: tools/phase7/stubs.sh)"; return; }
         xmake="GLIBC_MODE=signals STUBS=$STUBFS"
-        [ "$n" != signals ] && { uextra="-DGT_FS -DGT_PROC -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=16384u -DGT_MM_TABLES=240u"; ubuild=build/$n
+        [ "$n" != signals ] && { uextra="-DGT_FS -DGT_PROC -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=16384u -DGT_MM_TABLES=64u"; ubuild=build/$n
             xmake="GLIBC_MODE=$n STUBS=$STUBFS"; } ;;
+    # Phase 7 step 5, part 2: threads' stacks freed (the plan's design of
+    # it, item 9) under glibctest's "stacks" mode (user/glibctest/stacks.c):
+    # sigbomb's arrangement (stubfs and procstub, a process port: the
+    # guards' faults are signals), with mm's default regions for a task
+    # (256: no MM_REGIONS here), which the mode's 5 000 threads would run
+    # out of at about the hundredth if a stack were never unmapped.
+    # stacksmain: the same image alone again ("glibctest stacksmain": the
+    # first thread ends by pthread_exit and is joined).
+    stacks|stacksmain) kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=20480u"; root=glibcroot
+        mods="$gmods stubfs fsarchive procstub"
+        uextra="-DGT_FS -DGT_PROC -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=16384u -DGT_MM_TABLES=80u"
+        mmflags="-DMM_MAX_TASKS=4u -DMM_TASK_PAGES=16384u -DMM_PAGES=16384u"; ubuild=build/$n; tmo=1500
+        ksizes=$big
+        [ -n "${STUBFS:-}" ] && [ -n "${GLIBCTEST:-}" ] ||
+            { echo "selftest $full: SKIPPED (STUBFS or GLIBCTEST unset: tools/phase7/stubs.sh)"; return; }
+        xmake="GLIBC_MODE=$n STUBS=$STUBFS" ;;
     [0-9]*) kextra="-DJOIST_SELFTEST=$n"; root=hello ;;
     ubsan-[0-9]*) kextra="$ub -DJOIST_SELFTEST=${n#ubsan-}"; root=hello ;;
     ubsan-*) kextra="$ub"; root=${n#ubsan-} ;;
@@ -765,6 +784,87 @@ done
 for cpus in "" kvm-smp2-; do
     run ${cpus}sigoom 1 "sigoom: writing more pages than there are" \
         "procstub: pid 2 marked its exit, status 10" "glibcroot: exit status 10, code 0" \
+        "glibcroot: all ok" "root task exited with code 0"
+done
+# Phase 7 step 5, part 2: threads' stacks freed (glibctest's "stacks" mode,
+# user/glibctest/stacks.c; the plan's design of it, item 9), mm's default
+# 256 regions for the task: 5 000 threads made and ended (joined, detached,
+# by four makers at once) with none refused and the program's regions no
+# more after than after the first round and the limit of idle stacks; the
+# idle stacks down to the limit (16, 40 MiB) at the next creation; a stack
+# used again with a larger, a smaller and no guard; the stack pointer's
+# alignment, stacks of 16 KiB and of one page, a supplied stack's edges;
+# a supplied stack not written after pthread_join has returned, and
+# written over at once 4 500 times (every join variant), detached threads
+# on supplied stacks; signals sent to threads as they end; pthread_create
+# refused at each of its steps (the addresses, mm's regions with and
+# without idle stacks, the guard's region, the kernel's objects) with
+# nothing left behind. 1, 2 and 4 CPUs, emulated and under KVM. Skipped
+# where STUBFS or GLIBCTEST is unset.
+for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
+    run ${cpus}stacks 1 \
+        "glibcroot: stubfs and procstub started, their ports given" \
+        "stacks: a first round (20 joined, 20 detached, 4 threads making 6 each): none refused ok" \
+        "stacks: 2000 threads made and joined: none refused ok" \
+        "stacks: 2000 detached threads (1000 by their attributes, 1000 by pthread_detach): none refused ok" \
+        "stacks: 4 threads making and joining 250 threads each at once, of three stack sizes: none refused ok" \
+        "stacks: the program's regions after 5000 threads: no more than after the first round and 16 idle stacks ok" \
+        "stacks: 60 threads alive at once, then ended: at the next creation at most 16 of their stacks are mapped ok" \
+        "stacks: 8 threads on stacks of 8 MiB alive at once, then ended: at the next creation at most 4 of their stacks are mapped (40 MiB) ok" \
+        "stacks: a new stack with a guard of one page: a touch of the guard is SIGSEGV, the page above it usable ok" \
+        "stacks: the next thread of that size is on the same stack ok" \
+        "stacks: used again with a larger guard (3 pages): the guard's first and last bytes are SIGSEGV, the page above usable ok" \
+        "stacks: used again with a smaller guard (1 page): the guard is SIGSEGV, the page above it (the old guard's) usable ok" \
+        "stacks: used again with no guard: its first page (the old guard) usable ok" \
+        "stacks: used again with a guard of 2 pages after none: the guard is SIGSEGV, the page above usable ok" \
+        "stacks: used again with the same guard: the guard is SIGSEGV, the page above usable ok" \
+        "stacks: no fault but the guards' ok" \
+        "stacks: a thread's start routine on a stack of htl's: its frame aligned as the ABI has it ok" \
+        "stacks: a stack of 16 KiB, twice (the second on the first's): the thread runs, 8 KiB of it used ok" \
+        "stacks: a stack of one page, twice: the thread runs, 1 KiB of it used ok" \
+        "stacks: a thread on a stack the program supplied: its frame aligned ok" \
+        "stacks: and inside the stack supplied ok" \
+        "stacks: the bytes each side of it, and its last 8 bytes, are as the program left them ok" \
+        "stacks: 300 threads on a stack the program supplied: none writes to it after pthread_join has returned ok" \
+        "stacks: 3000 threads on a stack the program supplied, the stack written over as soon as pthread_join returns: every one ran and was joined ok" \
+        "stacks: 500 more, joined by pthread_tryjoin_np ok" \
+        "stacks: 500 more, joined by pthread_timedjoin_np ok" \
+        "stacks: 500 more, joined by pthread_clockjoin_np ok" \
+        "stacks: 4500 ran in all; the bytes each side of the stack are whole ok" \
+        "stacks: 200 detached threads on supplied stacks (100 by their attributes, 100 by pthread_detach): every one made, every one ran ok" \
+        "stacks: 50 threads made and joined after them ok" \
+        "stacks: 1500 threads, each sent 24 signals by pthread_kill as it ends: no signal is taken by a thread it was not sent to ok" \
+        "stacks: and no signal state is left for a thread that has ended ok" \
+        "stacks: a signal state asked for by the name of a thread that has ended: none is made ok" \
+        "stacks: pthread_create with a stack of 64 TiB: EAGAIN, no region more ok" \
+        "stacks: mm out of regions, idle stacks there: a thread of another size is made (the idle ones unmapped, the map tried again) ok" \
+        "stacks: mm out of regions, no idle stack: EAGAIN (twice), the regions as before ok" \
+        "stacks: one region free: EAGAIN at the guard, and the stack is unmapped again (the one region free after, as before) ok" \
+        "stacks: two regions free: the thread is made ok" \
+        "stacks: one region free, an idle stack there: the thread is made (the idle one unmapped for the guard's region) ok" \
+        "stacks: the task out of kernel objects: pthread_create is EAGAIN with none, one and two objects free (no thread, no notification, no scheduling context) and succeeds with three ok" \
+        "stacks: no refused creation left its stack mapped ok" \
+        "stacks: 30 threads made and joined after all that ok" \
+        "stacks: all ok" \
+        "procstub: pid 2 marked its exit, status 0" \
+        "glibcroot: exit status 0, code 0" \
+        "glibcroot: all ok" \
+        "root task exited with code 0"
+done
+# 68 threads alive at once, the program's first (htl's table of threads,
+# 64 entries at first, grown into memory malloc had been given dirty: what
+# walks it must stop at the entries in use); then the
+# first thread ends by pthread_exit and is joined by another, which
+# makes 20 threads more and ends the program ("glibctest stacksmain": the
+# first thread's last instructions, which end it before its capability is
+# deleted).
+for cpus in "" kvm-smp2-; do
+    run ${cpus}stacksmain 1 \
+        "stacksmain: 68 threads alive at once, htl's table of threads grown into memory written before: every one made, found by pthread_kill and joined ok" \
+        "stacksmain: the first thread ended by pthread_exit and was joined, its status as given ok" \
+        "stacksmain: 20 threads made and joined after it ok" \
+        "stacksmain: all ok" \
+        "glibcroot: exit status 0, code 0" \
         "glibcroot: all ok" "root task exited with code 0"
 done
 exit $fail

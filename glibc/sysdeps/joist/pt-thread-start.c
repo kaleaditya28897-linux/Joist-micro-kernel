@@ -22,6 +22,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <mach.h>
+#include <stdlib.h>
 #include <pt-internal.h>
 #include <tls.h>
 #include "joist-ports.h"
@@ -30,28 +31,76 @@
 #define JOIST_SYS_SC_CREATE	50
 #define JOIST_SYS_SC_BIND	51
 
+/* Kept contexts tried before a new one is made.  */
+#define SC_TRIES 4
+
 static int
 start (struct __pthread *thread)
 {
-  /* A context a terminated thread left, if one is free by now (its
-     thread may not have finished dying: then a new one).  */
-  uint32_t sc = __joist_sc_reuse ();
-  if (sc != 0
-      && __joist_sys (JOIST_SYS_SC_BIND, sc, thread->kernel_thread, 0, 0, NULL)
-	 == JOIST_OK)
+  /* A context a terminated thread left, if one is free by now: its
+     thread may not have finished dying, and the kernel then refuses the
+     bind.  Phase 7 step 5, part 2: a few are tried, not one, since each
+     context made stays for good (joist-sync.c), and what was tried in
+     vain goes back.  The record has the context before the bind, at which
+     the thread may run, and end.  */
+  struct joist_sc_kept tried[SC_TRIES];
+  unsigned int n = 0;
+  int bound = 0;
+  while (!bound && n < SC_TRIES)
     {
+      uint32_t last = 0;
+      uint32_t sc = __joist_sc_reuse (&last);
+      if (sc == 0)
+	break;
       thread->tcb->joist.sc = sc;
-      return 0;
+      if (__joist_sys (JOIST_SYS_SC_BIND, sc, thread->kernel_thread, 0, 0,
+		       NULL) == JOIST_OK)
+	{
+	  bound = 1;
+	  /* Its last thread is gone, then, and that thread's capability
+	     with it: the name, kept taken until now, is free
+	     (joist-sync.c).  */
+	  if (last != 0)
+	    {
+	      struct jn_table *t = __joist_ports_lock ();
+	      __jn_unpin (t, last);
+	      __joist_ports_unlock ();
+	    }
+	}
+      else
+	{
+	  thread->tcb->joist.sc = 0;
+	  tried[n++] = (struct joist_sc_kept) { sc, last };
+	}
     }
-  if (sc != 0)
-    __joist_sc_keep (sc);
-  sc = 0;
+  while (n > 0)
+    {
+      n--;
+      __joist_sc_keep (tried[n].sc, tried[n].thread);
+    }
+  if (bound)
+    return 0;
+
+  /* A new one: room for it in the list of kept ones first, which this
+     thread can allocate and the thread that ends on it can't.  */
+  unsigned int want;
+  while ((want = __joist_sc_need ()) != 0)
+    {
+      struct joist_sc_kept *array = malloc (want * sizeof (*array));
+      if (array == NULL)
+	return EAGAIN;
+      free (__joist_sc_grow (array, want));
+    }
+  uint32_t sc = 0;
     {
       struct jn_table *t = __joist_ports_lock ();
       int r = __jn_pinned (t, &sc);
       __joist_ports_unlock ();
       if (r != JN_OK)
-	return EAGAIN;
+	{
+	  __joist_sc_unmade ();
+	  return EAGAIN;
+	}
       if (__joist_sys (JOIST_SYS_SC_CREATE, sc, JOIST_THREAD_PRIO,
 		       JOIST_THREAD_PERIOD, JOIST_THREAD_PERIOD, NULL)
 	  != JOIST_OK)
@@ -59,6 +108,7 @@ start (struct __pthread *thread)
 	  t = __joist_ports_lock ();
 	  __jn_unpin (t, sc);
 	  __joist_ports_unlock ();
+	  __joist_sc_unmade ();
 	  return EAGAIN;
 	}
     }
@@ -66,7 +116,7 @@ start (struct __pthread *thread)
   if (__joist_sys (JOIST_SYS_SC_BIND, sc, thread->kernel_thread, 0, 0, NULL)
       != JOIST_OK)
     {
-      __joist_sc_keep (sc);
+      __joist_sc_keep (sc, 0);
       thread->tcb->joist.sc = 0;
       return EAGAIN;
     }
@@ -77,6 +127,9 @@ int
 __pthread_thread_start (struct __pthread *thread)
 {
   static int do_start;
+
+  /* It is in htl's table now (hurdsig.c's thread_ending).  */
+  __joist_thread_self ()->sig_making = 0;
 
   if (!do_start)
     {

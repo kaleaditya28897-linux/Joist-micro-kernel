@@ -65,10 +65,27 @@ rtld_hidden_def (__joist_thread_forget)
 kern_return_t
 __thread_terminate (thread_t thread)
 {
-  /* The name first: for the calling thread, nothing after the end
-     runs.  */
   int self = thread == __joist_thread_self ()->self;
-  kern_return_t err = __joist_thread_forget (thread);
-  return err != KERN_SUCCESS ? err : __joist_thread_end (thread, self);
+  kern_return_t err;
+  if (self)
+    {
+      /* The name first: for the calling thread, nothing after the end
+	 runs.  (htl's threads don't end here: pt-thread-terminate.c keeps
+	 the name taken until the slot is empty.)  */
+      err = __joist_thread_forget (thread);
+      return err != KERN_SUCCESS ? err : __joist_thread_end (thread, 1);
+    }
+  /* Another thread: its capability first, then its name (Phase 7 step 5,
+     part 2: the other way round the name was free in the table while its
+     slot was still full, and whoever was given it was refused by the
+     kernel).  A name the table doesn't know is refused before.  */
+  struct jn_table *t = __joist_ports_lock ();
+  uint32_t type;
+  int known = __jn_type (t, thread, &type) == JN_OK;
+  __joist_ports_unlock ();
+  if (!known)
+    return KERN_INVALID_ARGUMENT;
+  err = __joist_thread_end (thread, 0);
+  return err != KERN_SUCCESS ? err : __joist_thread_forget (thread);
 }
 weak_alias (__thread_terminate, thread_terminate)

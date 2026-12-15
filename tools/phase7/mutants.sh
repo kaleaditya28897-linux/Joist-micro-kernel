@@ -91,7 +91,10 @@
 #                           7's order: each such wait makes another, which
 #                           nobody gives back; the tests of threads made
 #                           and ended while others take the names lock
-#                           showed it, 2 and 4 CPUs)
+#                           showed it, 2 and 4 CPUs). Since step 5, part
+#                           2, the thread's name is kept, not forgotten,
+#                           at its end: the mutant takes the names lock
+#                           there all the same, as the old order did
 #   itimer-stop-no-wait     sysdeps/joist/setitimer.c: setitimer doesn't
 #                           wait for an alarm on its way (one comes after
 #                           the timer was stopped; a boot of the whole mode
@@ -114,6 +117,66 @@
 #                           build must stop at tools/phase7/
 #                           sigreturn-check.sh, and this script says
 #                           whether it did
+#
+# Phase 7 step 5, part 2 (threads' stacks freed; its design's item 9): the
+# six injected bugs the design names, one more of the same kind
+# (stack-guard-no-retry), and five for the faults mended on the way (two of
+# Phase 5's which the new tests showed; one of step 5's found in the audit
+# of the last instructions, two mutants; one of step 3's which glibc's own
+# tests showed); the `stacks` selftest must fail
+# with each (join-no-wait, thread-name-freed-early and sig-state-for-ending
+# by chance, and only on 2 or 4 CPUs: the hand-off's findings say how
+# often):
+#
+#   stack-off-early         sysdeps/joist/joist-stack.c: a stack's `off' is
+#                           set when it goes on the idle list, its thread
+#                           still on it; built to keep no idle stack (the
+#                           stack is unmapped at once, under its thread)
+#   stack-idle-off-unread   sysdeps/joist/joist-stack.c: the idle list
+#                           taken without looking at `off'; built to keep
+#                           no idle stack too
+#   stack-no-limit          sysdeps/joist/joist-stack.c: the idle list
+#                           without its limit
+#   stack-old-guard-left    sysdeps/joist/pt-setup.c: a stack used again
+#                           keeps its last thread's guard, the new one's
+#                           protected on top of it
+#   stack-guard-no-retry    sysdeps/joist/pt-setup.c: no room in mm for a
+#                           new stack's guard is EAGAIN at once, the idle
+#                           stacks left mapped
+#   stack-failed-create-left  sysdeps/joist/pt-thread-terminate.c: the
+#                           stack of a thread that was never started stays
+#                           mapped (as every stack did)
+#   join-no-wait            sysdeps/joist/pt-join.c: a join returns while
+#                           the thread is still on the stack the program
+#                           supplied (htl's own pt-join.c)
+#   sc-kept-deleted         sysdeps/joist/joist-sync.c: an ending thread
+#                           whose scheduling context finds the list of
+#                           kept ones full (16) deletes it, as Phase 5 step
+#                           7 had it: the context is the thread's own, and
+#                           the thread never runs again (its stack is
+#                           never off, its capability never deleted)
+#   thread-name-freed-early sysdeps/joist/joist-sync.c, pt-thread-start.c:
+#                           an ending thread's own name is free in the
+#                           table before the kernel's slot is (the delete
+#                           is the thread's last instruction): a thread
+#                           made meanwhile is given the name and refused
+#                           by the kernel
+#   sig-state-for-ending    sysdeps/joist/hurdsig.c: a thread that has
+#                           deleted its signal state and is still in
+#                           htl's table is made another by whoever asks
+#                           by its name (pthread_kill): the signal thread
+#                           can begin a handler on a thread past its last
+#                           store, and the state stays on the list
+#   thread-table-past-used  sysdeps/joist/joist-intr.c: a thread's record
+#                           is looked for in htl's table as far as the
+#                           table is allocated, not as far as it is in
+#                           use (Phase 7 step 3's walk): an entry never
+#                           set is read as a thread's structure (the
+#                           `stacksmain` selftest fails, not `stacks`)
+#   sig-state-for-ended     sysdeps/joist/hurdsig.c: the same for a name
+#                           whose thread has ended altogether: the state,
+#                           and the signal pending in it, wait for the
+#                           next thread given the name
 #
 # And three of sysdeps/joist/getcwd.c's leaks (Phase 7 step 4's faults 3
 # and 4), built only with GETCWD_LEAK_MUTANTS=1 in the environment or when
@@ -144,14 +207,14 @@
 #         stubfs.elf, stubfs-extra.elf, procstub.elf, fsroot.o): the
 #         selftest's GLIBCTEST and STUBFS. OUT/NAME-wg is the copy of
 #         GLIBCWORK of each of glibc's mutants.
-#   $5... (optional) the mutants to build; without, the twenty-three (the
+#   $5... (optional) the mutants to build; without, the thirty-five (the
 #         three of getcwd's leaks too with GETCWD_LEAK_MUTANTS=1).
 # The working tree is never touched. Then, where QEMU is, from kernel/, for
 # each NAME (a build directory of its own, or make keeps the last ELFs):
 #   GLIBCTEST=OUT/NAME/glibctest.elf STUBFS=OUT/NAME test/selftest.sh
 # or the hand-off's scripts/mutrun.sh, which runs the one selftest (stubfs
-# for the first five, signals for step 5's; for getcwd's three the one
-# named above).
+# for the first five, signals for step 5's, stacks for step 5, part 2's;
+# for getcwd's three the one named above).
 set -eu
 [ $# -ge 4 ] || { echo "usage: $0 GLIBCWORK HURDLIBS BINS OUT [NAME...]" >&2; exit 2; }
 W=$(cd "$1" && pwd)
@@ -331,9 +394,20 @@ r=0
     'asm volatile("fxrstor64 (%0)"' 'asm volatile("fxrstor (%0)"' || r=1
 ! wanted thread-end-notification-first || glibc_mutant thread-end-notification-first pt-thread-terminate.c \
     '      __joist_ipc_free (rec);
-      err = __joist_thread_free_last (rec, kernel_thread);' '      __joist_thread_free (rec);
+      err = __joist_thread_free_last (rec, kernel_thread, keep);' '      __joist_thread_free (rec);
       __joist_ipc_free (rec);
-      err = __joist_thread_forget (kernel_thread);' || r=1
+      {
+	/* (The names lock once more, as __joist_thread_forget took it
+	   there: the wait this mutant is about.  The name stays taken
+	   with KEEP, as in the tree.)  */
+	struct jn_table *tab_ = __joist_ports_lock ();
+	uint32_t type_;
+	int known_ = __jn_type (tab_, kernel_thread, &type_) == JN_OK;
+	if (known_ && !keep)
+	  __jn_unpin (tab_, kernel_thread);
+	__joist_ports_unlock ();
+	err = known_ ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
+      }' || r=1
 ! wanted itimer-stop-no-wait || glibc_mutant itimer-stop-no-wait setitimer.c \
     '  if (new != NULL && itimer_posting)' '  if (0 && new != NULL && itimer_posting)' || r=1
 ! wanted sig-hurd-crit-read-early || glibc_mutant sig-hurd-crit-read-early hurdsig.c \
@@ -358,6 +432,77 @@ r=0
 				      (const unsigned int *)
 				      &ss->critical_section_lock);
 ' || r=1
+# Phase 7 step 5, part 2.
+KEPT_16='#define JOIST_STACKS_KEPT 16u'
+KEPT_0='#define JOIST_STACKS_KEPT 0u'
+! wanted stack-off-early || glibc_mutant stack-off-early joist-stack.c \
+    '  __atomic_store_n (&rec->off, 0, __ATOMIC_RELEASE);
+  struct joist_thread *self = idle_enter ();' '  __atomic_store_n (&rec->off, 1, __ATOMIC_RELEASE);
+  struct joist_thread *self = idle_enter ();' joist-stack.c "$KEPT_16" "$KEPT_0" || r=1
+! wanted stack-idle-off-unread || glibc_mutant stack-idle-off-unread joist-stack.c \
+    '  return __atomic_load_n (&r->off, __ATOMIC_ACQUIRE) != 0;' '  return r != NULL;' \
+    joist-stack.c "$KEPT_16" "$KEPT_0" || r=1
+! wanted stack-no-limit || glibc_mutant stack-no-limit joist-stack.c \
+    "$KEPT_16" '#define JOIST_STACKS_KEPT 1000000u' \
+    joist-stack.c '#define JOIST_STACKS_KEPT_BYTES (40u << 20)' '#define JOIST_STACKS_KEPT_BYTES ((size_t) 1 << 46)' || r=1
+! wanted stack-old-guard-left || glibc_mutant stack-old-guard-left pt-setup.c \
+    '      if (rec->guard != 0)
+	{
+	  /* The old guard accessible again.' '      if (0)
+	{
+	  /* The old guard accessible again.' || r=1
+! wanted stack-guard-no-retry || glibc_mutant stack-guard-no-retry pt-setup.c \
+    '	  if (err && __joist_stack_flush () != 0)' '	  if (0 && __joist_stack_flush () != 0)' || r=1
+! wanted stack-failed-create-left || glibc_mutant stack-failed-create-left pt-thread-terminate.c \
+    '      if (err == KERN_SUCCESS && ours)
+	(void) __vm_deallocate' '      if (0 && ours)
+	(void) __vm_deallocate' || r=1
+! wanted join-no-wait || glibc_mutant join-no-wait pt-join.c \
+    '      if (!pthread->stack)
+	{
+	  unsigned int turns = 0;' '      if (0)
+	{
+	  unsigned int turns = 0;' || r=1
+! wanted sc-kept-deleted || glibc_mutant sc-kept-deleted joist-sync.c \
+    '  if (kept_n < kept_cap)
+    kept_sc[kept_n++] = (struct joist_sc_kept) { sc, thread };
+  __libc_lock_unlock (sc_lock);
+  __joist_crit_leave (self);
+}
+rtld_hidden_def (__joist_sc_keep)' '  if (kept_n < 16)
+    {
+      kept_sc[kept_n++] = (struct joist_sc_kept) { sc, thread };
+      sc = 0;
+    }
+  __libc_lock_unlock (sc_lock);
+  __joist_crit_leave (self);
+  if (sc != 0)
+    unpin (sc);
+}
+rtld_hidden_def (__joist_sc_keep)' || r=1
+! wanted thread-name-freed-early || glibc_mutant thread-name-freed-early joist-sync.c \
+    '  if (known && !keep)
+    __jn_unpin (tab, thread);' '  if (known)
+    __jn_unpin (tab, thread);' \
+    pt-thread-start.c '	  if (last != 0)
+	    {
+	      struct jn_table *t = __joist_ports_lock ();' '	  if (0)
+	    {
+	      struct jn_table *t = __joist_ports_lock ();' || r=1
+! wanted sig-state-for-ending || glibc_mutant sig-state-for-ending hurdsig.c \
+    '  return __atomic_load_n (&rec->sig_ended, __ATOMIC_ACQUIRE);' '  return 0;' || r=1
+! wanted thread-table-past-used || glibc_mutant thread-table-past-used joist-intr.c \
+    '  for (int i = 0; i < GL (dl_pthread_num_threads) && rec == NULL; i++)
+    {
+      struct __pthread *p = GL (dl_pthread_threads)[i];
+      if (p != NULL && p->kernel_thread == thread && p->tcb != NULL)
+	rec = &p->tcb->joist;' '  for (int i = 0; i < __pthread_max_threads && rec == NULL; i++)
+    {
+      struct __pthread *p = GL (dl_pthread_threads)[i];
+      if (p != NULL && p->kernel_thread == thread && p->tcb != NULL)
+	rec = &p->tcb->joist;' || r=1
+! wanted sig-state-for-ended || glibc_mutant sig-state-for-ended hurdsig.c \
+    '	return self->sig_making != thread;' '	return 0;' || r=1
 MUTANT_STOPS=check
 ! wanted sig-sse-after-restore || glibc_mutant sig-sse-after-restore joist-sync.c \
     '__joist_gsync_wake_call (mach_port_t task, vm_offset_t addr, unsigned int val,

@@ -134,6 +134,19 @@ struct joist_thread
      for the section's end (__joist_thread_wait).  (libports' cancel ends
      such a wait as before: it looks at CRIT alone.)  */
   uint32_t in_wait;
+  /* 1 from the thread's own _hurd_sigstate_delete on (hurdsig.c; Phase 7
+     step 5, part 2), set under the siglock before its signal state leaves
+     the list: the thread is ending, and nobody makes it a state again
+     (_hurd_thread_sigstate, asked by name by pthread_kill, pthread_cancel
+     or libports' cancel, made a second one, on which the signal thread
+     could begin a handler on a thread already off its stack).  */
+  uint32_t sig_ended;
+  /* The name of the thread this thread is making, from __pthread_setup
+     until it is in htl's table (__pthread_thread_start) or given up
+     (__pthread_thread_terminate), else 0: the one thread not in the table
+     for which a signal state is made by name, by this thread alone
+     (hurdsig.c's thread_ending).  */
+  uint32_t sig_making;
 };
 
 /* The mark found: what the Hurd's _hurd_critical_section_unlock does when

@@ -1,6 +1,7 @@
 /* Allocate a new stack.  Mach version (Joist's copy of
    sysdeps/mach/htl/pt-stack-alloc.c: a resource shortage is EAGAIN; a
-   stack is never executable).
+   stack is never executable; an idle stack, which an ended thread left,
+   is used again first: Phase 7 step 5, part 2, joist-stack.h).
    Copyright (C) 2000-2026 Free Software Foundation, Inc.
    This file is part of the GNU C Library.
 
@@ -24,6 +25,7 @@
 
 #include <pt-internal.h>
 #include <ldsodefs.h>
+#include "joist-stack.h"
 
 /* Allocate a new stack of size STACKSIZE.  If successful, store the
    address of the newly allocated stack in *STACKADDR and return 0.
@@ -44,9 +46,28 @@ __pthread_stack_alloc (void **stackaddr, size_t stacksize)
      _dl_non_dynamic_init has read the program's PT_GNU_STACK (Phase 7
      step 4 found pthread_create failing there; step 5).  */
 
+  /* Joist: an idle stack of this size (whole pages, as vm_map makes it),
+     its thread off it: no map, and none of a new stack's first page
+     faults.  Not cleared, as nptl's are not.  Its guard is what its last
+     thread had: pt-setup.c changes it if this thread's differs.  */
+  size_t size = __joist_stack_size (0, stacksize);
+  void *kept = __joist_stack_take (size);
+  if (kept != NULL)
+    {
+      *stackaddr = kept;
+      return 0;
+    }
+
   err = __vm_map (__mach_task_self (), (vm_offset_t *) stackaddr,
 		  stacksize, 0, TRUE, MEMORY_OBJECT_NULL, 0, FALSE,
 		  prot, VM_PROT_ALL, VM_INHERIT_COPY);
+  /* Joist: no room in mm (its regions, or its pages), or in libc's own
+     table: every idle stack is unmapped and the map tried once more.  */
+  if ((err == KERN_NO_SPACE || err == KERN_RESOURCE_SHORTAGE)
+      && __joist_stack_flush () != 0)
+    err = __vm_map (__mach_task_self (), (vm_offset_t *) stackaddr,
+		    stacksize, 0, TRUE, MEMORY_OBJECT_NULL, 0, FALSE,
+		    prot, VM_PROT_ALL, VM_INHERIT_COPY);
 
   /* Joist: mm out of regions or memory is EAGAIN too, as POSIX has it
      (the owner's choice, 2026-11-12; the Hurd passes it through).  */

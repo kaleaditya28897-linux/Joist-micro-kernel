@@ -125,7 +125,7 @@ extern struct joist_thread __joist_thread0;
 extern int __joist_thread_make (struct joist_thread *t, uint32_t self);
 extern void __joist_thread_free (struct joist_thread *t);
 extern kern_return_t __joist_thread_free_last (struct joist_thread *t,
-					       thread_t thread);
+					       thread_t thread, int keep);
 extern int __joist_thread_wait (struct joist_thread *t, uint64_t bit,
 				uint64_t timeout);
 extern void __joist_thread_signal (const struct joist_thread *t,
@@ -133,8 +133,19 @@ extern void __joist_thread_signal (const struct joist_thread *t,
 extern int __joist_reply_obj_make (struct joist_thread *t);
 extern int __joist_sync_init (void);
 /* Scheduling contexts terminated threads left, for the next (joist-sync.c).  */
-extern uint32_t __joist_sc_reuse (void);
-extern void __joist_sc_keep (uint32_t sc);
+struct joist_sc_kept
+{
+  uint32_t sc;			/* the context */
+  uint32_t thread;		/* its last thread's name, still taken; or 0 */
+};
+extern uint32_t __joist_sc_reuse (uint32_t *thread);
+extern void __joist_sc_keep (uint32_t sc, uint32_t thread);
+/* Room in that list for a context about to be made (Phase 7 step 5,
+   part 2: joist-sync.c).  */
+extern unsigned int __joist_sc_need (void);
+extern struct joist_sc_kept *__joist_sc_grow (struct joist_sc_kept *array,
+					      unsigned int cap);
+extern void __joist_sc_unmade (void);
 /* A thread's IPC buffer made, given back (joist-mig.c).  */
 extern int __joist_ipc_make (struct joist_thread *t);
 extern void __joist_ipc_free (struct joist_thread *t);
@@ -181,6 +192,9 @@ rtld_hidden_proto (__joist_report_exit)
 extern int __joist_ask_pid (void);
 rtld_hidden_proto (__joist_ask_pid)
 rtld_hidden_proto (__joist_sc_keep)
+rtld_hidden_proto (__joist_sc_need)
+rtld_hidden_proto (__joist_sc_grow)
+rtld_hidden_proto (__joist_sc_unmade)
 rtld_hidden_proto (__joist_ipc_make)
 rtld_hidden_proto (__joist_ipc_free)
 rtld_hidden_proto (__joist_thread_forget)

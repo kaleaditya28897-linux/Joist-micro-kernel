@@ -59,6 +59,13 @@ ifeq ($(subdir),htl)
 routines += joist-intr
 endif
 
+# Threads' stacks freed (joist-stack.c; Phase 7 step 5, part 2): the idle
+# stacks and an ending thread's last instructions, libc's, beside htl; and
+# the wait pt-join.c and setitimer.c share.
+ifeq ($(subdir),htl)
+routines += joist-stack
+endif
+
 # The task's address reservations (joist-mem.c, which includes joist-vm.c):
 # one table in a program, as the name table.
 ifeq ($(subdir),mach)

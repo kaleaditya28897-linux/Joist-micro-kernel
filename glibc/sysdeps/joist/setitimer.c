@@ -44,6 +44,7 @@
 #include "joist-sys.h"
 #include "joist-ports.h"
 #include "joist-thread.h"
+#include "joist-stack.h"
 
 #define JOIST_SYS_SIGNAL 14
 
@@ -326,6 +327,7 @@ __setitimer (enum __itimer_which which, const struct itimerval *new,
 {
   void *crit;
   int ret;
+  unsigned int turns = 0;
 
   switch (which)
     {
@@ -383,7 +385,11 @@ retry:
     {
       __spin_unlock (&_hurd_itimer_lock);
       _hurd_critical_section_unlock (crit);
-      __sched_yield ();
+      /* Phase 7 step 5, part 2: the first turns give up the CPU, later
+	 ones sleep a millisecond (joist-stack.h's __joist_wait_turn), so
+	 that the timer thread runs whatever its priority; giving up the
+	 CPU alone lets only threads of this one's priority run.  */
+      __joist_wait_turn (&turns);
       goto retry;
     }
   ret = setitimer_locked (new, old, crit, 0);

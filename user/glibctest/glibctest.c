@@ -18,7 +18,9 @@
  *
  * Its modes (argv[1], user/Makefile's GLIBC_MODE): "joist" the above;
  * "iobench", "tlsbench" measurements; Phase 7 step 3's "abort" (abort.c:
- * critical sections and aborted waits) and "abortbench" (abortbench.c). */
+ * critical sections and aborted waits) and "abortbench" (abortbench.c);
+ * Phase 7 step 5, part 2's "stacks", "stackloop", "stacksmain",
+ * "stacksown" and "stackskill" (stacks.c: threads' stacks freed). */
 #include <errno.h>
 #include <mach.h>
 #include <malloc.h>
@@ -52,6 +54,7 @@ int abort_mode(void);
 int abortbench(void);
 int files_mode(const char *mode);
 int signals_mode(const char *mode);
+int stacks_mode(const char *mode);
 
 static void check(int ok, const char *what)
 {
@@ -398,6 +401,9 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && strncmp(argv[1], "sig", 3) == 0) {
         return signals_mode(argv[1]);
+    }
+    if (argc == 2 && strncmp(argv[1], "stack", 5) == 0) {
+        return stacks_mode(argv[1]);
     }
     say("glibc: main reached\n");
     check(argc == 2 && strcmp(argv[0], "glibctest") == 0 && strcmp(argv[1], "joist") == 0, "argv");
