@@ -1672,3 +1672,69 @@ measured, with `posix_spawn` as the answer for `fork`-then-`exec`.
 **Order of work:** item 1 (the kernel, with its decision) and item 2
 (`mm`) first, model first, by one hand-off; then items 3-8 by a second,
 on its commit.
+
+### Step 6, items 1 and 2: an identity for every capability (0035) and `mm`'s clone of file mappings (2026-12-15)
+
+Built by one P53 hand-off (`/srv/joist/handoff/p7-fork1`) on cd1a929.
+
+- **Item 1, as 0035 has it.** `cap_read` gives every capability but a
+  frame's its object's identity in `R10` (index plus one, the index's
+  generation in bits 32-63); a frame's size stays. The change is
+  `joist_cap_ident`'s type test and `abi.c`'s expression, with `core.h`,
+  `abi.h`, `docs/abi.md`, and `user/lib/joist.h` (`j_cap_ident`; and
+  `j_frame_pages`, which read `R10` for any type and now checks for a frame:
+  the one user that assumed 0 for a non-frame). glibc's names table keeps
+  only an endpoint's identity, so its keys are unchanged. Nine model unit
+  tests (one per type: two capabilities one identity, another object
+  another, kept while a capability is left, the index used again a new
+  generation; frames none; a dead space none); the property executor's
+  identity shadow covers every type; one ABI host test; CBMC op 35 widened
+  to every type but frames: successful, 0 of 13 172 failed, 199 s, 4.80 GB.
+  Mutations: model 7 (tasks given 0, endpoints alone, the generation dropped
+  or kept for endpoints alone, a frame given one), kernel 3; all caught.
+- **Item 2.** `mm` keeps no per-file list of mappers: every per-file walk
+  (eviction, `PG_FLUSH`, write-back's write-protect, `file_used`) scans each
+  task's regions and pages. So main's `mm_clone`, which copies a file region
+  whole and counts the child in each page's `refs`, already did most of it:
+  MAP_SHARED stays shared, MAP_PRIVATE is copied on write, `MM_PAGER_W` is
+  kept, a dirty page written from two tasks is one mark, and a write-back
+  takes W from both. The refinement test's abstract machine got `fork` with
+  file regions (a pending child confirmed, cancelled or orphaned; then
+  writes in either, sync, flush either way, eviction, either's end, no
+  `MM_PAGER_W`, MM_NONE, deaths `mm` hears of late). It failed on main's
+  `mm` at seeds 43 and 139. Two mends:
+  - `mm_pg_size` now takes out of `mm`'s records what the kernel refuses to
+    unmap for a task that has died but isn't collected yet. Before, the
+    pages past the new end stayed cached and were served again when the
+    file grew.
+  - `mm_clone`, in a tree at its ceiling full of its own clean cache, evicts
+    what the child's table runs need before it starts. Before, it refused
+    the fork part way.
+
+  Seven unit tests and 14 `mmfk-*` mutations, all caught. On Joist, selftest
+  `mmroot-files` (mmroot with `pagerd`, mmclient's `MMC_FFORK`) runs twice
+  per boot on 1, 2 and 4 CPUs, emulated, under KVM and on the checking
+  kernel. It covers:
+  - each task's MAP_SHARED writes seen by the other, MAP_PRIVATE ones by
+    neither;
+  - the child's msync, the pager's flush, an eviction and a truncation
+    under both tasks;
+  - a cancelled clone;
+  - a child that outlives its parent;
+  - 0035's task identity.
+
+  It passes on main's `mm` too: the mended cases don't come up on the real
+  kernel there.
+- **Runs**: `model check` (411 tests under 6 builds), `mutate` 504 of 504,
+  `refine` 10 000 seeds (1 000 under msan and tsan), `kernel test` 69 of
+  69, its `mutate` 79 of 79, `glibc/test check`, and `kernel check` on
+  joist-dev2 (156 of 156 selftests, builds reproducible): all pass.
+- **For items 3-8:** `j_cap_ident` gives `procstub` and glibc a task's or a
+  thread's identity. glibc's `SELF_PORT`, which exists because a task
+  capability had no identity, can be reconsidered. `grow_tables` at a fault
+  doesn't evict the tree's own clean cache, as the clone now does (a
+  question for the owner).
+
+The owner accepted, 2026-12-16: the clone's eviction of the tree's own
+clean cached pages (rather than refusing the fork), and the same eviction
+for a fault's table run (`grow_tables`), to be built with items 3-8.
