@@ -691,7 +691,7 @@ struct joist_kernel {
     /* Each object index's generation (0033): how many times an object there
      * has been freed, never 0 once it has (a wrap skips 0); 0 for an index
      * never used. Bumped at the free (joist__obj_clear), read by cap_read
-     * for an endpoint's identity (joist_cap_ident). Kept apart from the
+     * for an object's identity (joist_cap_ident). Kept apart from the
      * objects, as obj_next is, so a free one stays all zero: 4 bytes an
      * object (1 KiB at the kernel's 256), one store a free. */
     uint32_t obj_gen[JOIST_MAX_OBJECTS];
@@ -1455,14 +1455,15 @@ joist_err joist_fault(struct joist_kernel *k, joist_thread t, uint64_t kind, uin
 joist_err joist_cap_read(const struct joist_kernel *k, joist_cspace cs, joist_slot slot,
                          struct joist_cap *out);
 
-/* An endpoint capability's identity (0033): its object's index plus one in
- * bits 0-31, the index's generation (obj_gen) in bits 32-63. Two
- * capabilities to one endpoint give the same identity, alive or dead, for
- * as long as the object lasts (any capability to it keeps it); two
- * different endpoints never do; an object freed and its index used again
- * gives a new one (its generation moved on: equal again only after 2^32 - 1
- * frees of that one index). 0 for a capability of any other type, or an
- * empty one. c is what joist_cap_read gave. cap_read returns it in R10. */
+/* A capability's identity (0033 for endpoints; 0035 for every type but
+ * frames): its object's index plus one in bits 0-31, the index's generation
+ * (obj_gen) in bits 32-63. Two capabilities to one object give the same
+ * identity, alive or dead, for as long as the object lasts (any capability
+ * to it keeps it); two different objects, of one type or two, never do; an
+ * object freed and its index used again gives a new one (its generation
+ * moved on: equal again only after 2^32 - 1 frees of that one index). It
+ * grants nothing. 0 for a frame's capability (cap_read gives its size), or
+ * an empty one. c is what joist_cap_read gave. cap_read returns it in R10. */
 #define JOIST_IDENT(obj, gen) ((uint64_t)(gen) << 32 | ((uint64_t)(obj) + 1u))
 #define JOIST_IDENT_OBJ(id) ((uint32_t)((id) & 0xffffffffu) - 1u)
 #define JOIST_IDENT_GEN(id) ((uint32_t)((id) >> 32))

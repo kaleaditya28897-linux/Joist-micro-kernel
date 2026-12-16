@@ -78,6 +78,9 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
         ubuild=build/faultinj-${n#faultinj-} ;;
     # Phase 4 step 6: the memory manager (servers/mm) and its clients.
     mmroot) kextra=""; root=mmroot; mods="mm mmclient" ;;
+    # Phase 7 step 6: a fork of file mappings (mmroot with pagerd, its third
+    # module, and mmclient's file roles; the pool as pageroot's, for them).
+    mmroot-files) kextra="-DRUN_POOL_PAGES=1024u"; root=mmroot; mods="mm mmclient pagerd"; tmo=600; uextra="-DMMC_FILES"; ubuild=build/mmroot-files ;;
     # Phase 6 step 6: mm's file pages under stress (user/pageroot): mm, the
     # synthetic pager (user/pagerd) and mmclient's file roles.
     # mmclient's file roles only in this build (-DMMC_FILES: mmclient.c).
@@ -433,6 +436,15 @@ run mmroot 1 "mm: started, passive ok" "mm: basic ok" "mm: read-only write ok" "
     "mm: trees ok" "mm: all ok" "root task exited with code 0"
 for t in smp2-mmroot smp4-mmroot kvm-smp1-mmroot kvm-smp2-mmroot kvm-smp4-mmroot chk-kvm-smp2-mmroot; do
     run $t 1 "mm: passed ok" "mm: hung handler ok" "mm: all ok" "root task exited with code 0"
+done
+# Phase 7 step 6, item 2: a fork of file mappings. Parent and child write
+# MAP_SHARED pages and each sees the other's, MAP_PRIVATE ones and neither
+# does; the child's msync, the pager's flush, an eviction and a truncation
+# reach both; a clone cancelled; the child's end, and the parent's, with the
+# other's mappings going on. (0035: a task's identity through the ABI.)
+run mmroot-files 1 "mm: started, passive ok" "mm: fork of file mappings ok" "mm: basic ok" "mm: all ok" "root task exited with code 0"
+for t in smp2-mmroot-files smp4-mmroot-files kvm-smp1-mmroot-files kvm-smp2-mmroot-files kvm-smp4-mmroot-files chk-kvm-smp2-mmroot-files; do
+    run $t 1 "mm: fork of file mappings ok" "mm: all ok" "root task exited with code 0"
 done
 # Phase 6 step 6 (0033; user/pageroot, user/pagerd): mm's file pages on
 # the real kernel, its helpers calling synthetic pagers. Private and shared

@@ -215,8 +215,8 @@ tla-mutate:
 # 610 s, 32 and 33 after 37 minutes), none with a verdict. They are proved
 # instead split by function and into pieces, `make cbmc-split` (below,
 # 2026-11-23); the whole ones stay in the harness as they were.
-# Operation 35 is cap_read with decision 0033's endpoint identity (two
-# reads, any slots); every operation also checks that an index's generation
+# Operation 35 is cap_read with decision 0033's identity, for every type
+# but a frame's since 0035 (two reads, any slots); every operation also checks that an index's generation
 # moves only when its object is freed, and always then (Phase 6 step 5).
 # Operation 36 is thread_set_tls (0010's amendment of 2026-12-02; Phase 7
 # step 2), with two threads: only through CONTROL on a live thread and to

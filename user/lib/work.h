@@ -93,14 +93,29 @@ enum {
                      * of the first read; mark 1, waiting for the root's go (aux 2) if
                      * FW_WAIT; then word 0 of every page of the second, each value or
                      * FW_MARK | code in FW_RES + page */
-    MMC_FBENCH      /* the costs, timed (TSC), FB_N samples each: a read fault on a file page
+    MMC_FBENCH,     /* the costs, timed (TSC), FB_N samples each: a read fault on a file page
                      * mm has cached (file FW_FILE, read through another mapping first), one
                      * mm reads from the pager (file FW_FILE + 1, its capability in
                      * FW_CAP_SLOT + 1), a demand-zero write fault, a request's round trip
                      * (MM_REQ_ID), and the pager's own round trip called directly, with a
                      * page (PG_READ) and without (PGD_REQ_PEEK); each FB_STATS words from
                      * FW_RES + FB_STATS * kind (FB_*) */
+    /* Run by mmroot, with pagerd (Phase 7 step 6): */
+    MMC_FFORK       /* a fork of file mappings, MAP_SHARED and MAP_PRIVATE (FF_*): a clone
+                     * cancelled; a child that writes, msyncs and ends; the pager's flush
+                     * and truncation and an eviction (the root's marks) while both map the
+                     * file; then a second child, left running when this task goes */
 };
+/* MMC_FFORK's mappings: FF_N pages each, from the file's start. */
+#define FF_N 16u
+#define FF_SVA (MMC_VA + 0x1000000ull) /* file 1, MAP_SHARED, writable (FW_CAP_SLOT: MM_PAGER_W) */
+#define FF_PVA (MMC_VA + 0x2000000ull) /* file 0, MAP_PRIVATE, writable (FW_CAP_SLOT + 1) */
+#define FF_RVA (MMC_VA + 0x3000000ull) /* file 0, MAP_SHARED, read-only: no MM_PAGER_W */
+#define FF_BVA (MMC_VA + 0x4000000ull) /* file 2, all of its FF_BIG pages (FF_BIG_SLOT) */
+#define FF_BIG 200u                    /* more than its tree may hold: eviction */
+#define FF_BIG_SLOT 24u
+#define FF_CUT 8u                      /* the pages the pager cuts file 1 to, then back */
+#define FF_TAG(who, p) (0xfaull << 56 | (uint64_t)(who) << 32 | (uint64_t)(p))
 #define FB_N 64u
 enum { FB_CACHED, FB_PAGER, FB_ZERO, FB_MMRT, FB_PGRT, FB_PGRT0, FB_KINDS };
 enum { FB_MEDIAN, FB_MIN, FB_P10, FB_P90, FB_MAX, FB_STATS };
@@ -242,8 +257,12 @@ enum {
     MMC_C_QUOTA,    /* -> objects its quota paid for before it ran out, after a fork
                      * that then failed for want of quota was cancelled; or 1000 + a step */
     MMC_C_PEEK,     /* -> the word at address a0 */
-    MMC_C_RMAP      /* -> region_map's result: page a1 of extent a0 of its region (in
+    MMC_C_RMAP,     /* -> region_map's result: page a1 of extent a0 of its region (in
                      * MMC_REGION_SLOT) at va page a2, read-only */
+    /* With MMC_FILES only. */
+    MMC_C_STORE,    /* the word at address a0 set to a1 */
+    MMC_C_SYNC,     /* -> MM_REQ_SYNC's result: a1 pages from va page a0 */
+    MMC_C_PROTECT   /* -> MM_REQ_PROTECT's result: a1 pages from va page a0, perms a2 */
 };
 
 struct work {

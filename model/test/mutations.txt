@@ -441,11 +441,14 @@ winmem check touching  @@ ../glibc/sysdeps/joist/joist-winmem.c @@ r->page <= en
 mm-refuse-maperr-as-accerr @@ ../servers/mm/mmlib.c @@         return MM_REFUSE_MAPERR; /* outside every region */ @@         return MM_REFUSE_ACCERR;
 mm-refuse-guard-not-refused @@ ../servers/mm/mmlib.c @@         return MM_REFUSE_ACCERR; /* a guard: no access */ @@         return 0;
 mm-refuse-perms-not-refused @@ ../servers/mm/mmlib.c @@         return MM_REFUSE_ACCERR; /* not allowed by the region */ @@         return 0;
-# An endpoint capability's identity (0033; Phase 6 step 5): cap_read's index and generation.
+# A capability's identity (0033, Phase 6 step 5; 0035, Phase 7 step 6: every type but frames): cap_read's index and generation.
 ident-one-for-two-endpoints @@ ../kernel/core/cspace.c @@     return JOIST_IDENT(c->obj - 1u, k->obj_gen[c->obj - 1u]); @@     return JOIST_IDENT(0u, k->obj_gen[c->obj - 1u]);
 ident-reused-old-generation @@ ../kernel/core/cspace.c @@         k->obj_gen[obj_index] = k->obj_gen[obj_index] == UINT32_MAX ? 1u : k->obj_gen[obj_index] + 1u; @@         k->obj_gen[obj_index] = k->obj_gen[obj_index] == 0u ? 1u : k->obj_gen[obj_index];
 ident-generation-not-read @@ ../kernel/core/cspace.c @@     return JOIST_IDENT(c->obj - 1u, k->obj_gen[c->obj - 1u]); @@     return JOIST_IDENT(c->obj - 1u, k->obj_gen[0] * 0u);
-ident-for-any-type @@ ../kernel/core/cspace.c @@ c->obj > JOIST_MAX_OBJECTS || c->type != JOIST_OBJ_ENDPOINT) { @@ c->obj > JOIST_MAX_OBJECTS) {
+ident-for-a-frame @@ ../kernel/core/cspace.c @@ c->obj > JOIST_MAX_OBJECTS || c->type == JOIST_OBJ_FRAME) { @@ c->obj > JOIST_MAX_OBJECTS) {
+ident-tasks-given-0 @@ ../kernel/core/cspace.c @@ c->obj > JOIST_MAX_OBJECTS || c->type == JOIST_OBJ_FRAME) { @@ c->obj > JOIST_MAX_OBJECTS || c->type == JOIST_OBJ_FRAME || c->type == JOIST_OBJ_TASK) {
+ident-for-endpoints-alone @@ ../kernel/core/cspace.c @@ c->obj > JOIST_MAX_OBJECTS || c->type == JOIST_OBJ_FRAME) { @@ c->obj > JOIST_MAX_OBJECTS || c->type != JOIST_OBJ_ENDPOINT) {
+ident-generation-for-endpoints-alone @@ ../kernel/core/cspace.c @@     return JOIST_IDENT(c->obj - 1u, k->obj_gen[c->obj - 1u]); @@     return JOIST_IDENT(c->obj - 1u, c->type == JOIST_OBJ_ENDPOINT ? k->obj_gen[c->obj - 1u] : 0u);
 # File pages in mm (0033; Phase 6 step 5): 0033's Verification list first, then more.
 mmf-dirty-page-dropped-silently @@ ../servers/mm/mmlib.c @@     return clean ? !g->dirty : g->dirty && !g->wbwant; @@     return clean ? 1 : g->dirty && !g->wbwant;
 mmf-private-write-reaches-the-file @@ ../servers/mm/mmlib.c @@     if (!r->shared) { @@     if (0) {
@@ -539,3 +542,20 @@ stop-abort-leaves-ready @@ ../kernel/core/fault.c @@         joist__cancel(k, t,
 stop-pass-loses-mark @@ ../kernel/core/ipc.c @@             joist__stop_again(k, c); @@             (void)c;
 stop-invariant-mark-anywhere @@ ../kernel/core/ipc.c @@ if (r->stopped > 1u || (r->stopped && !queued && r->state != JOIST_T_BLOCKED_REPLY)) { @@ if (r->stopped > 1u) {
 stop-invariant-free-marked @@ ../kernel/core/ipc.c @@             if (r->stopped != 0) { @@             if (0) {
+# A clone's file mappings (Phase 7 step 6, item 2): the two mends (a truncation beside a
+# task ended but not collected, a fork in a tree full of its own cache) and what mm_clone
+# must carry over of a file region.
+mmfk-truncation-keeps-an-ended-tasks-pages @@ ../servers/mm/mmlib.c @@ if (g->file == f + 1u && g->fpage >= end && g->refs != 0) { @@ if (g->file == f + 1u && g->fpage >= end && g->refs != 0 && 0) {
+mmfk-truncation-leaves-its-marks @@ ../servers/mm/mmlib.c @@ memset(mark, 0, sizeof mark); @@ (void)0;
+mmfk-truncation-unmaps-below-the-end @@ ../servers/mm/mmlib.c @@ if (g->file == f + 1u && g->fpage >= end && g->refs != 0) { @@ if (g->file == f + 1u && g->refs != 0) {
+mmfk-clone-refused-by-its-own-cache @@ ../servers/mm/mmlib.c @@ evict_n(m, pt->tree + 1u, g->pages + g->tables - (g->ceil - grow)); @@ (void)0;
+mmfk-clone-evicts-anyones @@ ../servers/mm/mmlib.c @@ evict_n(m, pt->tree + 1u, g->pages + g->tables - (g->ceil - grow)); @@ evict_n(m, 0, g->pages + g->tables - (g->ceil - grow));
+mmfk-clone-evicts-more-than-it-needs @@ ../servers/mm/mmlib.c @@ evict_n(m, pt->tree + 1u, g->pages + g->tables - (g->ceil - grow)); @@ evict_n(m, pt->tree + 1u, g->pages + g->tables);
+mmfk-clone-file-forgotten @@ ../servers/mm/mmlib.c @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); for (unsigned q = 0; q < MM_REGIONS; q++) { ct->reg[q].file = 0; }
+mmfk-clone-offset-lost @@ ../servers/mm/mmlib.c @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); for (unsigned q = 0; q < MM_REGIONS; q++) { ct->reg[q].foff = 0; }
+mmfk-clone-shared-made-private @@ ../servers/mm/mmlib.c @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); for (unsigned q = 0; q < MM_REGIONS; q++) { ct->reg[q].shared = 0; }
+mmfk-clone-private-file-made-shared @@ ../servers/mm/mmlib.c @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); for (unsigned q = 0; q < MM_REGIONS; q++) { ct->reg[q].shared |= ct->reg[q].file != 0; }
+mmfk-clone-loses-pager-w @@ ../servers/mm/mmlib.c @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); for (unsigned q = 0; q < MM_REGIONS; q++) { ct->reg[q].fwrite = 0; }
+mmfk-clone-gains-pager-w @@ ../servers/mm/mmlib.c @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); for (unsigned q = 0; q < MM_REGIONS; q++) { ct->reg[q].fwrite = 1; }
+mmfk-write-back-cleans-one-task @@ ../servers/mm/mmlib.c @@ for (uint32_t i = 0; tk->live && i < tk->nmap; i++) { @@ for (uint32_t i = 0; tk->live && t == 0 && i < tk->nmap; i++) {
+mmfk-file-used-by-the-first-task-alone @@ ../servers/mm/mmlib.c @@ for (unsigned i = 0; m->task[t].live && i < MM_REGIONS; i++) { @@ for (unsigned i = 0; t == 0 && m->task[t].live && i < MM_REGIONS; i++) {

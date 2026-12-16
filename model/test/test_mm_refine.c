@@ -12,8 +12,14 @@
  * capability (0030) a task asks mm for and maps in itself: its extents' pages
  * hold values; a clone copies them, never shares them. Step 4 adds trees
  * (0028): a clone's child in its parent's tree, some trees with small
- * ceilings and reservations, a refusal only where a tree has no room. After
- * every step: every
+ * ceilings and reservations, a refusal only where a tree has no room. Phase
+ * 7 step 6 adds `fork` of a task with file regions: a child is pending until
+ * its parent confirms or cancels it (0023's amendment of 2026-10-29), and
+ * goes with a parent that ends first; steps that follow a fork act on a file
+ * page both tasks have (a write in either read in the other, a sync, a flush
+ * either way, an eviction, either's end); a capability without MM_PAGER_W,
+ * ranges of no access (MM_NONE), and a task gone that mm has not heard of
+ * yet (mm collects a death at its next message). After every step: every
  * value read must be the abstract one, mm's records and the kernel's
  * invariants must hold, and mm's records must cover the kernel's mappings
  * exactly (no page mapped that mm doesn't know of, none it knows of
@@ -153,6 +159,8 @@ struct apage {
     uint32_t region; /* 0: in no region; else the region's id */
     uint8_t perms;
     uint8_t shared;
+    uint8_t fro;     /* a file region mapped through a capability without MM_PAGER_W */
+    uint8_t absent;  /* of no access since it was last mapped: the kernel may not map it */
     uint32_t cell;   /* 0: never written (reads 0, or the file's); else a value cell */
     uint32_t fobj;   /* a file region's page (0033): the file object plus one */
     uint64_t fp;     /* ... and its page in the file */
@@ -169,6 +177,7 @@ struct waitrec {
     uint64_t a, n, v;  /* ACCESS: page, -, value; MAP and SYNC: first page, pages */
     uint64_t fpage;    /* MAP */
     unsigned perms;    /* MAP */
+    uint8_t fro;       /* MAP */
     uint32_t obj;      /* MAP, SYNC */
     uint32_t ver[SNAP];/* SYNC: each page's shared writes when asked */
     unsigned werrs;    /* SYNC: the file's write-back errors when asked */
@@ -181,9 +190,14 @@ static struct {
     uint32_t mt;     /* mm's index for it */
     joist_cspace s;  /* the kernel's space */
     uint32_t tree;   /* its tree, as the abstract machine names them */
+    uint32_t id;     /* never used again: 1 for the first task, then on */
+    uint32_t parent; /* the task (id) it was cloned from; 0: none */
+    int pending;     /* a fork its parent hasn't confirmed */
+    int gone;        /* ended (live 0), mm not yet told */
     struct apage pg[WN];
 } at[NT];
 static uint32_t next_tree;
+static uint32_t next_task;
 
 /* Each task's region capability (0030): one table at RLO, its capability
  * in the task's slot RS. Its extents' pages hold values (cells); each page
@@ -330,6 +344,9 @@ static int start_task(unsigned i, unsigned parent)
     }
     at[i].tree = parent < NT ? at[parent].tree : ++next_tree;
     at[i].live = 1;
+    at[i].id = ++next_task;
+    at[i].parent = parent < NT ? at[parent].id : 0;
+    at[i].pending = parent < NT;
     at[i].s = k.obj[k.cs[root].slot[TSLOT(i)].obj - 1u].target - 1u;
     memset(at[i].pg, 0, sizeof at[i].pg);
     return 1;
@@ -343,6 +360,7 @@ static int setup(void)
     memset(at, 0, sizeof at);
     memset(ar, 0, sizeof ar);
     next_tree = 0;
+    next_task = 0;
     ncells = 0;
     next_region = 0;
     k.hooks.page = page;
@@ -432,6 +450,13 @@ static struct {
      * of file 0 and of file 1 (its reads without it), write-backs of pages
      * written with no PG_UNLOCK. */
     unsigned long fwl_reads, fwl_unlocks0, fwl_unlocks1, fwl_at_once;
+    /* fork (Phase 7 step 6). Clones of a task with a shared file page cached
+     * and mapped (and of those, dirty), with a private one uncopied, with a
+     * private copy; confirmed, cancelled, gone with the parent; steps on a
+     * file page two relatives have. */
+    unsigned long kshared, kdirty, kprivate, kcopied, kkept, kcancelled, korphans;
+    unsigned long kwrites, kpwrites, kflushes, kdrops, ksyncs, kevicts, kends;
+    unsigned long late, late_steps, rofiles, nones, dropped;
 } cov;
 #define WRONG(...)                                                                                 \
     do {                                                                                           \
@@ -684,9 +709,9 @@ static int pass_ok(unsigned i, uint64_t a, int write, uint64_t code, int noroom)
         }
         return 1;
     }
-    if (write && (p->perms & MM_W) == 0) {
+    if ((write && (p->perms & MM_W) == 0) || p->perms == MM_NONE) {
         if (code != MM_SEGV_ACCERR) {
-            WRONG("task %u page 0x%llx (read-only) passed 0x%llx", i, (unsigned long long)va, (unsigned long long)code);
+            WRONG("task %u page 0x%llx (not allowed) passed 0x%llx", i, (unsigned long long)va, (unsigned long long)code);
         }
         cov.refused++;
         return 1;
@@ -751,11 +776,20 @@ static int access_go(unsigned i, uint64_t a, int write, uint64_t v, unsigned tri
             return pass_ok(i, a, write, code, !tree_room1(i));
         }
         cov.cow_copies += write && e != 0 && m.nfree < before;
+        int back = e == 0 && p->absent; /* was of no access: mapped back */
         e = pte(at[i].s, va);
+        if (back && write && e != 0 && (e & JOIST_PTE_W) == 0) {
+            p->absent = 0;
+            return access_go(i, a, write, v, tries + 1u); /* (a COW page goes back read-only: it faults again) */
+        }
         if (e == 0 || (write && (e & JOIST_PTE_W) == 0)) {
             WRONG("%s of task %u page 0x%llx: resumed, not mapped so", write ? "write" : "read", i,
                   (unsigned long long)va);
         }
+    }
+    p->absent = 0;
+    if (p->perms == MM_NONE) {
+        WRONG("task %u page 0x%llx is mapped, its region of no access", i, (unsigned long long)va);
     }
     if (p->region == 0) {
         WRONG("task %u page 0x%llx is mapped outside its regions", i, (unsigned long long)va);
@@ -816,6 +850,7 @@ static void map_apply(unsigned i, const struct waitrec *w)
         at[i].pg[w->a + b] = (struct apage){.region = id,
                                             .perms = (uint8_t)(w->perms & (MM_W | MM_X)),
                                             .shared = (w->perms & MM_SHARED) != 0,
+                                            .fro = w->fro,
                                             .fobj = w->obj + 1u,
                                             .fp = w->fpage + b};
     }
@@ -867,6 +902,11 @@ static int process_answers(void)
             continue;
         }
         struct waitrec *w = &at[owner].w;
+        if (at[owner].gone && w->token == tok) {
+            w->token = 0; /* into nothing (E_PEER), whatever it is */
+            cov.fgone++;
+            continue;
+        }
         if (!at[owner].live || w->token != tok) {
             WRONG("an answer (kind %u) to task %u's 0x%x, not waiting on it", kind, owner, tok);
         }
@@ -1069,6 +1109,7 @@ static int map_file_step(unsigned i)
     uint64_t fpage = pick(4) == 0 ? pick(FPAGES) : pick((uint32_t)srv.pages[f]); /* mostly inside */
     static const unsigned some[4] = {0, MM_W, MM_W, MM_X};
     unsigned perms = (pick(16) == 0 ? MM_W | MM_X : some[pick(4)]) | (pick(2) == 0 ? MM_SHARED : 0u);
+    int fwrite = pick(6) != 0; /* (the server strips MM_PAGER_W off the badge) */
     uint32_t slot = cap_slot();
     if (slot == 0) {
         return 1;
@@ -1086,9 +1127,12 @@ static int map_file_step(unsigned i)
         clash |= at[i].pg[a + b].region != 0;
     }
     uint32_t tok = token_for(i);
-    int e = mm_map_file(&m, at[i].mt, WLO + a, n, fpage, perms, 1, slot, fo[o].ident, f + 1u, tok);
-    struct waitrec w = {.token = tok, .kind = TK_MAP, .a = a, .n = n, .fpage = fpage, .perms = perms, .obj = o};
-    int bad = (perms & (MM_W | MM_X)) == (MM_W | MM_X);
+    int e = mm_map_file(&m, at[i].mt, WLO + a, n, fpage, perms, fwrite, slot, fo[o].ident, f + 1u, tok);
+    struct waitrec w = {.token = tok, .kind = TK_MAP, .a = a, .n = n, .fpage = fpage, .perms = perms,
+                        .fro = !fwrite, .obj = o};
+    int bad = (perms & (MM_W | MM_X)) == (MM_W | MM_X) ||
+              (!fwrite && (perms & MM_SHARED) != 0 && (perms & MM_W) != 0);
+    cov.rofiles += !fwrite;
     if (e == MM_PENDING && !bad && !clash) {
         at[i].w = w;
         return process_answers();
@@ -1147,6 +1191,134 @@ static int sync_step(unsigned i)
     return sync_check(&w, (uint64_t)e, "msync");
 }
 
+/* The server of file object o (mm's record mf) asks for pages [fpage,
+ * fpage + n) to be written back (PG_SYNC), written back and dropped
+ * (PG_FLUSH, pager_return) or dropped unwritten (pager_flush): the last
+ * makes the file's value the server's again, for every mapper. */
+enum { PG_SYNC1, PG_RETURN, PG_DROP };
+static int server_request(uint32_t o, uint32_t mf, uint64_t fpage, uint64_t n, unsigned how)
+{
+    if (sw[o].token != 0) {
+        return 1;
+    }
+    /* (kind: TK_SYNC for PG_SYNC, anything else for PG_FLUSH) */
+    struct waitrec w = {.token = token_for(16u + o), .kind = how != PG_SYNC1 ? TK_MAP : TK_SYNC, .fpage = fpage,
+                        .n = n, .obj = o, .werrs = fo[o].werrs};
+    for (uint64_t b = 0; b < w.n; b++) {
+        w.ver[b] = w.fpage + b < FPAGES ? fo[o].ver[w.fpage + b] : 0;
+    }
+    /* What a pager_flush loses: the dirty pages not in a write's hands. */
+    uint8_t lost[FPAGES] = {0};
+    for (uint32_t q = 0; how == PG_DROP && q < m.npages; q++) {
+        const struct mm_page *g = &m.pg[q];
+        if (g->file == mf + 1u && g->fpage >= fpage && g->fpage < fpage + n && g->fpage < FPAGES && g->dirty &&
+            g->state == MM_PS_CACHED) {
+            lost[g->fpage] = 1;
+        }
+    }
+    int e = how == PG_SYNC1 ? mm_pg_sync(&m, mf, fpage, n, w.token)
+                            : mm_pg_flush(&m, mf, fpage, n, how == PG_DROP, w.token);
+    cov.pgflushes += how != PG_SYNC1;
+    cov.pgsyncs += how == PG_SYNC1;
+    if (e == MM_E_STATE) {
+        return 1; /* one already waiting for the file (mm's, not the test's: a write-back) */
+    }
+    for (uint64_t fp = 0; fp < FPAGES; fp++) {
+        if (lost[fp]) {
+            fo[o].v[fp] = srv.disk[o / NINC][fp];
+            cov.dropped++;
+        }
+    }
+    if (how != PG_SYNC1) {
+        /* Unmapped from every task at once, whoever wrote it. */
+        for (unsigned i = 0; i < NT; i++) {
+            for (uint64_t a = 0; at[i].live && a < WN; a++) {
+                const struct apage *p = &at[i].pg[a];
+                if (p->fobj == o + 1u && p->cell == 0 && p->fp >= fpage && p->fp < fpage + n &&
+                    pte(at[i].s, WLO + a) != 0) {
+                    WRONG("task %u page 0x%llx still maps file %u page %llu after a PG_FLUSH", i,
+                          (unsigned long long)(WLO + a), o / NINC, (unsigned long long)p->fp);
+                }
+            }
+        }
+    }
+    if (e == MM_PENDING) {
+        sw[o] = w;
+        return process_answers();
+    }
+    return sync_check(&w, (uint64_t)e, how != PG_SYNC1 ? "PG_FLUSH" : "PG_SYNC") && process_answers();
+}
+
+/* mm hears that task place i's task is gone (its badge's no-senders), and,
+ * as its server does, destroys the children it left pending, hearing of
+ * each in turn. */
+static int collect(unsigned i)
+{
+    at[i].exiting = 1;
+    at[i].live = 1; /* (its waits are answered GONE now) */
+    int was_late = at[i].gone;
+    at[i].gone = 0;
+    if (joist_cap_delete(&k, root, TSLOT(i)) != JOIST_OK) {
+        WRONG("task %u's capability could not be deleted", i);
+    }
+    mm_task_gone(&m, at[i].mt);
+    if (!process_answers()) {
+        return 0;
+    }
+    if (at[i].w.token != 0) {
+        WRONG("task %u went, its wait not answered", i);
+    }
+    at[i].live = 0;
+    at[i].exiting = 0;
+    cov.late += was_late != 0;
+    for (unsigned c = 0; c < NT; c++) {
+        if (at[c].live && at[c].pending && at[c].parent == at[i].id) {
+            at[c].pending = 0;
+            if (joist_task_destroy(&k, root, TSLOT(c)) != JOIST_OK || k_finish(NULL) != 1) {
+                WRONG("task %u, left pending, could not be destroyed", c);
+            }
+            memset(&ar[c], 0, sizeof ar[c]);
+            cov.korphans++;
+            cov.exits++;
+            if (!collect(c)) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* Every task gone that mm has not heard of: told now. */
+static int collect_all(void)
+{
+    for (unsigned i = 0; i < NT; i++) {
+        if (at[i].gone && !collect(i)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Task i ends, by itself or killed; mm hears at once, or (late) after some
+ * more steps, its records still naming a task the kernel refuses. */
+static int end_task(unsigned i, int late)
+{
+    if (joist_task_destroy(&k, root, TSLOT(i)) != JOIST_OK) {
+        WRONG("task %u could not be destroyed", i);
+    }
+    if (k_finish(NULL) != 1) {
+        WRONG("task %u's destruction didn't finish", i);
+    }
+    memset(&ar[i], 0, sizeof ar[i]);
+    cov.exits++;
+    if (late) {
+        at[i].live = 0;
+        at[i].gone = 1;
+        return 1;
+    }
+    return collect(i);
+}
+
 /* A server's own requests, a death or a start, a helper's step, mm's
  * eviction; or a waiting task killed. */
 static int pager_step(void)
@@ -1159,27 +1331,8 @@ static int pager_step(void)
     switch (pick(20)) {
     case 0:
     case 1: { /* PG_SYNC or PG_FLUSH of a few pages */
-        if (!usable || sw[o].token != 0) {
-            return 1;
-        }
-        int flush = pick(2) == 0;
-        /* (kind: TK_SYNC for PG_SYNC, anything else for PG_FLUSH) */
-        struct waitrec w = {.token = token_for(16u + o), .kind = flush ? TK_MAP : TK_SYNC, .fpage = pick(FPAGES),
-                            .n = 1u + pick(SNAP), .obj = o, .werrs = fo[o].werrs};
-        for (uint64_t b = 0; b < w.n; b++) {
-            w.ver[b] = w.fpage + b < FPAGES ? fo[o].ver[w.fpage + b] : 0;
-        }
-        int e = flush ? mm_pg_flush(&m, mf, w.fpage, w.n, 0, w.token) : mm_pg_sync(&m, mf, w.fpage, w.n, w.token);
-        cov.pgflushes += flush != 0;
-        cov.pgsyncs += flush == 0;
-        if (e == MM_PENDING) {
-            sw[o] = w;
-            return process_answers();
-        }
-        if (e == MM_E_STATE) {
-            return 1; /* one already waiting for the file (mm's, not the test's: a write-back) */
-        }
-        return sync_check(&w, (uint64_t)e, flush ? "PG_FLUSH" : "PG_SYNC") && process_answers();
+        unsigned how = pick(2) == 0 ? (pick(4) == 0 ? PG_DROP : PG_RETURN) : PG_SYNC1;
+        return !usable || server_request(o, mf, pick(FPAGES), 1u + pick(SNAP), how);
     }
     case 2: { /* PG_SIZE: truncated or grown (grown only with no write of it in hand: findings) */
         if (!usable || pick(4) != 0) {
@@ -1250,23 +1403,7 @@ static int pager_step(void)
         if (!at[i].live || at[i].w.token == 0 || pick(2) != 0) {
             return 1;
         }
-        at[i].exiting = 1;
-        if (joist_task_destroy(&k, root, TSLOT(i)) != JOIST_OK || joist_cap_delete(&k, root, TSLOT(i)) != JOIST_OK ||
-            k_finish(NULL) != 1) {
-            WRONG("task %u could not be destroyed", i);
-        }
-        mm_task_gone(&m, at[i].mt);
-        if (!process_answers()) {
-            return 0;
-        }
-        if (at[i].w.token != 0) {
-            WRONG("task %u went, its wait not answered", i);
-        }
-        at[i].live = 0;
-        at[i].exiting = 0;
-        memset(&ar[i], 0, sizeof ar[i]);
-        cov.exits++;
-        return 1;
+        return end_task(i, pick(4) == 0);
     }
     case 6: /* eviction asked for, deeper than mm's mark */
         m.low = LOW + pick(64);
@@ -1282,6 +1419,9 @@ static int pager_step(void)
  * wait is answered (no saved reply is lost), and the files agree. */
 static int settle(void)
 {
+    if (!collect_all()) {
+        return 0;
+    }
     srv.hung[0] = srv.hung[1] = 0;
     for (unsigned round = 0; round < 10000u; round++) {
         int any = 0;
@@ -1558,8 +1698,162 @@ static unsigned ready_task(void)
     return NT;
 }
 
+/* ---- what follows a fork (Phase 7 step 6) ---- */
+
+/* The helpers given steps until task i waits on nothing (or the servers it
+ * waits on are hung). */
+static int unwait(unsigned i)
+{
+    for (unsigned n = 0; n < 24u && at[i].live && at[i].w.token != 0; n++) {
+        if (!helper_step(n % MM_HELPERS)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int kin_read(unsigned i, uint64_t a, int *done)
+{
+    *done = 0;
+    if (!at[i].live || at[i].w.token != 0) {
+        return 1;
+    }
+    if (!do_read(i, a) || !process_answers() || !unwait(i)) {
+        return 0;
+    }
+    *done = at[i].live && at[i].w.token == 0;
+    return 1;
+}
+
+/* A parent and its child (or a pending child confirmed or cancelled), and a
+ * file page both have in the same place. */
+static int kin_step(void)
+{
+    unsigned x = NT, y = NT;
+    unsigned from = pick(NT * NT);
+    for (unsigned q = 0; q < NT * NT && x == NT; q++) {
+        unsigned a = (from + q) % (NT * NT) / NT, b = (from + q) % (NT * NT) % NT;
+        if (at[a].live && at[b].live && at[b].parent == at[a].id) {
+            x = a;
+            y = b;
+        }
+    }
+    if (x == NT) {
+        return 1;
+    }
+    if (at[y].pending && pick(3) == 0) { /* MM_REQ_CLONE_DONE from the parent */
+        at[y].pending = 0;
+        if (pick(2) == 0) {
+            cov.kkept++;
+            return 1;
+        }
+        cov.kcancelled++;
+        return end_task(y, 0);
+    }
+    /* A page of one file's, at one place in it, in both; a writable one if
+     * there is. */
+    uint64_t a = WN, start = pick(WN);
+    for (uint64_t q = 0; q < WN; q++) {
+        uint64_t b = (start + q) % WN;
+        const struct apage *p = &at[x].pg[b], *c = &at[y].pg[b];
+        if (p->fobj != 0 && p->fobj == c->fobj && p->fp == c->fp && p->shared == c->shared) {
+            a = a == WN ? b : a;
+            if (((p->perms | c->perms) & MM_W) != 0) {
+                a = b;
+                break;
+            }
+        }
+    }
+    if (a == WN) {
+        return 1;
+    }
+    unsigned w = pick(2) == 0 ? x : y, o = w == x ? y : x; /* who acts, and the other */
+    const struct apage *p = &at[w].pg[a];
+    uint32_t obj = p->fobj - 1u;
+    uint64_t fp = p->fp;
+    int shared = p->shared, d1 = 0, d2 = 0;
+    uint32_t mf = mm_file_of(obj);
+    int usable = mf < MM_FILES && m.file[mf].ready && !m.file[mf].dead && !obj_dead(obj);
+    /* Mostly both have read it first, so it is cached and in both's maps. */
+    if (pick(4) != 0 && (!kin_read(w, a, &d1) || !kin_read(o, a, &d2))) {
+        return 0;
+    }
+    if (pick(2) == 0 && at[w].live && at[w].w.token == 0 && (at[w].pg[a].perms & MM_W) != 0) {
+        unsigned long before = cov.writes;
+        if (!do_write(w, a, rng | 1u) || !process_answers() || !unwait(w)) {
+            return 0;
+        }
+        int wrote = cov.writes != before;
+        if (!kin_read(o, a, &d1)) {
+            return 0;
+        }
+        cov.kwrites += (unsigned long)(wrote && d1 && shared);
+        cov.kpwrites += (unsigned long)(wrote && d1 && !shared);
+    }
+    switch (pick(8)) {
+    case 0:
+    case 1: { /* the server flushes it, writing it back or not */
+        unsigned how = pick(3) == 0 ? PG_DROP : PG_RETURN;
+        if (!usable) {
+            return 1;
+        }
+        unsigned long before = cov.pgflushes;
+        if (!server_request(obj, mf, fp, 1u + pick(3), how)) {
+            return 0;
+        }
+        cov.kflushes += cov.pgflushes != before && how == PG_RETURN;
+        cov.kdrops += cov.pgflushes != before && how == PG_DROP;
+        break;
+    }
+    case 2: /* msync in one, of what the other may have written */
+        if (at[w].live && at[w].w.token == 0) {
+            uint32_t tok = token_for(w);
+            struct waitrec q = {.token = tok, .kind = TK_SYNC, .n = 1, .fpage = fp, .obj = obj,
+                                .ver = {fp < FPAGES ? fo[obj].ver[fp] : 0}, .werrs = fo[obj].werrs};
+            int e = mm_sync(&m, at[w].mt, WLO + a, 1, tok);
+            if (e == MM_PENDING) {
+                at[w].w = q;
+                cov.ksyncs += (unsigned long)(shared != 0);
+            } else if (shared ? !sync_check(&q, (uint64_t)e, "msync") : e != MM_OK) {
+                return 0;
+            }
+        }
+        break;
+    case 3: /* eviction, as deep as it goes */
+    case 4: {
+        uint64_t was = m.evicted;
+        m.low = POOL_PAGES;
+        mm_evict(&m);
+        m.low = LOW;
+        cov.kevicts += m.evicted != was;
+        break;
+    }
+    case 5: /* one ends */
+        if (pick(3) != 0) {
+            return 1;
+        }
+        cov.kends++;
+        if (!end_task(w, pick(4) == 0)) {
+            return 0;
+        }
+        break;
+    default:
+        break;
+    }
+    return process_answers() && unwait(w) && kin_read(o, a, &d1) && kin_read(w, a, &d2);
+}
+
 static int step(void)
 {
+    for (unsigned g = 0; g < NT; g++) {
+        cov.late_steps += at[g].gone != 0;
+        if (at[g].gone && pick(4) == 0 && !collect(g)) {
+            return 0;
+        }
+    }
+    if (pick(8) == 0) {
+        return kin_step(); /* what follows a fork (Phase 7 step 6) */
+    }
     if (pick(4) == 0) {
         return pager_step(); /* the servers, the helpers (0033) */
     }
@@ -1567,6 +1861,9 @@ static int step(void)
     if (i == NT) {
         if (live_task() != NT) {
             return pager_step(); /* all waiting */
+        }
+        if (!collect_all()) {
+            return 0;
         }
         if (!start_task(0, NT)) {
             WRONG("no task could be started");
@@ -1661,8 +1958,10 @@ static int step(void)
         if (file && a > 0 && at[i].pg[a - 1u].region == at[i].pg[a].region) {
             mixed |= 0; /* (a range inside a region: fine) */
         }
+        perms = pick(6) == 0 ? MM_NONE : perms;
+        int ro = at[i].pg[a].fro && at[i].pg[a].shared && (perms & MM_W) != 0; /* no MM_PAGER_W */
         int e = mm_protect(&m, t, WLO + a, n, perms);
-        int want = perms == (MM_W | MM_X) ? MM_E_RANGE : !covered || mixed ? MM_E_STATE : MM_OK;
+        int want = perms == (MM_W | MM_X) ? MM_E_RANGE : !covered || mixed ? MM_E_STATE : ro ? MM_E_RANGE : MM_OK;
         if (e != want && !(want == MM_OK && e == MM_E_NOMEM)) {
             WRONG("protect(task %u, 0x%llx, %llu, %u): %d, expected %d", i, (unsigned long long)(WLO + a),
                   (unsigned long long)n, perms, e, want);
@@ -1674,7 +1973,9 @@ static int step(void)
             for (uint64_t b = a; b < a + n; b++) {
                 at[i].pg[b].region = id;
                 at[i].pg[b].perms = (uint8_t)perms;
+                at[i].pg[b].absent |= perms == MM_NONE;
             }
+            cov.nones += perms == MM_NONE;
             if (after != 0) {
                 renumber_after(i, a + n, after); /* the cut's right side is a region of its own */
             }
@@ -1684,7 +1985,7 @@ static int step(void)
     case 12: { /* clone into a free place */
         unsigned c = NT;
         for (unsigned j = 0; j < NT; j++) {
-            if (!at[j].live) {
+            if (!at[j].live && !at[j].gone) {
                 c = j;
                 break;
             }
@@ -1714,13 +2015,23 @@ static int step(void)
             WRONG("clone(task %u into %u): %d", i, c, e);
         }
         cov.clones++;
+        unsigned sh = 0, di = 0, pr = 0, co = 0;
         for (uint64_t b = 0; b < WN; b++) {
             struct apage p = at[i].pg[b];
+            uint64_t pe = pte(at[i].s, WLO + b);
+            sh += p.fobj != 0 && p.shared && pe != 0;
+            di += p.fobj != 0 && p.shared && (pe & JOIST_PTE_W) != 0;
+            pr += p.fobj != 0 && !p.shared && p.cell == 0 && pe != 0;
+            co += p.fobj != 0 && p.cell != 0;
             if (p.cell != 0 && !p.shared) {
                 p.cell = cell_new(cell[p.cell]); /* its own copy */
             }
             at[c].pg[b] = p;
         }
+        cov.kshared += sh != 0;
+        cov.kdirty += di != 0;
+        cov.kprivate += pr != 0;
+        cov.kcopied += co != 0;
         /* Its region: the same shape and mappings, its own copies (0030). */
         ar[c] = ar[i];
         for (uint32_t x = 0; x < ar[c].next; x++) {
@@ -1744,7 +2055,8 @@ static int step(void)
             oa = WN - n;
         }
         uint32_t id = at[i].pg[a].region;
-        int one = id != 0 && at[i].pg[a].fobj == 0; /* a file's region is never shared so (0033) */
+        int one = id != 0 && at[i].pg[a].fobj == 0 && /* a file's region is never shared so (0033) */
+                  at[i].pg[a].perms != MM_NONE;
         int clash = 0;
         for (uint64_t b = 0; b < n; b++) {
             one &= at[i].pg[a + b].region == id;
@@ -1783,23 +2095,7 @@ static int step(void)
         if (pick(4) != 0) {
             return 1;
         }
-        if (joist_task_destroy(&k, root, TSLOT(i)) != JOIST_OK ||
-            joist_cap_delete(&k, root, TSLOT(i)) != JOIST_OK) {
-            WRONG("task %u could not be destroyed", i);
-        }
-        if (k_finish(NULL) != 1) {
-            WRONG("task %u's destruction didn't finish", i);
-        }
-        at[i].exiting = 1;
-        mm_task_gone(&m, t);
-        if (!process_answers()) {
-            return 0;
-        }
-        at[i].exiting = 0;
-        at[i].live = 0;
-        memset(&ar[i], 0, sizeof ar[i]);
-        cov.exits++;
-        return 1;
+        return end_task(i, pick(4) == 0);
     case 15: /* read back a page */
         return do_read(i, pick_used(i, 0));
     default: /* region capabilities (0030) */
@@ -1828,13 +2124,13 @@ static int covered(void)
         for (uint64_t va = WLO; va < WLO + WN; va++) {
             uint64_t e = pte(at[i].s, va);
             int known = j < tk->nmap && tk->map[j].va == va;
-            if ((e != 0) != known) {
+            if ((e != 0) != known && !(known && at[i].pg[va - WLO].absent)) {
                 WRONG("task %u page 0x%llx: the kernel %s it, mm %s", i, (unsigned long long)va,
                       e != 0 ? "maps" : "doesn't map", known ? "records it" : "doesn't");
             }
             if (known) {
                 const struct mm_page *g = &m.pg[tk->map[j].page];
-                if (JOIST_PTE_OFF(e) != g->off || k.cs[root].slot[POOL].obj != JOIST_PTE_FRAME(e) + 1u) {
+                if (e != 0 && (JOIST_PTE_OFF(e) != g->off || k.cs[root].slot[POOL].obj != JOIST_PTE_FRAME(e) + 1u)) {
                     WRONG("task %u page 0x%llx: the kernel's page isn't mm's", i, (unsigned long long)va);
                 }
                 j++;
@@ -1921,7 +2217,7 @@ JT_TEST(mm_refines_the_abstract_machine)
                     : v != NULL && *v != '\0'   ? strtoull(v, NULL, 0)
                                                  : 48;
     for (uint64_t seed = first; seed <= last; seed++) {
-        if (!run(seed, 1200)) { /* 600 before regions took a fifth of the steps; 750 before files */
+        if (!run(seed, 1400)) { /* 600 before regions took a fifth of the steps; 750 before files; 1200 before forks of files */
             fprintf(stderr, "  mm refinement: seed %llu: %s\n", (unsigned long long)seed, why);
             JT_CHECK(0);
             return;
@@ -1953,6 +2249,15 @@ JT_TEST(mm_refines_the_abstract_machine)
             cov.fprivate_writes, cov.fsyncs, cov.pgsyncs, cov.pgflushes, cov.fsizes, cov.fdeaths, cov.frestarts,
             cov.fobjerr, cov.fadrerr, cov.fgone, cov.ftakes, cov.fheld, cov.fsame_server, cov.fwrites_back, cov_evicted, cov_lost,
             cov.fdisk_checks, cov.fwl_reads, cov.fwl_unlocks0, cov.fwl_unlocks1, cov.fwl_at_once);
+    fprintf(stderr,
+            "  coverage mm fork: clones of tasks with a shared file page mapped %lu (writable %lu), a private "
+            "one %lu, a private copy %lu; %lu confirmed, %lu cancelled, %lu gone with the parent; on a page of "
+            "both: %lu shared and %lu private writes read back, %lu flushes, %lu drops (%lu pages lost in all), "
+            "%lu msyncs, %lu evictions, %lu ends; %lu deaths heard late (%lu steps), %lu maps without "
+            "MM_PAGER_W, %lu ranges of no access\n",
+            cov.kshared, cov.kdirty, cov.kprivate, cov.kcopied, cov.kkept, cov.kcancelled, cov.korphans,
+            cov.kwrites, cov.kpwrites, cov.kflushes, cov.kdrops, cov.dropped, cov.ksyncs, cov.kevicts, cov.kends,
+            cov.late, cov.late_steps, cov.rofiles, cov.nones);
     /* Floors: each path is taken often enough to mean something. */
     JT_CHECK(cov.reads_written > 2000 && cov.writes > 2000 && cov.cow_copies > 200);
     JT_CHECK(cov.clones > 100 && cov.shares > 100 && cov.unmaps > 200 && cov.protects > 100);
@@ -1974,4 +2279,11 @@ JT_TEST(mm_refines_the_abstract_machine)
     JT_CHECK(cov.fwl_reads > FWL_READS && cov.fwl_unlocks0 > FWL_UNLOCKS && cov.fwl_unlocks1 > FWL_UNLOCKS &&
              cov.fwl_at_once > FWL_AT_ONCE);
     JT_CHECK(cov.trefused > 50 && cov.tclones_refused > 20);
+    /* Forks of file mappings (Phase 7 step 6): pages of every kind cloned, each end of a pending
+     * child, and each step on a page parent and child both have. */
+    JT_CHECK(cov.kshared > 200 && cov.kdirty > 100 && cov.kprivate > 150 && cov.kcopied > 150);
+    JT_CHECK(cov.kkept > 150 && cov.kcancelled > 150 && cov.korphans > 100);
+    JT_CHECK(cov.kwrites > 150 && cov.kpwrites > 150 && cov.kflushes > 150 && cov.kdrops > 80 && cov.dropped > 20);
+    JT_CHECK(cov.ksyncs > 25 && cov.kevicts > 70 && cov.kends > 50);
+    JT_CHECK(cov.late > 60 && cov.late_steps > 200 && cov.rofiles > 120 && cov.nones > 8);
 }

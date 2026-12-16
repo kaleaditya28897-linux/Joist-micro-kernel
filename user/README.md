@@ -31,6 +31,7 @@ use the real system calls through `lib/joist.h` (`docs/abi.md`,
 | `procstub` | Phase 7 step 5's (the design of step 4, item 1): the stub process server, kept from step 4's first version, built by `../tools/phase7/stubs.sh` and started only by `glibcroot` built with `-DGT_PROC`; no step 4 test uses it |
 | `lib/fi.h` | The page `faultinj` shares with each peer: a record per thread, with its command, its arguments and what the call returned |
 | `lib/testroot.h` | What the test root tasks share: workers from module 0 with a shared page each, sleeping, checks |
+| `lib/pagerhost.h` | A root task's synthetic pagers (`pagerd`): started and adopted by `mm`, asked to make one of their requests to `mm` (`PG_FLUSH`, `PG_SIZE`, ...), killed. `pageroot`'s, shared since Phase 7 step 6 with `mmroot`'s fork of file mappings (`ROOT_TASK=mmroot MODULES="mm mmclient pagerd"`, `UEXTRA=-DMMC_FILES`: the selftest `mmroot-files`) |
 | `lib/loader.h` | For root tasks: a page allocator over the memory pool, and the loader that turns a boot module into a task |
 | `lib/work.h` | The page `schedroot` shares with each worker: its role, and a count that moves only while it runs |
 | `lib/joist.h` | The system calls from user mode: one raw call with every ABI register, and wrappers. Its numbers are checked against the kernel's at compile time (`../kernel/test/test_abi_user.c`) |

@@ -2320,6 +2320,265 @@ JT_TEST(mm_file_clone_shares_the_cache_and_copies_on_write)
     JT_CHECK(seen(0x502)[1] == pattern(1, 2, 1) && clean());
 }
 
+/* A forked child that has ended, its end not yet heard of by mm (its slots
+ * not swept: mm collects a badge later, at its next message), while the
+ * file is truncated under it and its parent: the pages past the new end
+ * leave the cache all the same. The kernel refuses to unmap anything from
+ * the child, whose space is gone; until Phase 7 step 6 mm then kept the
+ * child's records of them, and the pages with them, so that a file grown
+ * again showed what it held before it was cut. */
+JT_TEST(mm_file_pg_size_beside_a_child_that_has_just_ended)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    uint64_t code;
+    for (uint64_t i = 0; i < 6; i++) {
+        JT_REQUIRE(fault_f(t, 0x400 + i, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    }
+    JT_REQUIRE(mm_clone(&m, t, c) == MM_OK);
+    JT_REQUIRE(joist_task_destroy(&k, root, TC) == JOIST_OK);
+    JT_REQUIRE(mm_pg_size(&m, 0, 3u * JOIST_PAGE_SIZE) == MM_OK); /* pages 0-2 */
+    JT_CHECK(cached(0, 2) >= 0 && cached(0, 3) < 0 && cached(0, 4) < 0 && cached(0, 5) < 0);
+    JT_CHECK(pte(0x402) != 0 && pte(0x403) == 0 && clean());
+    mm_task_gone(&m, c);
+    JT_CHECK(m.pg[cached(0, 2)].refs == 1 && clean());
+    /* Grown again, the pager's page 4 another: read from it, not from before. */
+    memset(sim.data[0][4], 0x5c, JOIST_PAGE_SIZE);
+    JT_REQUIRE(mm_pg_size(&m, 0, 6u * JOIST_PAGE_SIZE) == MM_OK);
+    JT_REQUIRE(fault_f(t, 0x404, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_CHECK(seen(0x404)[0] == 0x5c && clean());
+}
+
+/* A fork by a tree at its ceiling, most of it its own clean cached pages:
+ * the child's page tables, past its first run, count to the ceiling too
+ * (grow_tables), and those pages give way to them, as they do to a page
+ * (the owner, 2026-11-27: a tree isn't refused by its own cache). Until
+ * Phase 7 step 6 such a fork was refused, and refused again. */
+JT_TEST(mm_clone_in_a_tree_full_of_its_own_cache)
+{
+    if (JOIST_MAX_BADGE_ACCTS < 6u) {
+        return; /* (as above: 4 files' capabilities at once) */
+    }
+    file_world();
+    grow_world(3);
+    m.low = 0; /* (only the ceiling evicts here) */
+    uint64_t code;
+    /* T's cached pages, read first (the oldest): another tree's, not E's to evict. */
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, 0, 5) == MM_OK);
+    for (uint64_t p = 0; p < 6; p++) {
+        JT_REQUIRE(fault_f(t, 0x400 + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    }
+    /* C: E's child, its first tables as few as E's. */
+    JT_REQUIRE(joist_frame_split(&k, root, MEMC, 6, 12) == JOIST_OK &&
+               joist_task_create(&k, root, 20, TC) == JOIST_OK &&
+               joist_space_donate(&k, root, TC, MEMC) == JOIST_OK && mm_task_add_child(&m, TC, e, &c) == MM_OK);
+    C = k.obj[k.cs[root].slot[TC].obj - 1u].target - 1u;
+    for (unsigned i = 0; i <= 2; i++) {
+        JT_REQUIRE(span_fault(i) == 1);
+    }
+    static const unsigned files[4] = {0, 1, 2, 4};
+    for (unsigned i = 0; i < 4; i++) {
+        JT_REQUIRE(mapf(e, 0x6400 + 0x10u * i, 6, 0, 0, files[i]) == MM_OK);
+        for (uint64_t p = 0; p < 6; p++) {
+            JT_REQUIRE(fault_f(e, 0x6400 + 0x10u * i + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+        }
+    }
+    const struct mm_tree *g = &m.tree[m.task[e].tree];
+    JT_REQUIRE(m.task[e].ngrow == 1 && g->tables == MM_TABLE_GROW && g->pages == 3u + 24u);
+    JT_REQUIRE(mm_set_limit(&m, e, 0, g->pages + g->tables, MM_MAX_TASKS) == MM_OK);
+    JT_CHECK(mm_clone(&m, e, c) == MM_OK);
+    JT_CHECK(m.task[c].ngrow == 1 && g->tables == 2u * MM_TABLE_GROW && g->pages + g->tables <= g->ceil);
+    JT_CHECK(m.evicted == MM_TABLE_GROW && clean()); /* no more than the tables took */
+    for (uint64_t p = 0; p < 6; p++) {
+        JT_CHECK(cached(5, p) >= 0 && pte(0x400 + p) != 0); /* T's untouched */
+    }
+    /* The last file's pages, the newest, are still there, in both. */
+    JT_CHECK(cached(4, 5) >= 0 && pte_in(E, 0x6435) != 0 && pte_in(C, 0x6435) != 0);
+    /* One evicted is read again, in the child, at the ceiling still. */
+    JT_CHECK(cached(0, 0) < 0 && fault_f(c, 0x6400, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_CHECK(seen_in(C, 0x6400) != NULL && seen_in(C, 0x6400)[3] == pattern(0, 0, 3));
+    JT_CHECK(g->pages + g->tables <= g->ceil && clean());
+}
+
+/* ---- a clone's file mappings (Phase 7 step 6, item 2): the child counted
+ * wherever its parent is ---- */
+
+/* A thread's first write to a MAP_SHARED page: PG_UNLOCK makes it dirty, and
+ * the thread, resumed, faults once more on the mapping still read-only. 1 if
+ * it can write now. */
+static int dirtied(uint32_t task, uint64_t va)
+{
+    uint64_t code;
+    return fault_f(task, va, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME &&
+           fault_f(task, va, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME;
+}
+
+/* A MAP_SHARED page dirty at the clone is written by both at once, one page;
+ * a write-back (here the child's msync) takes W from both and cleans it for
+ * both; the first write after it, in either, asks PG_UNLOCK, the other's then
+ * nothing. */
+JT_TEST(mm_clone_dirty_file_page_written_from_both_tasks)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 4, 1, MM_W | MM_SHARED, 0) == MM_OK); /* pages 1-4 */
+    uint64_t code;
+    JT_REQUIRE(dirtied(t, 0x401));
+    seen(0x401)[0] = 0x21;
+    JT_REQUIRE(mm_clone(&m, t, c) == MM_OK);
+    int64_t p = cached(0, 2);
+    JT_REQUIRE(p >= 0 && m.pg[p].refs == 2 && m.pg[p].dirty);
+    JT_CHECK((pte(0x401) & JOIST_PTE_W) != 0 && (pte_in(C, 0x401) & JOIST_PTE_W) != 0);
+    JT_REQUIRE(seen_in(C, 0x401) != NULL && seen_in(C, 0x401) == seen(0x401));
+    seen_in(C, 0x401)[1] = 0x22;
+    uint32_t tok = next_token++;
+    JT_REQUIRE(mm_sync(&m, c, 0x400, 4, tok) == MM_PENDING);
+    struct mm_job j;
+    struct mm_jobres r;
+    JT_REQUIRE(mm_helper_take(&m, 0, &j) == 1 && j.op == MM_PG_WRITE && j.page == 2);
+    JT_CHECK((pte(0x401) & JOIST_PTE_W) == 0 && (pte_in(C, 0x401) & JOIST_PTE_W) == 0 && clean());
+    sim_call(&j, &r);
+    mm_helper_done(&m, 0, &r);
+    drain();
+    JT_CHECK(answer_of(tok, &code) == MM_ANS_RESULT && code == MM_OK);
+    JT_CHECK(sim.data[0][2][0] == 0x21 && sim.data[0][2][1] == 0x22 && !m.pg[p].dirty);
+    unsigned unlocks = sim.calls[MM_PG_UNLOCK];
+    JT_REQUIRE(fault_f(t, 0x401, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME);
+    JT_CHECK(sim.calls[MM_PG_UNLOCK] == unlocks + 1u && m.pg[p].dirty);
+    JT_CHECK(mm_fault_at(&m, c, 0x401, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, 99, &code) == MM_FAULT_RESUME);
+    JT_CHECK(sim.calls[MM_PG_UNLOCK] == unlocks + 1u && (pte_in(C, 0x401) & JOIST_PTE_W) != 0 && clean());
+}
+
+/* PG_FLUSH and eviction unmap a page from the child as from its parent; a
+ * private copy of it, made before the clone, stays in both. */
+JT_TEST(mm_clone_file_pages_flushed_and_evicted_from_both_tasks)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    JT_REQUIRE(mapf(t, 0x500, 6, 0, MM_W, 0) == MM_OK); /* private */
+    uint64_t code;
+    for (uint64_t i = 0; i < 6; i++) {
+        JT_REQUIRE(fault_f(t, 0x400 + i, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    }
+    JT_REQUIRE(fault_f(t, 0x401, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(t, 0x502, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(t, 0x501, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME); /* T's copy */
+    seen(0x501)[0] = 0x51;
+    JT_REQUIRE(mm_clone(&m, t, c) == MM_OK);
+    JT_CHECK(pte_in(C, 0x401) != 0 && pte_in(C, 0x402) != 0 && pte_in(C, 0x502) != 0);
+    seen_in(C, 0x401)[0] = 0x41; /* the child's write to the dirty page */
+    JT_REQUIRE(mm_pg_flush(&m, 0, 1, 2, 0, 80) == MM_PENDING); /* pages 1 (dirty) and 2 */
+    JT_CHECK(pte(0x401) == 0 && pte_in(C, 0x401) == 0 && pte(0x402) == 0 && pte_in(C, 0x402) == 0 &&
+             pte(0x502) == 0 && pte_in(C, 0x502) == 0);
+    drain();
+    JT_CHECK(sim.data[0][1][0] == 0x41 && cached(0, 1) < 0 && cached(0, 2) < 0);
+    JT_REQUIRE(seen(0x501) != NULL && seen_in(C, 0x501) != NULL);
+    JT_CHECK(seen(0x501)[0] == 0x51 && seen_in(C, 0x501)[0] == 0x51 && clean());
+    /* The rest evicted, all but the newest: gone from both. */
+    m.fresh = 0;
+    m.low = POOL_PAGES;
+    mm_evict(&m);
+    for (uint64_t i = 0; i < 6; i++) {
+        JT_CHECK(cached(0, i) < 0 && pte(0x400 + i) == 0 && pte_in(C, 0x400 + i) == 0);
+    }
+    JT_CHECK(seen_in(C, 0x501) != NULL && seen_in(C, 0x501)[0] == 0x51 && clean());
+    m.low = 0;
+    /* Read again by the child, then by its parent: one page. */
+    JT_REQUIRE(fault_f(c, 0x401, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(t, 0x401, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_CHECK(seen(0x401) == seen_in(C, 0x401) && seen(0x401)[0] == 0x41 && clean());
+}
+
+/* The child's regions name the same file, at the same place in it, with the
+ * rights their capability gave: a page neither has touched is the right one;
+ * a MAP_SHARED mapping through a capability without MM_PAGER_W can't be made
+ * writable in the child either, and one with it can. */
+JT_TEST(mm_clone_file_regions_keep_their_place_and_rights)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf_w(t, 0x400, 4, 2, MM_SHARED, 0, 0) == MM_OK); /* pages 2-5, no MM_PAGER_W */
+    JT_REQUIRE(mapf(t, 0x500, 4, 1, MM_SHARED, 1) == MM_OK);      /* pages 1-4, with it */
+    JT_REQUIRE(mapf(t, 0x600, 4, 1, MM_W, 1) == MM_OK);           /* private */
+    JT_REQUIRE(mm_clone(&m, t, c) == MM_OK);
+    uint64_t code;
+    JT_REQUIRE(fault_f(c, 0x401, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(c, 0x502, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_CHECK(seen_in(C, 0x401)[7] == pattern(0, 3, 7) && seen_in(C, 0x502)[7] == pattern(1, 3, 7));
+    JT_CHECK(mm_protect(&m, c, 0x400, 4, MM_W) == MM_E_RANGE); /* as its parent's */
+    JT_CHECK(mm_protect(&m, t, 0x400, 4, MM_W) == MM_E_RANGE);
+    JT_REQUIRE(mm_protect(&m, c, 0x500, 4, MM_W) == MM_OK);
+    JT_REQUIRE(fault_f(c, 0x502, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME);
+    seen_in(C, 0x502)[0] = 0x62;
+    /* T's is read-only still, and sees the write; a private one, the child's
+     * alone, doesn't reach the file. */
+    JT_CHECK(fault_f(t, 0x502, MM_ACCESS_WRITE, &code) == MM_FAULT_PASS);
+    JT_REQUIRE(fault_f(t, 0x502, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_CHECK(seen(0x502)[0] == 0x62);
+    JT_REQUIRE(fault_f(c, 0x602, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    seen_in(C, 0x602)[0] = 0x63;
+    JT_REQUIRE(fault_f(t, 0x602, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_CHECK(seen(0x602)[0] == 0x62 && seen(0x502)[0] == 0x62 && clean());
+}
+
+/* Either's end: the pages go on, with the other's mappings; a dead server's
+ * file (whose record mm keeps while a region maps it) until the last of the
+ * two has gone. */
+JT_TEST(mm_clone_file_mappings_outlive_the_parent)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    uint64_t code;
+    JT_REQUIRE(dirtied(t, 0x400));
+    seen(0x400)[0] = 0x71;
+    JT_REQUIRE(mm_clone(&m, t, c) == MM_OK);
+    JT_REQUIRE(joist_task_destroy(&k, root, TK) == JOIST_OK);
+    mm_task_gone(&m, t);
+    int64_t p = cached(0, 0);
+    JT_REQUIRE(p >= 0 && m.pg[p].refs == 1 && m.pg[p].dirty && clean());
+    JT_CHECK(seen_in(C, 0x400)[0] == 0x71 && (pte_in(C, 0x400) & JOIST_PTE_W) != 0);
+    JT_REQUIRE(fault_f(c, 0x403, MM_ACCESS_READ, &code) == MM_FAULT_RESUME); /* one its parent never read */
+    JT_CHECK(seen_in(C, 0x403)[2] == pattern(0, 3, 2));
+    sim.dead[0] = 1;
+    mm_server_gone(&m, m.file[0].ident);
+    JT_CHECK(m.file[0].live && m.file[0].dead && seen_in(C, 0x400) != NULL && seen_in(C, 0x400)[0] == 0x71);
+    JT_CHECK(fault_f(c, 0x404, MM_ACCESS_READ, &code) == MM_FAULT_PASS && code == MM_BUS_OBJERR);
+    JT_REQUIRE(joist_task_destroy(&k, root, TC) == JOIST_OK);
+    mm_task_gone(&m, c);
+    JT_CHECK(!m.file[0].live && m.nfree == POOL_PAGES && m.lost_dirty == 1 && clean());
+}
+
+/* A clone cancelled (the pending child destroyed): nothing of it is left in
+ * the file's records, and its parent's are as they were. */
+JT_TEST(mm_clone_cancelled_leaves_the_files_records_as_they_were)
+{
+    file_world();
+    more_tasks();
+    JT_REQUIRE(mapf(t, 0x400, 4, 0, MM_W | MM_SHARED, 0) == MM_OK);
+    JT_REQUIRE(mapf(t, 0x500, 4, 0, MM_W, 1) == MM_OK);
+    uint64_t code;
+    JT_REQUIRE(dirtied(t, 0x400));
+    seen(0x400)[0] = 0x81;
+    JT_REQUIRE(fault_f(t, 0x500, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_REQUIRE(fault_f(t, 0x501, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    uint32_t nfree = m.nfree;
+    uint64_t pages = m.tree[m.task[t].tree].pages;
+    JT_REQUIRE(mm_clone(&m, t, c) == MM_OK);
+    JT_CHECK(m.nfree == nfree); /* (no page taken: all shared, or copied later) */
+    JT_REQUIRE(joist_task_destroy(&k, root, TC) == JOIST_OK);
+    mm_task_gone(&m, c);
+    JT_CHECK(m.nfree == nfree && m.tree[m.task[t].tree].pages == pages && m.lost_dirty == 0);
+    JT_REQUIRE(cached(0, 0) >= 0 && cached(1, 0) >= 0);
+    JT_CHECK(m.pg[cached(0, 0)].refs == 1 && m.pg[cached(0, 0)].dirty && m.pg[cached(1, 0)].refs == 1);
+    JT_CHECK((pte(0x400) & JOIST_PTE_W) != 0 && seen(0x400)[0] == 0x81);
+    /* T's private copy is its own again: the next write there copies nothing. */
+    JT_REQUIRE(fault_f(t, 0x501, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_RESUME);
+    JT_CHECK(m.nfree == nfree && (pte(0x501) & JOIST_PTE_W) != 0 && clean());
+}
+
 JT_TEST(mm_file_map_refusals)
 {
     file_world();

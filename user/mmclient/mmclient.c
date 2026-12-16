@@ -250,6 +250,17 @@ static void child(struct work *w)
         case MMC_C_RMAP:
             res = j_region_map(MMC_REGION_SLOT, a0, a1, 1, a2, 0);
             break;
+#ifdef MMC_FILES
+        case MMC_C_STORE:
+            *(volatile uint64_t *)(uintptr_t)a0 = a1;
+            break;
+        case MMC_C_SYNC:
+            res = req(MM_REQ_SYNC, a0, a1, 0);
+            break;
+        case MMC_C_PROTECT:
+            res = req(MM_REQ_PROTECT, a0, a1, a2);
+            break;
+#endif
         default:
             res = 0xbad;
             break;
@@ -1195,7 +1206,7 @@ static uint64_t steady(struct work *w)
 
 /* ---- files (0033; Phase 6 step 6: pageroot) ----
  *
- * Built only with MMC_FILES (pageroot's build): mmroot loads this program
+ * Built only with MMC_FILES (pageroot's build, and mmroot's run with files): mmroot loads this program
  * as some 25 tasks, each costing the root its image's pages for good, and
  * these roles' 6 KB were enough to run the root out of memory (2026-11-26). */
 #ifdef MMC_FILES
@@ -1558,6 +1569,188 @@ static uint64_t fw_bench(struct work *w)
     return bad != 0 ? 3 : 0;
 }
 
+/* MMC_FFORK (Phase 7 step 6): words of the shared mapping (file 1), the
+ * private one and the read-only shared one (file 0), here and in child k. */
+static uint64_t ff_kid(struct kid *k, uint64_t va, uint64_t p, unsigned wd)
+{
+    return cmd(k, MMC_C_PEEK, (uint64_t)(uintptr_t)fw_at(va, p, wd), 0, 0);
+}
+
+static void ff_kid_set(struct kid *k, uint64_t va, uint64_t p, unsigned wd, uint64_t x)
+{
+    (void)cmd(k, MMC_C_STORE, (uint64_t)(uintptr_t)fw_at(va, p, wd), x, 0);
+}
+
+static uint64_t ff_file(uint64_t f, uint64_t p, unsigned wd)
+{
+    return PGD_VAL(0, f, p, wd);
+}
+
+/* Who wrote: this task, its first child, its second (words 8, 9 and 10 of a
+ * page: FF_TAG). */
+enum { FF_US = 1, FF_KID = 2, FF_KID2 = 3 };
+
+/* What the first fork's two see of each other: 0, or the step. */
+static uint64_t ff_both(struct kid *k)
+{
+    uint64_t sp = FF_SVA / J_PAGE, rp = FF_RVA / J_PAGE;
+    for (uint64_t p = 0; p < 4; p++) {
+        if (ff_kid(k, FF_SVA, p, 8) != FF_TAG(FF_US, p)) {
+            return 20; /* what was written before the fork */
+        }
+    }
+    if (ff_kid(k, FF_PVA, 0, 8) != FF_TAG(FF_US, 0) || ff_kid(k, FF_PVA, 2, 8) != ff_file(0, 2, 8) ||
+        ff_kid(k, FF_PVA, 5, 300) != ff_file(0, 5, 300) || ff_kid(k, FF_RVA, 6, 300) != ff_file(0, 6, 300) ||
+        ff_kid(k, FF_SVA, 11, 300) != ff_file(1, 11, 300)) {
+        return 21; /* the copies, and pages this task never read */
+    }
+    /* MAP_SHARED: each sees the other's writes, on a page dirty at the fork,
+     * a clean one, and one nobody had read. */
+    static const uint64_t pages[3] = {0, 5, 9};
+    for (unsigned i = 0; i < 3; i++) {
+        uint64_t p = pages[i];
+        ff_kid_set(k, FF_SVA, p, 9, FF_TAG(FF_KID, p));
+        *fw_at(FF_SVA, p, 8) = FF_TAG(FF_US, p);
+        if (*fw_at(FF_SVA, p, 9) != FF_TAG(FF_KID, p) || ff_kid(k, FF_SVA, p, 8) != FF_TAG(FF_US, p)) {
+            return 22;
+        }
+    }
+    /* MAP_PRIVATE: neither sees the other's, on a copy made before the fork,
+     * a page of the file's and the same page written by both; nor does the
+     * file (read through the third mapping). */
+    ff_kid_set(k, FF_PVA, 0, 9, FF_TAG(FF_KID, 0));
+    ff_kid_set(k, FF_PVA, 2, 8, FF_TAG(FF_KID, 2));
+    *fw_at(FF_PVA, 2, 8) = FF_TAG(FF_US, 2);
+    *fw_at(FF_PVA, 3, 8) = FF_TAG(FF_US, 3);
+    if (*fw_at(FF_PVA, 0, 9) != ff_file(0, 0, 9) || *fw_at(FF_PVA, 2, 8) != FF_TAG(FF_US, 2) ||
+        ff_kid(k, FF_PVA, 2, 8) != FF_TAG(FF_KID, 2) || ff_kid(k, FF_PVA, 3, 8) != ff_file(0, 3, 8) ||
+        *fw_at(FF_RVA, 2, 8) != ff_file(0, 2, 8) || ff_kid(k, FF_RVA, 3, 8) != ff_file(0, 3, 8)) {
+        return 23;
+    }
+    /* The capability's rights: without MM_PAGER_W a MAP_SHARED mapping is
+     * made writable by neither. */
+    if (cmd(k, MMC_C_PROTECT, rp, FF_N, MM_W) != MM_E_RANGE || req(MM_REQ_PROTECT, rp, FF_N, MM_W) != MM_E_RANGE) {
+        return 24;
+    }
+    /* The child's msync writes back what either wrote; each writes on. */
+    if (cmd(k, MMC_C_SYNC, sp, FF_N, 0) != MM_OK) {
+        return 25;
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        uint64_t p = pages[i];
+        if (fw_peek(p, 8) != FF_TAG(FF_US, p) || fw_peek(p, 9) != FF_TAG(FF_KID, p)) {
+            return 26;
+        }
+        *fw_at(FF_SVA, p, 16) = FF_TAG(FF_US, p);
+        ff_kid_set(k, FF_SVA, p, 17, FF_TAG(FF_KID, p));
+        if (ff_kid(k, FF_SVA, p, 16) != FF_TAG(FF_US, p) || *fw_at(FF_SVA, p, 17) != FF_TAG(FF_KID, p)) {
+            return 27;
+        }
+    }
+    return 0;
+}
+
+/* After a flush, or an eviction, of pages both map: 0 if each reads again
+ * what both wrote, in the file and in its own copies. */
+static uint64_t ff_again(struct kid *k)
+{
+    static const uint64_t pages[3] = {0, 5, 9};
+    for (unsigned i = 0; i < 3; i++) {
+        uint64_t p = pages[i];
+        if (ff_kid(k, FF_SVA, p, 16) != FF_TAG(FF_US, p) || *fw_at(FF_SVA, p, 17) != FF_TAG(FF_KID, p) ||
+            *fw_at(FF_SVA, p, 8) != FF_TAG(FF_US, p) || ff_kid(k, FF_SVA, p, 9) != FF_TAG(FF_KID, p)) {
+            return 1;
+        }
+    }
+    return *fw_at(FF_PVA, 2, 8) != FF_TAG(FF_US, 2) || ff_kid(k, FF_PVA, 2, 8) != FF_TAG(FF_KID, 2) ||
+           *fw_at(FF_PVA, 4, 8) != ff_file(0, 4, 8) || ff_kid(k, FF_PVA, 4, 8) != ff_file(0, 4, 8);
+}
+
+static uint64_t ffork(struct work *w)
+{
+    if (fw_map_cap(FW_CAP_SLOT, FF_SVA, FF_N, 0, MM_W | MM_SHARED) != MM_OK ||
+        fw_map_cap(FW_CAP_SLOT + 1u, FF_PVA, FF_N, 0, MM_W) != MM_OK ||
+        fw_map_cap(FW_CAP_SLOT + 1u, FF_RVA, FF_N, 0, MM_SHARED) != MM_OK) {
+        return 1;
+    }
+    /* Pages of every kind: dirty, clean, copied, read, untouched. */
+    for (uint64_t p = 0; p < 4; p++) {
+        *fw_at(FF_SVA, p, 8) = FF_TAG(FF_US, p);
+        if (*fw_at(FF_SVA, 4u + p, 8) != ff_file(1, 4u + p, 8)) {
+            return 2;
+        }
+    }
+    *fw_at(FF_PVA, 0, 8) = FF_TAG(FF_US, 0);
+    if (*fw_at(FF_PVA, 2, 8) != ff_file(0, 2, 8)) {
+        return 3;
+    }
+    /* A fork cancelled: nothing of it stays, this task's mappings as before. */
+    if (clone_only() != MM_OK || req(MM_REQ_CLONE_DONE, kids[0].id, MM_CLONE_CANCEL, 0) != MM_OK ||
+        j_task_destroy(kids[0].task) != J_E_GONE || j_cap_delete(kids[0].task) != J_OK) {
+        return 4;
+    }
+    nkids--;
+    *fw_at(FF_PVA, 0, 10) = FF_TAG(FF_US, 10);
+    if (*fw_at(FF_SVA, 1, 8) != FF_TAG(FF_US, 1) || *fw_at(FF_PVA, 0, 8) != FF_TAG(FF_US, 0)) {
+        return 5;
+    }
+    if (fork_kid(MMC_CHILD) != 0) {
+        return 6;
+    }
+    struct kid *k = &kids[nkids - 1u];
+    uint64_t r = ff_both(k);
+    if (r != 0) {
+        return r;
+    }
+    pause_for_root(w, 1); /* the pager flushes the shared file, dirty in both */
+    for (uint64_t p = 0; p < 10; p += 9) {
+        if (fw_peek(p, 16) != FF_TAG(FF_US, p) || fw_peek(p, 17) != FF_TAG(FF_KID, p)) {
+            return 7;
+        }
+    }
+    if (ff_again(k) != 0) {
+        return 8;
+    }
+    /* More than this tree may hold read, so its own cached pages go, the
+     * ones both map among them. */
+    if (fw_map_cap(FF_BIG_SLOT, FF_BVA, FF_BIG, 0, 0) != MM_OK) {
+        return 9;
+    }
+    for (uint64_t p = 0; p < FF_BIG; p++) {
+        if (*fw_at(FF_BVA, p, 1) != ff_file(2, p, 1)) {
+            return 10;
+        }
+    }
+    if (ff_again(k) != 0) {
+        return 11;
+    }
+    /* Pages past the cut written by both, not written back: the pager cuts
+     * the file there and makes it as long again, and both read the pager's. */
+    *fw_at(FF_SVA, 12, 8) = FF_TAG(FF_US, 12);
+    ff_kid_set(k, FF_SVA, 12, 9, FF_TAG(FF_KID, 12));
+    pause_for_root(w, 3);
+    if (*fw_at(FF_SVA, 12, 8) != ff_file(1, 12, 8) || ff_kid(k, FF_SVA, 12, 9) != ff_file(1, 12, 9) ||
+        ff_again(k) != 0) {
+        return 12;
+    }
+    /* The child's last write stays when it goes. */
+    ff_kid_set(k, FF_SVA, 1, 9, FF_TAG(FF_KID, 1));
+    if (end_kid(k) != 0) {
+        return 13;
+    }
+    if (*fw_at(FF_SVA, 1, 9) != FF_TAG(FF_KID, 1) || req(MM_REQ_SYNC, FF_SVA / J_PAGE, FF_N, 0) != MM_OK ||
+        fw_peek(1, 9) != FF_TAG(FF_KID, 1) || *fw_at(FF_PVA, 2, 8) != FF_TAG(FF_US, 2)) {
+        return 14;
+    }
+    /* A second child, which outlives this task: the root's to drive. */
+    if (fork_kid(MMC_CHILD) != 0) {
+        return 15;
+    }
+    *fw_at(FF_SVA, 2, 8) = FF_TAG(FF_US, 0x22); /* dirty when this task goes */
+    pause_for_root(w, 5);
+    return 0;
+}
+
 #endif /* MMC_FILES */
 
 void _start(void)
@@ -1650,6 +1843,9 @@ void _start(void)
         break;
     case MMC_FBENCH:
         w->arg = fw_bench(w);
+        break;
+    case MMC_FFORK:
+        w->arg = ffork(w);
         break;
 #endif
     default:
