@@ -107,9 +107,13 @@ JT_TEST(props_all_invariants_hold)
     fprintf(stderr, "  coverage pager         %lu faults to a pager, %lu passed on, %lu passes that "
                     "ended the task, %lu PASS from an exception handler\n",
             st.faults_paged, st.passes, st.passes_fatal, st.pass_refused);
-    fprintf(stderr, "  coverage identities    %lu endpoint identities read, %lu pairs of one "
-                    "endpoint, %lu at an index reused\n",
+    fprintf(stderr, "  coverage identities    %lu identities read, %lu pairs of one object, %lu at an "
+                    "index reused; by type",
             st.idents, st.ident_pairs, st.ident_reused);
+    for (unsigned ty = 1; ty <= JOIST_OBJ_REGION; ty++) {
+        fprintf(stderr, " %lu", st.ident_type[ty]);
+    }
+    fprintf(stderr, "\n");
     fprintf(stderr, "  coverage tls           %lu bases set on a running thread, %lu on a blocked one, "
                     "%lu on a suspended one\n",
             st.tls_set[0], st.tls_set[1], st.tls_set[2]);
@@ -156,7 +160,7 @@ JT_TEST(props_all_invariants_hold)
                  st.result[JX_MAP_QUERY][0] > 200);
         JT_CHECK(st.result[JX_REGION][0] > 500); /* regions made and used (0030) */
         JT_CHECK(st.dying > 1000 && st.dying_deep > 10);
-        JT_CHECK(st.idents > 1000 && st.ident_pairs > 200 && st.ident_reused > 30); /* 0033 */
+        JT_CHECK(st.idents > 1000 && st.ident_pairs > 200 && st.ident_reused > 30); /* 0033, 0035 */
         /* 0010's amendment: sets on threads in each state, and refusals of
          * the capability and of the base. */
         JT_CHECK(st.tls_set[0] > 60 && st.tls_set[1] > 60 && st.tls_set[2] > 15);

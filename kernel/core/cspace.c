@@ -567,8 +567,8 @@ joist_err joist_cap_read(const struct joist_kernel *k, joist_cspace cs, joist_sl
 
 uint64_t joist_cap_ident(const struct joist_kernel *k, const struct joist_cap *c)
 {
-    if (c->obj == 0 || c->obj > JOIST_MAX_OBJECTS || c->type != JOIST_OBJ_ENDPOINT) {
-        return 0;
+    if (c->obj == 0 || c->obj > JOIST_MAX_OBJECTS || c->type == JOIST_OBJ_FRAME) {
+        return 0; /* (cap_read gives a frame's size there: 0035) */
     }
     return JOIST_IDENT(c->obj - 1u, k->obj_gen[c->obj - 1u]);
 }

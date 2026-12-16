@@ -269,18 +269,27 @@ static inline uint64_t j_cspace_grow(uint64_t leaf)
 {
     return j_sys4(J_SYS_CSPACE_GROW, leaf, 0, 0, 0);
 }
-/* A frame capability's size in pages, or 0 if slot isn't a frame. */
+/* A frame capability's size in pages, or 0 if slot isn't a frame (R10 is
+ * then the object's identity: j_cap_ident). */
 static inline uint64_t j_frame_pages(uint64_t slot)
 {
     struct j_regs r = {.rax = J_SYS_CAP_READ, .rdi = slot};
     j_syscall(&r);
-    return r.rax == J_OK ? r.r10 : 0;
+    return r.rax == J_OK && (r.rdx & 0xffu) == J_FRAME ? r.r10 : 0;
 }
 
-/* An endpoint capability's identity (0033): equal for two capabilities
- * exactly when they name one endpoint (alive or dead, while it lasts); 0
- * if slot isn't an endpoint capability. Its index plus one in bits 0-31,
- * the index's generation in 32-63 (J_IDENT_OBJ, J_IDENT_GEN). */
+/* A capability's identity (0035), for any type but a frame: equal for two
+ * capabilities exactly when they name one object (alive or dead, while it
+ * lasts); 0 if slot is empty or a frame's. Its object's index plus one in
+ * bits 0-31, the index's generation in 32-63 (J_IDENT_OBJ, J_IDENT_GEN). */
+static inline uint64_t j_cap_ident(uint64_t slot)
+{
+    struct j_regs r = {.rax = J_SYS_CAP_READ, .rdi = slot};
+    j_syscall(&r);
+    return r.rax == J_OK && (r.rdx & 0xffu) != J_FRAME ? r.r10 : 0;
+}
+
+/* The same of an endpoint capability alone (0033): 0 if slot isn't one. */
 static inline uint64_t j_endpoint_ident(uint64_t slot)
 {
     struct j_regs r = {.rax = J_SYS_CAP_READ, .rdi = slot};

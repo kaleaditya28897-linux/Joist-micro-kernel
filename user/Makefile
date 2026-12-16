@@ -62,7 +62,7 @@ $(BUILD)/elf.o: ../kernel/elf/elf.c ../kernel/elf/elf.h
 
 define libprog
 $(BUILD)/$(1).o: $(1)/$(1).c lib/joist.h lib/loader.h lib/work.h lib/testroot.h lib/fi.h ../kernel/elf/elf.h \
-                 lib/mmhost.h lib/cow.h $(MM)/mm_proto.h $(MM)/mmlib.h pagertr/pagertr.h
+                 lib/mmhost.h lib/pagerhost.h lib/cow.h $(MM)/mm_proto.h $(MM)/mmlib.h pagertr/pagertr.h
 	@mkdir -p $$(@D)
 	$$(CC) $$(UFLAGS) -I../kernel/include -I../kernel/elf -I$(MM) -c $$< -o $$@
 $(BUILD)/$(1).elf: $(BUILD)/$(1).o $(BUILD)/string.o $(2) user.ld

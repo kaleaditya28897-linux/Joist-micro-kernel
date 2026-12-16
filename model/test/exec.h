@@ -72,7 +72,7 @@ enum {
     JX_SC_FALLBACK, /* decision 0025 */
     JX_REGION,      /* decision 0030: create, add, map, unmap, protect */
     JX_SET_PAGER,   /* decision 0027 */
-    JX_CAP_READ,    /* decision 0033: an endpoint's identity */
+    JX_CAP_READ,    /* decisions 0033, 0035: an object's identity */
     JX_SET_TLS,     /* 0010's amendment of 2026-12-02: thread_set_tls */
     JX_OPS
 };
@@ -99,8 +99,9 @@ struct jx_stats {
      * and how stopped threads' waits ended, by result. */
     unsigned long control[3][4];
     unsigned long stop_ends[JX_RESULTS];
-    unsigned long idents;       /* endpoint identities read (0033) */
-    unsigned long ident_pairs;  /* ... two capabilities to one endpoint, read in one step */
+    unsigned long idents;       /* identities read (0033, 0035) */
+    unsigned long ident_type[JOIST_OBJ_REGION + 1]; /* ... by the object's type */
+    unsigned long ident_pairs;  /* ... two capabilities to one object, read in one step */
     unsigned long ident_reused; /* ... an index read before under an older identity */
     unsigned long mapped;       /* steps that left a mapping standing */
     unsigned long frames_dying; /* steps that left a frame dying while mapped (0020) */

@@ -57,7 +57,7 @@ enum {
 #define ABI_CAP_MINT         22u /* src, dst, mask, badge */
 #define ABI_CAP_DELETE       23u /* slot */
 #define ABI_CAP_READ         24u /* slot -> RDX type | rights << 8, R8 badge, R10 frame pages
-                                       * or endpoint identity (0033) */
+                                       * or any other object's identity (0033, 0035) */
 #define ABI_CAP_GIVE         25u /* task, src, dst, mask */
 #define ABI_CSPACE_GROW      26u /* leaf */
 #define ABI_CSPACE_SHRINK    27u /* leaf */

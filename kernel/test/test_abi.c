@@ -321,8 +321,8 @@ JT_TEST(abi_cap_read_reports_frames)
 JT_TEST(abi_cap_read_reports_endpoint_identity)
 {
     /* 0033: R10 holds an endpoint's identity, the same through every
-     * capability to it, another for another endpoint, new when its index
-     * is used again; 0 for other types. */
+     * capability to it, another for another endpoint (or an object of
+     * another type: 0035), new when its index is used again. */
     setup();
     joist_thread t;
     JT_REQUIRE(joist_thread_create(&k, root, &t) == JOIST_OK);
@@ -336,7 +336,8 @@ JT_TEST(abi_cap_read_reports_endpoint_identity)
                    k.th[t].regs.r[ABI_RAX] == JOIST_OK);
         id[i] = k.th[t].regs.r[ABI_R10];
     }
-    JT_CHECK(id[0] != 0 && id[1] == id[0] && id[2] != 0 && id[2] != id[0] && id[3] == 0);
+    JT_CHECK(id[0] != 0 && id[1] == id[0] && id[2] != 0 && id[2] != id[0] &&
+             id[3] != 0 && id[3] != id[0] && id[3] != id[2]);
     JT_CHECK(id[0] == JOIST_IDENT(k.cs[root].slot[2].obj - 1u, 0u));
     JT_REQUIRE(joist_cap_delete(&k, root, 4) == JOIST_OK);
     JT_REQUIRE(joist_obj_create(&k, root, JOIST_OBJ_ENDPOINT, 6) == JOIST_OK);
@@ -346,6 +347,43 @@ JT_TEST(abi_cap_read_reports_endpoint_identity)
              JOIST_IDENT_GEN(again) == 1u);
     JT_REQUIRE(sys(t, ABI_CAP_READ, 7, 0, 0, 0) == ABI_DONE); /* empty */
     JT_CHECK(k.th[t].regs.r[ABI_RAX] == JOIST_E_EMPTY && k.th[t].regs.r[ABI_R10] == 0);
+    JT_CHECK(clean());
+}
+
+JT_TEST(abi_cap_read_reports_every_types_identity)
+{
+    /* 0035: every type but a frame's gives its object's identity in R10,
+     * the same through a second capability with other rights; a frame's
+     * still its size, though its object has an index and generation too. */
+    setup();
+    joist_thread t;
+    JT_REQUIRE(joist_thread_create(&k, root, &t) == JOIST_OK);
+    JT_REQUIRE(joist_task_create(&k, root, 12, 2) == JOIST_OK);
+    joist_thread th;
+    JT_REQUIRE(joist_thread_spawn(&k, root, 2, 3, &th) == JOIST_OK);
+    JT_REQUIRE(joist_obj_create(&k, root, JOIST_OBJ_NOTIFICATION, 4) == JOIST_OK);
+    JT_REQUIRE(joist_obj_create(&k, root, JOIST_OBJ_REPLY, 5) == JOIST_OK);
+    JT_REQUIRE(joist_sc_create(&k, root, 6, 5, 10, 100) == JOIST_OK);
+    JT_REQUIRE(joist_region_create(&k, root, 2, 8u * JOIST_PT_ENTRIES, 1, 0, 7) == JOIST_OK);
+    JT_REQUIRE(joist_obj_create(&k, root, JOIST_OBJ_ENDPOINT, 8) == JOIST_OK);
+    static const uint8_t type[7] = {JOIST_OBJ_TASK,  JOIST_OBJ_THREAD, JOIST_OBJ_NOTIFICATION, JOIST_OBJ_REPLY,
+                                    JOIST_OBJ_SCHED, JOIST_OBJ_REGION, JOIST_OBJ_ENDPOINT};
+    uint64_t id[7];
+    for (unsigned i = 0; i < 7u; i++) {
+        JT_REQUIRE(joist_cap_derive(&k, root, 2u + i, 20u + i, 0) == JOIST_OK);
+        JT_REQUIRE(sys(t, ABI_CAP_READ, 2u + i, 0, 0, 0) == ABI_DONE && k.th[t].regs.r[ABI_RAX] == JOIST_OK);
+        JT_CHECK((k.th[t].regs.r[ABI_RDX] & 0xffu) == type[i]);
+        id[i] = k.th[t].regs.r[ABI_R10];
+        JT_CHECK(id[i] == JOIST_IDENT(k.cs[root].slot[2u + i].obj - 1u, 0u));
+        JT_REQUIRE(sys(t, ABI_CAP_READ, 20u + i, 0, 0, 0) == ABI_DONE);
+        JT_CHECK(k.th[t].regs.r[ABI_R10] == id[i]);
+        for (unsigned j = 0; j < i; j++) {
+            JT_CHECK(id[j] != id[i]);
+        }
+    }
+    JT_REQUIRE(joist_boot_frame(&k, root, 30, 0x100, 37) == JOIST_OK);
+    JT_REQUIRE(sys(t, ABI_CAP_READ, 30, 0, 0, 0) == ABI_DONE);
+    JT_CHECK(k.th[t].regs.r[ABI_R10] == 37);
     JT_CHECK(clean());
 }
 

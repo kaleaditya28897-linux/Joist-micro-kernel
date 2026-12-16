@@ -1229,6 +1229,16 @@ int mm_clone(struct mm *m, uint32_t parent, uint32_t child)
     if (ct->nmap != 0) {
         return MM_E_STATE;
     }
+    /* The child's page tables past its first run are charged to the tree's
+     * ceiling (grow_tables), as many at most as the parent's: where its own
+     * clean cached pages fill it, they give way first, as to a page
+     * (evict_for; the owner, 2026-11-27). Before the walks below, which
+     * eviction's scan would change. */
+    const struct mm_tree *g = &m->tree[pt->tree];
+    uint64_t grow = (uint64_t)pt->ngrow * MM_TABLE_GROW;
+    if (grow != 0 && grow <= g->ceil && g->pages + g->tables > g->ceil - grow) {
+        evict_n(m, pt->tree + 1u, g->pages + g->tables - (g->ceil - grow));
+    }
     memcpy(ct->reg, pt->reg, sizeof ct->reg);
     /* The parent's writable private pages, read-only first (0011: before
      * the child can see them), in runs within one region and one span. */
@@ -2248,6 +2258,23 @@ int mm_pg_size(struct mm *m, uint32_t f, uint64_t bytes)
             uint64_t lo = r->foff >= end ? r->va : r->va + (end - r->foff);
             (void)unmap_pages(m, tk, lo, r->va + r->n - lo);
         }
+    }
+    /* A task that has ended but isn't collected yet (a fork's child or
+     * parent, say): the kernel refuses to unmap from its space, which is
+     * gone, so its records of the cache's pages are left above, and would
+     * keep the pages, to be served if the file grows again. They go here,
+     * as at a flush or an eviction. */
+    int any = 0;
+    for (uint32_t p = 0; p < m->npages; p++) {
+        const struct mm_page *g = &m->pg[p];
+        if (g->file == f + 1u && g->fpage >= end && g->refs != 0) {
+            mark[p] = 1;
+            any = 1;
+        }
+    }
+    if (any) {
+        unmap_marked(m);
+        memset(mark, 0, sizeof mark);
     }
     for (uint32_t p = 0; p < m->npages; p++) {
         const struct mm_page *g = &m->pg[p];

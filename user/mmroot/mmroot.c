@@ -17,7 +17,11 @@
  * (MMC_RQ_START, work.h), and then loads the program's image into it, gives
  * it a work page (mapped in the parent too) and a context. The parent then
  * confirms the fork (MM_REQ_CLONE_DONE); a child still pending when its
- * parent goes is destroyed with it (the orphans test). */
+ * parent goes is destroyed with it (the orphans test).
+ *
+ * With a third module, pagerd, and mmclient built with MMC_FILES (the
+ * selftest mmroot-files; Phase 7 step 6), it runs the fork of file mappings
+ * alone: MMC_FFORK over a synthetic pager's files. */
 #define TEST_NAME "mm"
 #include "../lib/testroot.h"
 #include "../lib/mmhost.h"
@@ -27,10 +31,18 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
 
 #define POOL_PAGES   HOST_POOL_PAGES
 #define TABLE_RUNS   HOST_TABLE_RUNS
+#ifdef MMC_FILES
+#define WAIT_ROUNDS  12000u /* (page-ins through the pager, on the checking kernel too) */
+#else
 #define WAIT_ROUNDS  2000u
+#endif
 #define SHORT_NS     (5u * J_MS)
 
 static unsigned nclients;
+#ifdef MMC_FILES
+#define MOD_PAGERD 2u
+#include "../lib/pagerhost.h"
+#endif
 static uint64_t last_badge; /* the last client's, from ADOPT */
 static struct j_counters base; /* the kernel's, with mm started */
 
@@ -91,6 +103,15 @@ static void go_on(struct worker *k, uint64_t mark)
 static uint64_t next_handler_ep, next_handler_badge;
 #define PASS_SLOT 14u /* the client's slot for it (not one mmclient uses) */
 
+#ifdef MMC_FILES
+/* Files for the next client: pager capabilities minted from next_pager_ep (0
+ * none) with these badges, in these slots of its own. */
+static uint64_t next_pager_ep;
+static const struct {
+    uint64_t slot, badge;
+} ff_caps[3] = {{FW_CAP_SLOT, (1u + 1u) | MM_PAGER_W}, {FW_CAP_SLOT + 1u, 0u + 1u}, {FF_BIG_SLOT, 2u + 1u}};
+#endif
+
 static struct worker client_tree(uint64_t role, int unlimited)
 {
     struct worker k;
@@ -128,6 +149,14 @@ static struct worker client_tree(uint64_t role, int unlimited)
         must(j_task_set_fault(k.task, PASS_SLOT), "task_set_fault (a client's exception handler)");
         next_handler_ep = 0;
     }
+#ifdef MMC_FILES
+    for (unsigned i = 0; next_pager_ep != 0 && i < 3u; i++) {
+        must(j_cap_mint(next_pager_ep, tmp_slot, J_R_SEND | J_R_GRANT, ff_caps[i].badge), "cap_mint (a file)");
+        must(j_cap_give(k.task, tmp_slot, ff_caps[i].slot, J_R_SEND | J_R_GRANT), "cap_give (a file)");
+        must(j_cap_delete(tmp_slot), "cap_delete (a file)");
+    }
+    next_pager_ep = 0;
+#endif
     must(j_thread_spawn(k.task, k.thread, entry, CHILD_LO), "thread_spawn (client)");
     worker_run(&k, 100, 10 * J_MS, 10 * J_MS);
     return k;
@@ -632,6 +661,96 @@ static void test_trees(void)
     j_puts("mm: trees ok\n");
 }
 
+#ifdef MMC_FILES
+/* Phase 7 step 6, item 2: a fork of file mappings, MAP_SHARED and
+ * MAP_PRIVATE, of pagerd's files (mmclient's MMC_FFORK says what the two
+ * tasks write and read). The root plays the pager's part between its marks:
+ * a flush, and a truncation, while both map the file. Then the parent goes,
+ * its second child still mapping the file, and the child goes on. */
+static void test_fork_files(void)
+{
+    tmp_slot = slot_new();
+    /* mm's counts of dirty pages lost, servers dead and write-backs refused
+     * since it started: a second run starts after the first's pager died. */
+    struct j_msg fs0 = ask(MM_REQ_FILE_STATUS, 0);
+    struct pager g = pager_new(0, 0);
+    next_pager_ep = g.ep;
+    struct worker k = client(MMC_FFORK);
+    at_mark(&k, 1, "a fork of file mappings failed");
+    expect_mm(3, ANY_FREE, "mm's records after a fork of file mappings are wrong");
+    uint64_t writes = MMC_W(g.w, PGD_N_WRITE);
+    check(pager_cmd(&g, MM_REQ_PG_FLUSH, 1, 0, FF_N, 0) == MM_OK, "a flush of a file two tasks map was refused");
+    check(MMC_W(g.w, PGD_N_WRITE) >= writes + 3u, "a flush didn't write back what parent and child wrote");
+    uint64_t ev0 = ask(MM_REQ_FILE_STATUS, 0).r[1];
+    go_on(&k, 1);
+    at_mark(&k, 3, "parent or child lost what was flushed or evicted");
+    uint64_t ev = ask(MM_REQ_FILE_STATUS, 0).r[1] - ev0;
+    check(ev > 0, "nothing was evicted with more read than the tree may hold");
+    uint64_t size = MMC_W(g.w, PGD_SIZE + 1u);
+    MMC_W(g.w, PGD_SIZE + 1u) = FF_CUT * J_PAGE;
+    check(pager_cmd(&g, MM_REQ_PG_SIZE, 1, FF_CUT * J_PAGE, 0, 0) == MM_OK, "PG_SIZE was refused");
+    MMC_W(g.w, PGD_SIZE + 1u) = size;
+    check(pager_cmd(&g, MM_REQ_PG_SIZE, 1, size, 0, 0) == MM_OK, "PG_SIZE was refused");
+    expect_mm(3, ANY_FREE, "mm's records after a truncation under parent and child are wrong");
+    go_on(&k, 3);
+    at_mark(&k, 5, "the parent failed after the truncation, or its first child's end");
+    expect_mm(3, ANY_FREE, "mm's records after a second fork of file mappings are wrong");
+    unsigned b = NRECS, a = NRECS;
+    for (unsigned i = 0; i < NRECS; i++) {
+        if (recs[i].live && !recs[i].kid) {
+            a = i;
+        } else if (recs[i].live && j_task_set_fault(recs[i].task, J_SLOT_NONE) != J_E_GONE) {
+            b = i; /* the second child (the first one's task is gone) */
+        }
+    }
+    check(a != NRECS && b != NRECS, "the root has no record of the parent or its child");
+    /* (0035) Two capabilities to one task the same identity, its child another. */
+    uint64_t ia = j_cap_ident(recs[a].task), ib = j_cap_ident(recs[b].task);
+    check(ia != 0 && ib != 0 && ia != ib && ia == j_cap_ident(k.task), "cap_read's identity of a task is wrong");
+
+    must(j_task_destroy(k.task), "task_destroy (the parent)");
+    sweep();
+    expect_mm(2, ANY_FREE, "mm didn't forget the parent, or lost its child");
+    struct work *bw = recs[b].w;
+#define FF_AT(va, p, wd) ((va) + (p) * J_PAGE + (wd) * 8u)
+    check(kid_cmd(bw, MMC_C_PEEK, FF_AT(FF_SVA, 2u, 8u), 0, 0) == FF_TAG(1, 0x22),
+          "a child lost what its parent wrote to a shared mapping");
+    check(kid_cmd(bw, MMC_C_PEEK, FF_AT(FF_PVA, 2u, 8u), 0, 0) == FF_TAG(1, 2),
+          "a child lost a private copy when its parent went");
+    check(kid_cmd(bw, MMC_C_PEEK, FF_AT(FF_SVA, 14u, 300u), 0, 0) == PGD_VAL(0u, 1u, 14u, 300u),
+          "a child can't read its file when its parent has gone");
+    (void)kid_cmd(bw, MMC_C_STORE, FF_AT(FF_SVA, 14u, 10u), FF_TAG(3, 14), 0);
+    check(kid_cmd(bw, MMC_C_SYNC, FF_SVA / J_PAGE, FF_N, 0) == MM_OK, "a child's msync failed when its parent has gone");
+    must(j_cap_mint(g.ep, tmp_slot, J_R_SEND, 2u), "cap_mint (file 1, to look)");
+    static const struct {
+        uint64_t page, word, want;
+    } at[2] = {{2, 8, FF_TAG(1, 0x22)}, {14, 10, FF_TAG(3, 14)}};
+    for (unsigned i = 0; i < 2; i++) {
+        struct j_msg m = {.r = {PGD_REQ_PEEK, at[i].page, at[i].word, 0}};
+        must(j_call(tmp_slot, &m, J_FOREVER), "call (the pager)");
+        check(m.r[0] == MM_PGR_OK && m.r[1] == at[i].want, "a child's msync didn't reach the pager");
+    }
+    must(j_cap_delete(tmp_slot), "cap_delete (file 1)");
+    (void)kid_cmd(bw, MMC_C_EXIT, 0, 0, 0);
+    for (unsigned i = 0; i < NRECS; i++) {
+        rec_free(i);
+    }
+    sweep();
+    expect_mm(1, ANY_FREE, "mm didn't forget the child"); /* the pager's task */
+    struct j_msg fs = ask(MM_REQ_FILE_STATUS, 0);
+    check(fs.r[2] == fs0.r[2] && fs.r[3] == fs0.r[3], "a dirty page was lost, or a write-back failed");
+    pager_kill(&g);
+    sweep();
+    expect_mm_soon(0, POOL_PAGES, "a page wasn't given back with every task and the pager gone", WAIT_ROUNDS, SHORT_NS);
+    expect_spaces(0, "a space is left");
+    j_puts("mm: fork of file mappings ok: ");
+    j_putu(MMC_W(g.w, PGD_N_WRITE));
+    j_puts(" pages written back, ");
+    j_putu(ev);
+    j_puts(" evicted\n");
+}
+#endif
+
 void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t nmods,
             uint64_t first_free)
 {
@@ -644,6 +763,16 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     start_mm();
     must(j_debug_counters(&base), "debug_counters");
     expect_status(0, "a fresh mm isn't empty");
+#ifdef MMC_FILES
+    if (nmods < 3) {
+        die("needs three modules: mm, mmclient, pagerd");
+    }
+    test_fork_files();
+    test_fork_files(); /* again: every index, slot and page used a second time */
+    test_basic();
+    j_puts("mm: all ok\n");
+    j_exit(0);
+#endif
     test_basic();
     test_ended(MMC_RO_WRITE, "read-only write");
     test_ended(MMC_OUTSIDE, "outside");
