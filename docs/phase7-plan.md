@@ -1829,3 +1829,216 @@ calls `_IO_enable_locks`; the Hurd's `fork` can leave a descriptor's cell
 locked in the child; `sigwaitinfo` gives only a pending signal's number;
 `hurd/fd.h` can't be included by clang outside glibc; `pthread_create` frees
 a TCB twice after `__pthread_thread_alloc` fails.
+
+### Step 7: the design of `exec` and `posix_spawn` (2026-12-19, accepted)
+
+Accepted by the owner, 2026-12-19, as written, with decision 0036, 0034's
+amendment of the same day, and `#!` scripts left to Phase 8.
+
+What step 7 builds: `execve` and its relatives, and `posix_spawn`, on
+Joist (choices 6 and 7), with `execstub`; the three things step 6 left to
+it (programs loaded into `mm`'s memory, the defaults too small for forks, a
+profile of `fork`). Static programs only: `ld.so` is step 10.
+
+**What the code said first.** Two facts decide the shape:
+
+- *A Joist message carries at most two capabilities* (`JOIST_MSG_CAPS`),
+  and `file_exec_paths`, `exec_exec_paths` and `exec_startup_get_info` each
+  carry two arrays of rights (the init ports and the descriptor table).
+  joistmig makes their stubs return an error today: "not carried yet:
+  Phases 7-8".
+- *A process on Joist is its process port* (0034): it dies when the port's
+  last sender goes. So a process can change its task, if the new one holds
+  the port before the old one ends.
+
+**1. The caller fills the new task; the servers never see its ports.**
+`execve` and `posix_spawn` work the same way: `mm` makes an empty task N,
+the caller puts the new program's capabilities straight into N (`cap_give`,
+which a task capability with CONTROL allows), and `file_exec_paths` asks
+only for N's *memory* to be built. Its two port arrays travel as numbers,
+the slots in N. For `execve`, N then takes the caller's place as the
+process's task (item 6).
+
+- *Why not in the caller's own task, as the Hurd does:* nothing on Joist
+  empties another task's capability table or memory, and a failure half
+  way would leave no program. With a new task the old program is whole
+  until one point, and any failure before it is `execve`'s error.
+- *What it gains:* `stubfs` and `execstub` hold none of the program's
+  descriptors and no control of its task.
+- *What it costs:* `_hurd_exec_paths` and the end of `__spawni` are
+  Joist's, not the Hurd's. Two tasks exist for a moment, so an `exec` in a
+  tree at its limit of tasks or pages fails (EAGAIN or ENOMEM).
+- *What it can't do:* a set-user-ID program, whose caller must not control
+  it. There is one user until Phase 8, whose exec server must then make the
+  task itself and be given the rights some other way.
+- *Alternative:* rights pulled by the server from the caller through a
+  declared range of slots, as 0032 does for bytes. It keeps the Hurd's
+  calls as they are and serves Phase 8's other port arrays too, but it is
+  two new kernel calls with their model and CBMC proofs, and each server on
+  the way would hold every descriptor. Phase 8 can still add it when its
+  servers show what they need.
+
+**2. `cspace_grow` for another task (a kernel change: a new decision,
+0036).** A task is born with 128 slots, and only the task itself can add
+more. N has no code yet, so a program with more descriptors than fit could
+not `exec`. Proposed: `cspace_grow` takes an optional task capability with
+CONTROL; the leaf is paid by that task, as if it had asked itself. CONTROL
+already allows running any code there, so it gives no new power. `_Fork`'s
+grow stub, with its first run of the child's thread and the wait for it,
+goes. Model, mutations, CBMC's proof of the operation and the ABI text, as
+for 0035.
+
+**3. `mm`: an empty child, built by somebody else.** New requests, with
+model tests and mutations first:
+
+- `TASK_NEW`: as `CLONE` with nothing copied: a child in the caller's tree,
+  pending (destroyed if its parent ends first or cancels). The reply brings
+  its task capability and a **builder**: a capability to `mm` badged for
+  this child and generation.
+- On a builder only: map a file, map anonymous memory, and `PAGE`, one
+  anonymous page whose contents come in the message's IPC buffer. Then
+  `BUILT`, with the entry and the stack pointer, after which the builder
+  does nothing more. It acts on that child's memory alone, and stops
+  working when the child is kept, cancelled or dead.
+- `CLONE_DONE` keeps or cancels the child as for a fork, and refuses to
+  keep one that isn't built. Keeping returns the entry and stack pointer.
+- For the root: a builder for an empty task it has adopted (item 8).
+
+**4. `execstub`** (`user/execstub`): `exec_exec_paths` with the file and the
+builder, two capabilities exactly. It keeps nothing between requests.
+
+- Reads the ELF header and program headers (`io_read`) into its own memory
+  and checks them by the kernel's validator's rules (`kernel`'s `elf.c`,
+  shared, taking the file's size apart from the bytes read): static, sorted,
+  no overlap, never writable and executable. Anything else is ENOEXEC: a
+  program with an interpreter until step 10, and `#!` scripts (Phase 8).
+- Text and read-only data: the file mapped MAP_PRIVATE through the pager
+  `io_map` gives, so programs share text through `mm`'s cache. Data the
+  same, writable. The page where a segment's file bytes end goes as a
+  `PAGE` with its rest zero; what follows is anonymous memory.
+- The stack: 8 MiB of anonymous memory, unmapped below; `mm` gives pages
+  as they are touched.
+- The start-up block on the stack, laid out as `glibcroot` does now
+  (arguments, environment, `struct hurd_startup_data`, the arrays in pages
+  of their own). So `hurdstartup.c` stays as it is and
+  `exec_startup_get_info` isn't served: 0034's list is amended. Arguments
+  and environment: 128 KiB at most together, else E2BIG.
+
+**5. `stubfs`'s `file_exec_paths`.** It checks a regular file with an
+execute bit (EACCES), opens it for reading for `execstub`, holds the reply,
+and lets a second thread make the call: `execstub` reads the file from
+`stubfs` itself, so the serving thread must not wait. At most 8 wait
+(EAGAIN past it), each at most 10 s. A caller that gives up cancels N, and
+the builder with it, so a late `execstub` changes nothing.
+
+joistmig learns these routines' form: several `in` arrays packed into the
+one read window, and port arrays marked as names. The generated demux is
+fuzzed as the others are.
+
+**6. `execve`** (`sysdeps/joist`, `hurdexec.c`'s copy), in order:
+
+1. The Hurd's own preparation: signals blocked, the ints, the descriptor
+   table without its FD_CLOEXEC entries.
+2. `TASK_NEW`; leaves grown; each distinct port given to N once, a
+   descriptor opened twice naming the same slot.
+3. `file_exec_paths`. Any error up to here: cancel, and return it.
+4. N's thread and scheduling context made, the context not yet bound: the
+   thread can't run.
+5. `proc_reassign` with proof of N: `procstub` makes N the process's task.
+   It keeps the pid, parent, group, session and children; forgets the
+   message port (a `kill` waits for the new one, as for a fork's child),
+   and any stop; refuses a process that has marked its exit. **This is the
+   point of no return**: past it a failure ends the process, as SIGKILL
+   does.
+6. Every other thread suspended, the signal thread too, so nothing of the
+   old program runs beside the new one; N kept; its context bound; the old
+   task destroyed by itself.
+
+If the old task is killed between 5 and 6, N is still pending, `mm`
+destroys it, and the parent sees the process end.
+
+In the new program, slots past the start-up ones are ordinary send rights,
+each with as many references as the block's arrays name it, not start-up
+names that are never deleted: closing the last descriptor must reach the
+server (a pipe's end of file). `__jn_init` gets that rule, host-tested.
+
+**7. `posix_spawn`** (`spawni.c`, patched): `TASK_NEW` in place of
+`task_create`; then `proc_child`, `proc_task2proc`, `proc_task2pid` with the
+proof, in `_Fork`'s order; the Hurd's attributes and file actions as they
+are; then item 6's steps 2-4 and the child kept and started.
+`proc_mark_exec` is served, for both: a parent's `setpgid` of a child that
+has called `exec` is EACCES (POSIX). A failure cancels N, and the zombie is
+waited for, as in `_Fork`.
+
+**8. Programs in `mm`'s memory from their start.** In images with
+`stubfs`, `glibcroot` starts the test program through `execstub` from
+`stubfs`'s archive: an empty task adopted, a builder asked for, the ports
+given. `GT_MM_IMAGE` and its stage go. The servers that must run before it
+(`mm`, `stubfs`, `procstub`, `execstub`) stay with the loader, and so do
+images without a filesystem.
+
+**9. The defaults.** `JOIST_MAX_BADGE_ACCTS` 64 to 1024 (32 bytes each: 32
+KiB of the kernel's memory, up from 2), `MM_CHILD_QUOTA` 32 to 128, `mm`'s
+own quota where it starts raised to match. The model and CBMC keep their
+small sizes. The hand-off measures what the longer table costs where it is
+scanned (minting a badge), and reports it before the new size is kept.
+
+**10. `fork`'s 7.9 ms, profiled first.** Time stamps in `_Fork`, the
+child's start, `mm`'s clone and `procstub`'s calls, in a build flag of
+forkbench's: where the time goes, on 1 CPU and 4. One suspect is the
+waiting by turns (`__joist_wait_turn` sleeps 1 ms after its first yields).
+Item 2 and a wait that sleeps for nothing may be mended here; anything
+larger comes back to the owner with the figures.
+
+**11. Tests.** Host tests: the validator on a header and a size, the
+start-up block, `__jn_init`'s inherited names, `procstub`'s table
+(`reassign`, `mark_exec`), each with mutations. On Joist a glibctest mode
+`exec`, on 1, 2 and 4 CPUs, emulated and under KVM, in `kernel check`:
+
+- `execve` of a second program from `stubfs`: arguments, environment,
+  working directory, umask, the same pid and parent, children still
+  waitable;
+- descriptors: kept with their offsets, FD_CLOEXEC ones closed, `dup`ed
+  ones closed only with the last, 200 open at once;
+- signals: the mask and the ignored kept, handlers reset, a pending one
+  delivered; a `kill` sent during an `exec`;
+- `exec` with other threads busy at `malloc`, stdio and RPCs: none is seen
+  again; 200 `exec`s in a chain, then 500 children that each `exec`, with
+  `mm`'s and the kernel's counts level after;
+- failures, each leaving the caller whole: no file, no execute bit, a
+  directory, a damaged ELF of each kind, E2BIG, `mm` out of tasks and out of
+  pages, `execstub` killed during a request;
+- the caller killed during an `exec`, before and after the point of no
+  return: the parent's `wait` ends;
+- a builder used after `BUILT`, after a cancel, and for another task:
+  refused;
+- `posix_spawn` and `posix_spawnp`: every file action, `SETSID`,
+  `SETPGROUP`, the mask and defaults, `PATH`, its errors in the parent;
+- `execvp`, `fexecve`, and `fork` then `exec`.
+
+glibc's own `posix/` tests for `exec` and `spawn`, against their figures
+before.
+
+**12. Measured:** `posix_spawn`, and `fork` then `exec`, each with `_exit`
+and `waitpid`, on Joist and on Linux in a like guest; `fork` again, after
+items 2 and 10.
+
+**Not in this step:** `#!` scripts, dynamic programs (step 10),
+set-user-ID programs, an `alarm` kept across `exec` (the timer is a thread
+of the old program, as on the Hurd), ETXTBSY.
+
+**The build, two hand-offs.** First the kernel and `mm` (items 2, 3 and 9)
+with `fork`'s profile (10) and `_Fork` on the new call. Then the rest, on
+its commit.
+
+**Decided by the owner (2026-12-19):**
+
+- item 1: the caller fills the new task, rather than a kernel call to carry
+  arrays of rights, with 0034 amended to say so and to drop
+  `exec_startup_get_info`;
+- item 2: `cspace_grow` for another task, as decision 0036;
+- `#!` scripts left to Phase 8.
+
+Ranks: Reliability (the old program whole until one point; servers that
+hold no more than they need) over Reuse (two of glibc's files copied);
+POSIX; Performance (`posix_spawn` copies nothing).
