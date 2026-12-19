@@ -184,6 +184,10 @@ int __joist_sig_reply_owed;
 /* The thread serving the signal thread's own faults (hurdfault.c): never
    stopped, as the signal thread isn't.  */
 thread_t __joist_sig_fault_thread;
+/* fork's child (Phase 7 step 6): the signal thread and the fault thread
+   made again (below, and hurdfault.c).  */
+extern void __joist_sig_fork_child (void) attribute_hidden;
+extern void __joist_sig_fault_fork_child (void) attribute_hidden;
 /* The thread whose fault the signal thread is serving, or none: it is in
    the fault's call until the signal thread answers.  */
 static thread_t fault_served;
@@ -2132,6 +2136,63 @@ extern void __mig_init (void *);
 /* Initialize the message port, _hurd_global_sigstate, and start the
    signal thread.  */
 
+/* The signal thread made, as a pthread, and its name known
+   (_hurdsig_init, and a fork's child: __joist_sig_fork_child).  */
+static void
+sig_thread_start (void)
+{
+  pthread_t thread;
+  pthread_attr_t attr;
+  void *addr;
+  size_t size;
+
+  /* When pthread is being used, we need to make the signal thread a
+     proper pthread.  Otherwise it cannot use mutex_lock et al, which
+     will be the pthread versions.  Various of the message port RPC
+     handlers need to take locks, so we need to be able to call into
+     pthread code and meet its assumptions about how our thread and
+     its stack are arranged.  Since pthread puts it there anyway,
+     we'll let the signal thread's per-thread variables be found as for
+     any normal pthread, and just leave the magic __hurd_sigthread_*
+     values all zero so they'll be ignored.  */
+
+#pragma weak __libc_pthread_create
+#pragma weak __pthread_detach
+#pragma weak __pthread_getattr_np
+#pragma weak __pthread_attr_getstack
+  /* Joist: its failure checked (the wait below would never end).  */
+  if (__libc_pthread_create (&thread, NULL, &_hurd_msgport_receive, NULL)
+      != 0)
+    __libc_fatal ("Joist: can't start the signal thread\n");
+
+  /* Record signal thread stack layout for fork() */
+  __pthread_getattr_np (thread, &attr);
+  __pthread_attr_getstack (&attr, &addr, &size);
+  __hurd_sigthread_stack_base = (uintptr_t) addr;
+  __hurd_sigthread_stack_end = __hurd_sigthread_stack_base + size;
+
+  __pthread_detach(thread);
+
+  /* Joist: the signal thread isn't one of the program's threads: its
+     making counted it in htl's __pthread_total, and it never ends, so
+     the last thread of the program to leave by pthread_exit would
+     not end the program (seen: glibc's htl/tst-basic3 and
+     tst-cleanup0 with a process port).  The Hurd's pt-sysdep.c takes
+     one off before the signal thread is made; Joist's doesn't (a
+     program with no process port has no signal thread), so it is
+     taken off here.  */
+  atomic_fetch_add_relaxed (&__pthread_total, -1);
+
+  /* XXX We need the thread port for the signal thread further on
+     in this thread (see hurdfault.c:_hurdsigfault_init).
+     Therefore we block until _hurd_msgport_thread is initialized
+     by the newly created thread.  This really shouldn't be
+     necessary; we should be able to fetch the thread port for a
+     pthread from here.  */
+  while (_hurd_msgport_thread == 0)
+    __sched_yield ();	/* Joist: Mach's swtch_pri is no call of its */
+}
+
 void
 _hurdsig_init (const int *intarray, size_t intarraysize)
 {
@@ -2245,54 +2306,7 @@ _hurdsig_init (const int *intarray, size_t intarraysize)
       assert_perror (err);
     }
   else
-    {
-      pthread_t thread;
-      pthread_attr_t attr;
-      void *addr;
-      size_t size;
-
-      /* When pthread is being used, we need to make the signal thread a
-         proper pthread.  Otherwise it cannot use mutex_lock et al, which
-         will be the pthread versions.  Various of the message port RPC
-         handlers need to take locks, so we need to be able to call into
-         pthread code and meet its assumptions about how our thread and
-         its stack are arranged.  Since pthread puts it there anyway,
-         we'll let the signal thread's per-thread variables be found as for
-         any normal pthread, and just leave the magic __hurd_sigthread_*
-         values all zero so they'll be ignored.  */
-
-#pragma weak __pthread_detach
-#pragma weak __pthread_getattr_np
-#pragma weak __pthread_attr_getstack
-      __libc_pthread_create (&thread, NULL, &_hurd_msgport_receive, NULL);
-
-      /* Record signal thread stack layout for fork() */
-      __pthread_getattr_np (thread, &attr);
-      __pthread_attr_getstack (&attr, &addr, &size);
-      __hurd_sigthread_stack_base = (uintptr_t) addr;
-      __hurd_sigthread_stack_end = __hurd_sigthread_stack_base + size;
-
-      __pthread_detach(thread);
-
-      /* Joist: the signal thread isn't one of the program's threads: its
-	 making counted it in htl's __pthread_total, and it never ends, so
-	 the last thread of the program to leave by pthread_exit would
-	 not end the program (seen: glibc's htl/tst-basic3 and
-	 tst-cleanup0 with a process port).  The Hurd's pt-sysdep.c takes
-	 one off before the signal thread is made; Joist's doesn't (a
-	 program with no process port has no signal thread), so it is
-	 taken off here.  */
-      atomic_fetch_add_relaxed (&__pthread_total, -1);
-
-      /* XXX We need the thread port for the signal thread further on
-         in this thread (see hurdfault.c:_hurdsigfault_init).
-         Therefore we block until _hurd_msgport_thread is initialized
-         by the newly created thread.  This really shouldn't be
-         necessary; we should be able to fetch the thread port for a
-         pthread from here.  */
-      while (_hurd_msgport_thread == 0)
-	__sched_yield ();	/* Joist: Mach's swtch_pri is no call of its */
-    }
+    sig_thread_start ();
 
   /* Receive exceptions on the signal port.  Joist: the fault port is the
      task's exception handler (0027): every fault mm passes on, and every
@@ -2309,7 +2323,48 @@ _hurdsig_init (const int *intarray, size_t intarraysize)
      so that signal handling is all set up to handle the abort.  */
   assert ((ss->pending &~ ss->blocked) == 0);
 }
-				/* XXXX */
+/* fork's child (Phase 7 step 6, the design's item 4; _Fork.c), its one
+   thread: the parent's signal thread isn't in it.  Its ports are, as new
+   receive rights under the same names (the names table's rewrite: the
+   message port, the set, the fault and poll ports), so only the thread
+   is made again, and the task's fault handler named (a new task has
+   none); then the fault thread (hurdfault.c).  Nothing if the parent had
+   no signal thread (no process port).  */
+void
+__joist_sig_fork_child (void)
+{
+  if (_hurd_msgport == MACH_PORT_NULL || _hurd_msgport_thread == 0)
+    return;
+  _hurd_msgport_thread = 0;
+  sig_thread_start ();
+  if (__joist_sys (JOIST_SYS_TASK_SET_FAULT, JOIST_SLOT_TASK,
+		   __joist_sig_fault_port, 0, 0, NULL) != JOIST_OK)
+    __libc_fatal ("Joist: can't set the task's fault handler\n");
+  __joist_sig_fault_fork_child ();
+  /* Neither is a receiver of the process's signals, as in the parent.
+     htl marks every thread made after the first two (its
+     __pthread_sigstate_init: the main thread, then the signal thread,
+     are left alone), and in the child its count of them is the
+     parent's: so both were marked, and a signal sent to the process
+     could be given to the signal thread, which then stops itself to
+     deliver it (seen: kill of itself in a fork's child never
+     returned).  Before the message port is given to procstub (the
+     caller, next), so no signal comes in between.  */
+  thread_t mine[2] = { _hurd_msgport_thread, __joist_sig_fault_thread };
+  for (int i = 0; i < 2; i++)
+    if (mine[i] != MACH_PORT_NULL)
+      {
+	/* The state's own lock alone: _hurd_sigstate_lock takes the
+	   global state's too for a receiver, and _hurd_sigstate_unlock
+	   would then leave it held (it asks again, after the change).  */
+	struct hurd_sigstate *s = _hurd_thread_sigstate (mine[i]);
+	__spin_lock (&s->lock);
+	s->actions[0].sa_handler = SIG_DFL;
+	__spin_unlock (&s->lock);
+      }
+}
+
+				/* XXXX */
 /* Reauthenticate with the proc server.  */
 
 static void

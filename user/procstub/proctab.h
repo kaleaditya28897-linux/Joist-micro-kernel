@@ -21,7 +21,15 @@
  * given by procstub.c so that this file needs no header of glibc's). */
 struct pt_errors {
     int esrch, einval, eperm, enomem;
+    int echild, eagain, ebusy; /* Phase 7 step 6: wait, proc_child */
 };
+
+/* proc_wait's options (the Hurd's <bits/waitflags.h>): those it takes. */
+#define PT_WNOHANG 1
+#define PT_WUNTRACED 2
+
+/* SIGCHLD's si_code (glibc's <bits/siginfo-consts.h>). */
+enum { PT_CLD_EXITED = 1, PT_CLD_KILLED, PT_CLD_DUMPED, PT_CLD_TRAPPED, PT_CLD_STOPPED, PT_CLD_CONTINUED };
 
 struct pt_proc {
     int used;
@@ -32,6 +40,17 @@ struct pt_proc {
     int owned;
     uint32_t owner;
     uint64_t argv, envp;
+    /* Phase 7 step 6 (fork, wait, SIGCHLD): */
+    uint64_t task;    /* its task's identity (0035), for a fork's child: 0 none known */
+    int zombie;       /* its task gone (its port's last sender), its parent yet to wait */
+    int given;        /* its port handed out (proc_task2proc), or made at start */
+    int fresh;        /* a fork's child that has set no message port yet */
+    int reported;     /* its stop told to a wait already */
+    int nostopchild;  /* proc_mod_stopchild (0): no SIGCHLD for a child's stop */
+    int notice;       /* a SIGCHLD to send it (one pending at most: signals don't queue) */
+    int32_t n_pid;    /* the notice's child, its si_code and si_status */
+    int n_code, n_status;
+    int newids;       /* a msg_proc_newids to send it: its parent, group or group's orphaned state changed */
 };
 
 struct pt_table {
@@ -43,10 +62,12 @@ struct pt_table {
 void pt_init(struct pt_table *t, struct pt_errors e);
 /* A new process, the child of the record PARENT (-1: the first, whose
  * parent is pid 1, nobody): its index, or -1 (the table is full, or there
- * is no such parent, or no pid is left). Pids go up from PT_FIRST_PID and
- * are never used again. */
+ * is no such parent, or it is a zombie, or no pid is left). Pids go up
+ * from PT_FIRST_PID and are never used again. */
 int pt_new(struct pt_table *t, int parent);
-/* The record I leaves the table (its port has no sender left). */
+/* The record I, just made, leaves the table again (procstub.c's undo of a
+ * process it could make no port for: it has no child). A process whose
+ * port lost its last sender is pt_died's. */
 void pt_remove(struct pt_table *t, int i);
 /* The index of the process PID, or -1. */
 int pt_by_pid(const struct pt_table *t, int32_t pid);
@@ -72,6 +93,66 @@ int pt_mark_cont(struct pt_table *t, int i);
 int pt_mark_exit(struct pt_table *t, int i, int status, int sigcode);
 /* The session of I, for its port: its number. */
 int pt_session(const struct pt_table *t, int i, int32_t *sid);
+
+/* ---- Phase 7 step 6: fork, wait, SIGCHLD (the design's item 5) ---- */
+
+/* proc_child: a record for a fork's child, the caller I's, its task's
+ * identity TASK; the child's pid new, its group and session I's. Its
+ * index in *Q. EINVAL (no caller, or no identity), EBUSY (a live process
+ * has that task), EAGAIN (the table is full, or no pid is left: fork's
+ * error, POSIX's for a limit on processes). */
+int pt_child(struct pt_table *t, int i, uint64_t task, int *q);
+/* proc_task2proc: the live process whose task is TASK (*Q), its port then
+ * handed out (given). ESRCH: no process's (or a zombie's). EPERM: another
+ * process's, but for I's own child whose port wasn't handed out yet. */
+int pt_task2proc(struct pt_table *t, int i, uint64_t task, int *q);
+/* proc_pid2task: the record of PID (*Q), or -1 for a zombie (its task is
+ * gone: a null port, as the Hurd's proc gives). ESRCH: none, or no task
+ * known (the first processes', made at start). */
+int pt_pid2task(const struct pt_table *t, int i, int32_t pid, int *q);
+/* proc_setmsgport: I has a message port now (fresh no more). */
+int pt_set_msgport(struct pt_table *t, int i);
+/* proc_mod_stopchild: DOIT 0, no SIGCHLD to I when a child stops. */
+int pt_mod_stopchild(struct pt_table *t, int i, int doit);
+
+/* I's port lost its last sender: its task is gone. Its exit is "killed by
+ * SIGKILL" if it marked none. Its children go to pid 1 (nobody): its
+ * zombies with them, reaped at once; and a child whose port was never
+ * handed out (its fork never finished) is gone too. It becomes a zombie
+ * for its parent to wait for, its parent's notice set; or, its parent
+ * pid 1, leaves the table. Each record that left (I among them, or not)
+ * is written in GONE (room for PROCSTUB_PROCS), their count in *NGONE: its
+ * ports are procstub.c's to let go. */
+void pt_died(struct pt_table *t, int i, int *gone, uint32_t *ngone);
+
+/* What a proc_wait of I for PID with OPTIONS finds:
+ *   0: a child Q (*Q) to report, its pid, status and sigcode in *PID_OUT,
+ *      *STATUS, *SIGCODE: a zombie (it leaves the table: *Q is no record
+ *      after) or a stop not reported before (WUNTRACED; reported now);
+ *   PT_WAIT_LATER: children match, none to report: the caller waits;
+ *   eagain: the same with WNOHANG (glibc's wait4 makes it 0);
+ *   echild: no child matches; einval: bad options, or no caller.
+ * PID: > 0 that child, -1 any, 0 any of I's group, < -1 any of group -PID.*/
+#define PT_WAIT_LATER (-1)
+int pt_wait(struct pt_table *t, int i, int32_t pid, int options, int *q, int32_t *pid_out, int *status, int *sigcode);
+
+/* The next parent with a SIGCHLD to send (from FROM on, round): its index,
+ * the notice taken (cleared), the child's pid, si_code and si_status in
+ * *PID, *CODE, *STATUS; or -1. */
+int pt_notice(struct pt_table *t, uint32_t from, int32_t *pid, int *code, int *status);
+
+/* proc_setpgrp of I: process PID (0: I; else a child of I's) into group
+ * PGID (0: its pid), the Hurd's rules (proc/pgrp.c): esrch if PID is
+ * neither I nor a child of I's that lives; eperm if it leads its session,
+ * is in another session than I, or PGID is neither its pid nor a group
+ * of I's session; einval if PGID < 0. Its newids is set, and every
+ * other's whose parent, group or group's orphaned state changed. */
+int pt_setpgrp(struct pt_table *t, int i, int32_t pid, int32_t pgid);
+
+/* The next process with a msg_proc_newids to have (from FROM on, round):
+ * its index, the mark taken (cleared), its parent's pid, its group and
+ * whether that is orphaned (1) in *PPID, *PGRP, *ORPHANED; or -1. */
+int pt_newids(struct pt_table *t, uint32_t from, int32_t *ppid, int32_t *pgrp, int *orphaned);
 
 /* The table's invariants (the tests call it after every operation): 1. */
 int pt_check(const struct pt_table *t);

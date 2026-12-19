@@ -24,6 +24,7 @@
 #include <thread_state.h>
 #include <pt-internal.h>
 #include <tls.h>
+#include <libioP.h>
 #include "joist-ports.h"
 #include "joist-stack.h"
 
@@ -124,6 +125,14 @@ __pthread_setup (struct __pthread *thread,
        Leave the unused one registered so that it doesn't leak.  */
     return 0;
 
+  /* Joist: stdio's locks on from the second thread, as nptl's
+     pthread_create has them (_IO_enable_locks, before the new thread
+     runs).  htl never calls it, so on the Hurd the threads of a program
+     use one FILE without its lock (vfprintf and the rest skip it while
+     _IO_need_lock is false): the fork test's three threads, fprintf and
+     rewind on one FILE, met glibc's assertion in
+     __printf_buffer_flush_to_file on 2 CPUs (Phase 7 step 6).  */
+  _IO_enable_locks ();
 
   /* Joist: no critical section, no mark and no RPC yet (Phase 7 step 3:
      the record starts so whatever the TCB's memory held).  */

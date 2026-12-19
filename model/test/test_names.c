@@ -90,7 +90,7 @@ int __joist_names_read(uint32_t slot, uint32_t *type, uint32_t *rights, uint64_t
     *type = c.type;
     *rights = c.rights;
     *badge = c.badge;
-    *ident = c.type == JOIST_OBJ_ENDPOINT ? joist_cap_ident(&k, &c) : 0u;
+    *ident = c.type != JOIST_OBJ_FRAME ? joist_cap_ident(&k, &c) : 0u;
     return 0;
 }
 
@@ -135,6 +135,8 @@ static int names_agree(const struct jn_table *t, joist_cspace cs, uint32_t fixed
         }
         int has = r == JOIST_OK;
         switch (e->kind) {
+        case JN_FIXED:
+            break; /* pinned (__jn_pinned): libc's own, whatever it holds */
         case JN_FREE:
         case JN_DEAD:
         case JN_LANDING:
@@ -144,7 +146,10 @@ static int names_agree(const struct jn_table *t, joist_cspace cs, uint32_t fixed
             }
             break;
         case JN_SEND:
-            if (!has || !(c.rights & JOIST_R_SEND) || e->refs == 0) {
+            /* (Or a task's capability with GRANT alone: proof of a task,
+             * as procstub's proc_pid2task gives, Phase 7 step 6.) */
+            if (!has || e->refs == 0 ||
+                !((c.rights & JOIST_R_SEND) || (c.type == JOIST_OBJ_TASK && c.rights == JOIST_R_GRANT))) {
                 return (int)__LINE__;
             }
             /* Its key is what the kernel says of its capability. */
@@ -1493,4 +1498,597 @@ JT_TEST(names_property)
             "arrived under a name the task had, %u without GRANT under a name of their own\n",
             done, refused, shared, merged, alone);
     JT_CHECK(done > 1000u && refused > 1000u && shared > 0u && merged > 100u && alone > 50u);
+}
+
+/* ---- fork (Phase 7 step 6, the design's items 4 and 7: "fork's
+ * name-table copy") ----
+ *
+ * B is the parent: its own ports (port sets, receive rights in a set and
+ * alone, minted or not, with send references or none), send rights to A's
+ * ports (with GRANT, and without: a send-once right's), send rights to its
+ * own ports that are names of their own (a spare past the maximum
+ * references; a port whose receive right left its set), dead names, reply
+ * names, pinned names holding objects of B's (its threads'), landing slots
+ * (one with a capability not yet taken), start-up's fixed names (its own
+ * task, A's port). B forks as _Fork does: C made (its task capability in a
+ * pinned name), the table as it is then is C's (the clone), C's leaves
+ * grown by C, __jn_fork_plan's names copied run by run with
+ * cap_copy_batch, C's own task given at name 1, and a context-like object
+ * of C's given at a pinned name (KEEP); then C rewrites its table. Checked
+ * against what Mach's fork gives (fork_agree): every name means in C what
+ * it meant in B, about C's own ports; nothing in C's space is B's per-thread
+ * objects or B's receive rights; C's table agrees with its space and its
+ * index with its names; and C's table then works (a port made, sent, its
+ * no-senders). */
+
+static struct jn_table TC;
+static joist_cspace C;
+enum { FK_FIXED = 4 }; /* B's start-up names: 1 its task, 2 A's port, 3 none */
+
+/* The world: A with B (A's task capability in A_TASK_B), B's names 1 and 2
+ * fixed as start-up gives them. */
+/* The model's small sizes (the Makefile's SAN_small: 32 objects, 4
+ * no-senders accounts, 2 leaves) can't hold the parents these tests make
+ * (a port of A's, B's sets, receive rights and their send capabilities,
+ * C's task): there the kernel refuses some of the tests' own steps
+ * (JOIST_E_NOMEM), and C's rewrite may be refused too. Each such refusal
+ * is counted, never passed over unseen: a rewrite refused must have
+ * failed on the kernel's E_NOMEM (__jn_fork_lost's code), and a
+ * rewrite that succeeded must agree, name by name, as with the full
+ * sizes. With the full sizes nothing is refused. */
+#define FK_SMALL (JOIST_MAX_OBJECTS < 256u || JOIST_MAX_BADGE_ACCTS < 64u)
+static int fk_child_r = -1;  /* __jn_fork_child's result in fork_b; -1 before it */
+static unsigned fk_short_use; /* C's use refused (FK_SMALL) */
+
+/* Under FK_SMALL, a fork_b that failed: 1 if for want of the kernel's
+ * room (a step before the rewrite, or the rewrite on E_NOMEM). */
+static int fk_refused_short(void)
+{
+    if (!FK_SMALL) {
+        return 0;
+    }
+    return fk_child_r == -1 || (fk_child_r != JN_OK && (__jn_fork_lost >> 32 & 0xffffu) == JOIST_E_NOMEM);
+}
+
+static void setup_fork(void)
+{
+    setup();
+    uint32_t set, slot;
+    int temp;
+    cur = A;
+    JT_REQUIRE(joist_cap_give(&k, A, A_TASK_B, A_TASK_B, 1, JOIST_R_ALL) == JOIST_OK);
+    JT_REQUIRE(__jn_allocate(&TA, JN_RIGHT_PORT_SET, &set) == JN_OK);
+    uint32_t p = port_in(set, 0x4400u);
+    JT_REQUIRE(__jn_send_prepare(&TA, p, JN_MAKE_SEND, &slot, &temp) == JN_OK);
+    JT_REQUIRE(joist_cap_give(&k, A, A_TASK_B, slot, 2, JOIST_R_SEND | JOIST_R_GRANT) == JOIST_OK);
+    __jn_send_done(&TA, p, JN_MAKE_SEND, slot, temp, 1);
+    cur = B;
+    __jn_init(&TB, FK_FIXED);
+    cur = A;
+}
+
+/* B forks into C (above). KEEPN 1: a notification of C's put at a name B
+ * pinned before the clone, kept (as _Fork's thread and context). The
+ * child's task capability's name in B in *CT. 0, or the line. */
+static uint32_t fk_keep;
+static int fork_b(int keepn, uint32_t *ct)
+{
+    fk_child_r = -1;
+    cur = B;
+    uint32_t t, kn = 0;
+    if (__jn_pinned(&TB, &t) != JN_OK || (keepn && __jn_pinned(&TB, &kn) != JN_OK)) {
+        return (int)__LINE__;
+    }
+    if (joist_task_create(&k, B, 60, t) != JOIST_OK) {
+        return (int)__LINE__;
+    }
+    C = k.obj[k.cs[B].slot[t].obj - 1u].target - 1u;
+    *ct = t;
+    fk_keep = kn;
+    uint64_t copy[JN_FORK_COPY_WORDS];
+    __jn_fork_plan(&TB, copy);
+    TC = TB; /* the clone: C's memory is B's as it is now */
+    copy[0] &= ~(1ull << 1); /* B's own task: C's goes there */
+    cur = C;
+    for (uint32_t leaf = 1; leaf < JN_LEAVES; leaf++) {
+        if ((TB.leaves >> leaf & 1) && joist_cspace_grow(&k, C, leaf) != JOIST_OK) {
+            return (int)__LINE__;
+        }
+    }
+    cur = B;
+    for (uint32_t n = 0; n < JN_NAMES;) {
+        if (!(copy[n / 64u] >> (n % 64u) & 1)) {
+            n++;
+            continue;
+        }
+        uint32_t first = n;
+        while (n < JN_NAMES && n - first < JOIST_COPY_BATCH && (copy[n / 64u] >> (n % 64u) & 1)) {
+            n++;
+        }
+        uint32_t done, skipped;
+        if (joist_cap_copy_batch(&k, B, t, first, n - first, JOIST_R_ALL, 0, &done, &skipped) != JOIST_OK ||
+            done != n - first) {
+            return (int)__LINE__;
+        }
+    }
+    /* The copy itself gives C nothing of B's receive rights' (their send
+     * capabilities, or send rights to B's own ports). */
+    for (uint32_t n = 1; n < JN_NAMES; n++) {
+        struct joist_cap c;
+        if (joist_cap_read(&k, C, n, &c) != JOIST_OK || c.type != JOIST_OBJ_ENDPOINT) {
+            continue;
+        }
+        for (uint32_t m = 1; m < JN_NAMES; m++) {
+            if ((TB.e[m].kind == JN_PORTSET || TB.e[m].kind == JN_HIDDEN) && TB.e[m].ident == joist_cap_ident(&k, &c)) {
+                return (int)__LINE__;
+            }
+        }
+    }
+    if (joist_cap_give(&k, B, t, t, 1, JOIST_R_ALL) != JOIST_OK) {
+        return (int)__LINE__;
+    }
+    if (keepn) {
+        /* C's own object, made by B and given (as _Fork gives the child's
+         * thread and its context), at the pinned name. */
+        uint32_t o;
+        if (__jn_pinned(&TB, &o) != JN_OK || joist_obj_create(&k, B, JOIST_OBJ_NOTIFICATION, o) != JOIST_OK ||
+            joist_cap_give(&k, B, t, o, kn, JOIST_R_ALL) != JOIST_OK) {
+            return (int)__LINE__;
+        }
+        (void)joist_cap_delete(&k, B, o);
+        __jn_unpin(&TB, o);
+    }
+    cur = C;
+    __jn_fork_lost = 0;
+    int r = __jn_fork_child(&TC, &kn, keepn ? 1u : 0u);
+    fk_child_r = r;
+    cur = B;
+    return r == JN_OK ? 0 : (int)__LINE__;
+}
+
+/* Identity of what C's slot n holds (0: empty or a frame). */
+static uint64_t cap_ident_c(joist_cspace cs, uint32_t n, struct joist_cap *c)
+{
+    if (joist_cap_read(&k, cs, n, c) != JOIST_OK || c->type == JOIST_OBJ_FRAME) {
+        return 0;
+    }
+    return joist_cap_ident(&k, c);
+}
+
+/* B's endpoint (port set or receive right's own) the send right or
+ * receive right N of B's names is on, or 0 (another task's port). */
+static uint32_t b_endpoint_of(uint32_t n)
+{
+    const struct jn_entry *e = &TB.e[n];
+    if (e->kind == JN_RECEIVE) {
+        return e->set != 0 ? e->set : e->ep;
+    }
+    if (e->kind != JN_SEND || e->ident == 0) {
+        return 0;
+    }
+    for (uint32_t m = 1; m < JN_NAMES; m++) {
+        if ((TB.e[m].kind == JN_PORTSET || TB.e[m].kind == JN_HIDDEN) && TB.e[m].ident == e->ident) {
+            return m;
+        }
+    }
+    return 0;
+}
+
+/* C after its start against B at the clone (SNAP: B's table then; B's
+ * space unchanged since, but for the child's task capability and the
+ * object given). 0, or the line. */
+static struct jn_table fk_snap;
+static int fork_agree(uint32_t ct)
+{
+    int a = names_agree(&TC, C, TC.fixed), ia = index_agree(&TC), fa = fixed_agree(&TC, C);
+    if (a || ia || fa) {
+        fprintf(stderr, "  child's names disagree: line %d; its index: line %d; its fixed names: line %d\n", a, ia,
+                fa);
+        return (int)__LINE__;
+    }
+    /* B's per-thread objects (its pinned names') and B's endpoints. */
+    static uint64_t bad[JN_NAMES];
+    uint32_t nbad = 0;
+    for (uint32_t n = 1; n < JN_NAMES; n++) {
+        const struct jn_entry *e = &fk_snap.e[n];
+        struct joist_cap c;
+        if ((e->kind == JN_FIXED && n >= fk_snap.fixed) || e->kind == JN_PORTSET || e->kind == JN_HIDDEN) {
+            uint64_t id = cap_ident_c(B, n, &c);
+            if (id != 0 && n != ct) {
+                bad[nbad++] = id;
+            }
+        }
+    }
+    for (uint32_t n = 1; n < JN_NAMES; n++) {
+        struct joist_cap c;
+        uint64_t id = cap_ident_c(C, n, &c);
+        for (uint32_t i = 0; id != 0 && i < nbad; i++) {
+            if (bad[i] == id) {
+                fprintf(stderr, "  child's name %u holds one of the parent's objects\n", n);
+                return (int)__LINE__;
+            }
+        }
+    }
+    /* Name by name, what Mach's fork leaves. */
+    for (uint32_t n = 1; n < JN_NAMES; n++) {
+        const struct jn_entry *p = &fk_snap.e[n], *e = &TC.e[n];
+        struct joist_cap pc, cc;
+        int ph = joist_cap_read(&k, B, n, &pc) == JOIST_OK, ch = joist_cap_read(&k, C, n, &cc) == JOIST_OK;
+        switch (p->kind) {
+        case JN_FREE:
+        case JN_LANDING:
+            if (e->kind != JN_FREE) {
+                return (int)__LINE__;
+            }
+            break;
+        case JN_DEAD:
+        case JN_REPLY:
+            if (e->kind != p->kind || e->refs != p->refs) {
+                return (int)__LINE__;
+            }
+            break;
+        case JN_FIXED:
+            if (n >= fk_snap.fixed) {
+                if (n == fk_keep && fk_keep != 0 ? e->kind != JN_FIXED || !ch : e->kind != JN_FREE) {
+                    return (int)__LINE__;
+                }
+            } else if (e->kind != JN_FIXED || (n == 1 ? !ch || cc.type != JOIST_OBJ_TASK ||
+                                                            joist_cap_ident(&k, &cc) != cap_ident_c(B, ct, &pc)
+                                                      : ph != ch || (ph && joist_cap_ident(&k, &cc) !=
+                                                                               joist_cap_ident(&k, &pc)))) {
+                return (int)__LINE__;
+            }
+            break;
+        case JN_PORTSET:
+        case JN_HIDDEN:
+            /* An endpoint of C's own, at the same name. */
+            if (e->kind != p->kind || !ch || cc.type != JOIST_OBJ_ENDPOINT || !(cc.rights & JOIST_R_RECV) ||
+                e->ident == p->ident) {
+                return (int)__LINE__;
+            }
+            break;
+        case JN_RECEIVE:
+            if (e->kind != JN_RECEIVE || e->badge != p->badge || e->minted != p->minted || e->refs != p->refs ||
+                e->set != p->set || e->ep != p->ep) {
+                return (int)__LINE__;
+            }
+            /* Its send capability: on C's endpoint of that name, its badge. */
+            if (p->minted && p->refs > 0 && (p->set != 0 || p->ep != 0) &&
+                (!ch || cc.badge != p->badge || joist_cap_ident(&k, &cc) != TC.e[p->set != 0 ? p->set : p->ep].ident)) {
+                return (int)__LINE__;
+            }
+            break;
+        case JN_SEND: {
+            uint32_t ep = b_endpoint_of(n);
+            if (ep != 0) {
+                /* To B's own port: C's port of that name. */
+                if (e->kind != JN_SEND || e->refs != p->refs || !ch || cc.badge != p->badge ||
+                    joist_cap_ident(&k, &cc) != TC.e[ep].ident || TC.e[ep].kind != fk_snap.e[ep].kind) {
+                    return (int)__LINE__;
+                }
+            } else if (ph && (pc.rights & JOIST_R_GRANT)) {
+                /* Another task's port: the same capability. */
+                if (e->kind != JN_SEND || e->refs != p->refs || !ch || cc.badge != pc.badge ||
+                    joist_cap_ident(&k, &cc) != joist_cap_ident(&k, &pc) || cc.rights != pc.rights) {
+                    return (int)__LINE__;
+                }
+            } else if (e->kind != JN_FREE || ch) {
+                return (int)__LINE__; /* without GRANT: not inherited, as a send-once right */
+            }
+            break;
+        }
+        default:
+            return (int)__LINE__;
+        }
+    }
+    /* And C's table works: a port made in a set the parent had, sent to
+     * itself, found by its key. */
+    cur = C;
+    uint32_t set = 0, port = 0, slot = 0, type = 0;
+    int temp = 0;
+    for (uint32_t n = 1; n < JN_NAMES && set == 0; n++) {
+        set = TC.e[n].kind == JN_PORTSET ? n : 0;
+    }
+    int ok = __jn_allocate(&TC, JN_RIGHT_RECEIVE, &port) == JN_OK &&
+             (set == 0 || __jn_move_member(&TC, port, set) == JN_OK) &&
+             __jn_insert_right(&TC, port, port, JN_MAKE_SEND) == JN_OK &&
+             __jn_send_prepare(&TC, port, JN_COPY_SEND, &slot, &temp) == JN_OK;
+    if (slot != 0) {
+        __jn_send_done(&TC, port, JN_COPY_SEND, slot, temp, 0);
+    }
+    ok = ok && __jn_type(&TC, port, &type) == JN_OK && type == (JN_TYPE_SEND | JN_TYPE_RECEIVE) &&
+         __jn_key_name(&TC, TC.e[port].ident, TC.e[port].badge) == port && __jn_destroy(&TC, port) == JN_OK;
+    cur = B;
+    if (!ok && FK_SMALL) {
+        /* (The kernel's room: a mint, an endpoint. What was refused must
+         * have been put back: the agreement below still holds.) */
+        fk_short_use++;
+    } else if (!ok) {
+        return (int)__LINE__;
+    }
+    a = names_agree(&TC, C, TC.fixed);
+    ia = index_agree(&TC);
+    return a || ia ? (int)__LINE__ : 0;
+}
+
+/* One of each: the design's item 7's directed case. (Not with the small
+ * sizes, whose 32 objects and 4 no-senders accounts can't hold its parent:
+ * names_fork_property's refusals are counted there instead.) */
+JT_TEST(names_fork_child)
+{
+    if (FK_SMALL) {
+        fprintf(stderr, "  names_fork_child: not run with the small sizes (its parent needs more objects)\n");
+        return;
+    }
+    setup_fork();
+    uint32_t set, set2, refs, ct, lone, lone2, inset, unminted, orphan, dead, reply, pin, land, slot;
+    int temp;
+    cur = B;
+    /* B's ports: a set with a minted port (two send references) and one
+     * not minted; a port alone, minted, one alone not; one minted with no
+     * send right. */
+    JT_REQUIRE(__jn_allocate(&TB, JN_RIGHT_PORT_SET, &set) == JN_OK);
+    JT_REQUIRE(__jn_allocate(&TB, JN_RIGHT_PORT_SET, &set2) == JN_OK);
+    JT_REQUIRE(__jn_allocate(&TB, JN_RIGHT_RECEIVE, &inset) == JN_OK);
+    JT_REQUIRE(__jn_move_member(&TB, inset, set) == JN_OK && __jn_set_payload(&TB, inset, 0x7000u) == JN_OK);
+    JT_REQUIRE(__jn_insert_right(&TB, inset, inset, JN_MAKE_SEND) == JN_OK);
+    JT_REQUIRE(__jn_mod_refs(&TB, inset, JN_RIGHT_SEND, 1) == JN_OK);
+    JT_REQUIRE(__jn_allocate(&TB, JN_RIGHT_RECEIVE, &unminted) == JN_OK);
+    JT_REQUIRE(__jn_move_member(&TB, unminted, set) == JN_OK);
+    JT_REQUIRE(__jn_allocate(&TB, JN_RIGHT_RECEIVE, &lone) == JN_OK);
+    JT_REQUIRE(__jn_insert_right(&TB, lone, lone, JN_MAKE_SEND) == JN_OK);
+    JT_REQUIRE(__jn_allocate(&TB, JN_RIGHT_RECEIVE, &lone2) == JN_OK);
+    uint32_t nosend;
+    JT_REQUIRE(__jn_allocate(&TB, JN_RIGHT_RECEIVE, &nosend) == JN_OK);
+    JT_REQUIRE(__jn_insert_right(&TB, nosend, nosend, JN_MAKE_SEND) == JN_OK && __jn_deallocate(&TB, nosend) == JN_OK);
+    /* A send right to its own port under a name of its own: the port's
+     * references at their maximum, one more arriving (a spare). */
+    JT_REQUIRE(__jn_mod_refs(&TB, lone, JN_RIGHT_SEND, (int)JN_MAX_REFS - 1) == JN_OK);
+    uint32_t l2;
+    JT_REQUIRE(__jn_landing(&TB, &l2) == JN_OK);
+    JT_REQUIRE(joist_cap_mint(&k, B, TB.e[lone].ep, l2, JOIST_R_SEND | JOIST_R_GRANT, TB.e[lone].badge) == JOIST_OK);
+    uint32_t spare = __jn_arrived(&TB, l2);
+    JT_CHECK(spare == l2 && TB.e[spare].kind == JN_SEND && TB.e[spare].ident == TB.e[lone].ident);
+    /* And one to a port whose receive right left its set (the set's
+     * identity, a badge no receive right has). */
+    JT_REQUIRE(__jn_allocate(&TB, JN_RIGHT_RECEIVE, &orphan) == JN_OK);
+    JT_REQUIRE(__jn_move_member(&TB, orphan, set2) == JN_OK);
+    JT_REQUIRE(__jn_insert_right(&TB, orphan, orphan, JN_MAKE_SEND) == JN_OK);
+    uint64_t ob = TB.e[orphan].badge;
+    JT_REQUIRE(__jn_landing(&TB, &l2) == JN_OK);
+    JT_REQUIRE(joist_cap_mint(&k, B, set2, l2, JOIST_R_SEND | JOIST_R_GRANT, ob) == JOIST_OK);
+    JT_REQUIRE(__jn_arrived(&TB, l2) == orphan);
+    JT_REQUIRE(__jn_mod_refs(&TB, orphan, JN_RIGHT_SEND, 1) == JN_OK);
+    JT_REQUIRE(__jn_insert_right(&TB, orphan, orphan, JN_COPY_SEND) == JN_OK);
+    JT_REQUIRE(__jn_get_refs(&TB, orphan, JN_RIGHT_SEND, &refs) == JN_OK && refs == 4);
+    /* (The receive right destroyed: its name a dead name of 4 references;
+     * a send right made from the set with its badge now has a name of its
+     * own.) */
+    JT_REQUIRE(__jn_mod_refs(&TB, orphan, JN_RIGHT_RECEIVE, -1) == JN_OK);
+    JT_REQUIRE(__jn_landing(&TB, &l2) == JN_OK);
+    JT_REQUIRE(joist_cap_mint(&k, B, set2, l2, JOIST_R_SEND | JOIST_R_GRANT, ob) == JOIST_OK);
+    uint32_t viaset = __jn_arrived(&TB, l2);
+    JT_CHECK(viaset == l2 && TB.e[viaset].ident == TB.e[set2].ident);
+    /* A's ports: with GRANT (twice: one name), without (a name of its own). */
+    cur = A;
+    uint32_t aset;
+    JT_REQUIRE(__jn_allocate(&TA, JN_RIGHT_PORT_SET, &aset) == JN_OK);
+    uint32_t ap = port_in(aset, 0x8800u);
+    uint32_t fa = send_port_to_b(ap, JN_MAKE_SEND, JOIST_R_SEND | JOIST_R_GRANT);
+    JT_CHECK(send_port_to_b(ap, JN_MAKE_SEND, JOIST_R_SEND | JOIST_R_GRANT) == fa);
+    uint32_t once = send_port_to_b(ap, JN_MAKE_SEND_ONCE, JOIST_R_SEND);
+    JT_CHECK(fa != 0 && once != 0 && once != fa);
+    cur = B;
+    /* A dead name, a reply name, a pinned name with B's notification (a
+     * thread's), a landing slot with a capability not taken yet. */
+    JT_REQUIRE(__jn_allocate(&TB, JN_RIGHT_DEAD_NAME, &dead) == JN_OK);
+    JT_REQUIRE(__jn_reply_name(&TB, &reply) == JN_OK);
+    JT_REQUIRE(__jn_pinned(&TB, &pin) == JN_OK);
+    JT_REQUIRE(joist_obj_create(&k, B, JOIST_OBJ_NOTIFICATION, pin) == JOIST_OK);
+    JT_REQUIRE(__jn_landing(&TB, &land) == JN_OK);
+    JT_REQUIRE(joist_cap_mint(&k, B, set, land, JOIST_R_SEND | JOIST_R_GRANT, 0x7000u) == JOIST_OK);
+    (void)slot;
+    (void)temp;
+    fk_snap = TB;
+    JT_REQUIRE(fork_b(1, &ct) == 0);
+    fk_snap.e[ct] = TB.e[ct];
+    fk_snap.e[fk_keep] = TB.e[fk_keep];
+    int r = fork_agree(ct);
+    if (r != 0) {
+        fprintf(stderr, "  fork_agree: line %d\n", r);
+    }
+    JT_CHECK(r == 0);
+    /* What each became, by name. */
+    JT_CHECK(TC.e[inset].kind == JN_RECEIVE && TC.e[inset].refs == 2 && TC.e[inset].badge == 0x7000u);
+    JT_CHECK(TC.e[spare].kind == JN_SEND && TC.e[spare].ident == TC.e[lone].ident);
+    JT_CHECK(TC.e[viaset].kind == JN_SEND && TC.e[viaset].ident == TC.e[set2].ident);
+    JT_CHECK(TC.e[orphan].kind == JN_DEAD && TC.e[orphan].refs == 4);
+    JT_CHECK(TC.e[fa].kind == JN_SEND && TC.e[fa].refs == 2 && TC.e[once].kind == JN_FREE);
+    JT_CHECK(TC.e[pin].kind == JN_FREE && TC.e[land].kind == JN_FREE && TC.e[ct].kind == JN_FREE);
+    JT_CHECK(TC.e[dead].kind == JN_DEAD && TC.e[reply].kind == JN_REPLY);
+    JT_CHECK(__jn_key_name(&TC, TC.e[inset].ident, 0x7000u) == inset);
+    JT_CHECK(__jn_key_name(&TC, TC.e[lone].ident, TC.e[lone].badge) == lone);
+    JT_CHECK(TC.spares == 1u); /* the spare, as in B */
+    /* B's own table and space are as they were. */
+    cur = B;
+    (void)__jn_unland(&TB, land);
+    (void)joist_cap_delete(&k, B, land);
+    (void)refs;
+    (void)l2;
+}
+
+/* Seeded: B's names made at random, every kind and badge, then a fork. */
+JT_TEST(names_fork_property)
+{
+    unsigned forks = 0, owns = 0, kinds[16] = {0}, fk_short = 0;
+    fk_short_use = 0;
+    for (unsigned seed = 1; seed <= SEEDS / 3u; seed++) {
+        setup_fork();
+        rng = seed * 0x2545f4914f6cdd1dull;
+        uint32_t recent[8] = {0}, sets[3] = {0, 0, 0}, aset = 0;
+        cur = A;
+        JT_REQUIRE(__jn_allocate(&TA, JN_RIGHT_PORT_SET, &aset) == JN_OK);
+        cur = B;
+        unsigned steps = 20u + (unsigned)(rnd() % 60u);
+        for (unsigned step = 0; step < steps; step++) {
+            uint32_t n = recent[rnd() % 8u], m, l;
+            cur = B;
+            unsigned op = (unsigned)(rnd() % 14u);
+            switch (op >= 12u ? 4u : op) {
+            case 0:
+                if (__jn_allocate(&TB, JN_RIGHT_PORT_SET, &m) == JN_OK) {
+                    sets[rnd() % 3u] = m;
+                }
+                break;
+            case 1:
+            case 2:
+                if (__jn_allocate(&TB, JN_RIGHT_RECEIVE, &m) == JN_OK) {
+                    uint32_t s = sets[rnd() % 3u];
+                    if (s != 0 && rnd() % 2u) {
+                        (void)__jn_move_member(&TB, m, s);
+                    }
+                    if (rnd() % 2u) {
+                        (void)__jn_set_payload(&TB, m, 0x1000u * (1u + rnd() % 16u));
+                    }
+                    recent[rnd() % 8u] = m;
+                }
+                break;
+            case 3:
+                (void)__jn_insert_right(&TB, n, n, JN_MAKE_SEND);
+                (void)__jn_mod_refs(&TB, n, JN_RIGHT_SEND, (int)(rnd() % 3u));
+                break;
+            case 4:
+                /* A right to its own port arriving (merged; or a spare). */
+                if (TB.e[n].kind == JN_RECEIVE && TB.e[n].minted && (TB.e[n].set | TB.e[n].ep) != 0) {
+                    if (rnd() % 3u == 0) {
+                        (void)__jn_mod_refs(&TB, n, JN_RIGHT_SEND, (int)(JN_MAX_REFS - TB.e[n].refs));
+                    }
+                    if (__jn_landing(&TB, &l) == JN_OK) {
+                        if (joist_cap_mint(&k, B, TB.e[n].set != 0 ? TB.e[n].set : TB.e[n].ep, l,
+                                           JOIST_R_SEND | JOIST_R_GRANT, TB.e[n].badge) == JOIST_OK) {
+                            owns += __jn_arrived(&TB, l) == l;
+                        } else {
+                            __jn_unland(&TB, l);
+                        }
+                    }
+                }
+                break;
+            case 5:
+            case 6: {
+                /* A's port, with GRANT or without. */
+                cur = A;
+                uint32_t ap = port_in(aset, 0x100u * (1u + step));
+                (void)send_port_to_b(ap, rnd() % 3u ? JN_MAKE_SEND : JN_MAKE_SEND_ONCE,
+                                     rnd() % 3u ? JOIST_R_SEND | JOIST_R_GRANT : JOIST_R_SEND);
+                cur = B;
+                break;
+            }
+            case 7:
+                (void)__jn_allocate(&TB, JN_RIGHT_DEAD_NAME, &m);
+                break;
+            case 8:
+                if (rnd() % 2u) {
+                    (void)__jn_reply_name(&TB, &m);
+                } else if (__jn_pinned(&TB, &m) == JN_OK) {
+                    (void)joist_obj_create(&k, B, rnd() % 2u ? JOIST_OBJ_NOTIFICATION : JOIST_OBJ_ENDPOINT, m);
+                }
+                break;
+            case 9:
+                (void)__jn_mod_refs(&TB, n, JN_RIGHT_RECEIVE, -1);
+                break;
+            case 10:
+                (void)__jn_deallocate(&TB, n);
+                break;
+            default:
+                (void)__jn_destroy(&TB, (uint32_t)(rnd() % JN_NAMES));
+                break;
+            }
+        }
+        cur = B;
+        JT_REQUIRE(agree());
+        uint32_t l = 0;
+        if (rnd() % 2u && __jn_landing(&TB, &l) == JN_OK) {
+            (void)joist_cap_mint(&k, B, 2, l, JOIST_R_SEND, 0); /* a capability not yet taken */
+        }
+        for (uint32_t n = 1; n < JN_NAMES; n++) {
+            kinds[TB.e[n].kind & 15u]++;
+        }
+        fk_snap = TB;
+        uint32_t ct;
+        int r = fork_b((int)(rnd() % 2u), &ct);
+        if (r != 0 && fk_refused_short()) {
+            fk_short++;
+            continue;
+        }
+        if (r != 0) {
+            fprintf(stderr, "  seed %u: fork_b at line %d\n", seed, r);
+            JT_CHECK(r == 0);
+            continue;
+        }
+        fk_snap.e[ct] = TB.e[ct];
+        if (fk_keep != 0) {
+            fk_snap.e[fk_keep] = TB.e[fk_keep];
+        }
+        r = fork_agree(ct);
+        if (r != 0) {
+            fprintf(stderr, "  seed %u: fork_agree at line %d\n", seed, r);
+        }
+        JT_CHECK(r == 0);
+        forks += r == 0;
+    }
+    fprintf(stderr, "  fork: %u forks agree; %u rights to the parent's own ports under names of their own; kinds "
+                    "seen: free %u fixed %u send %u receive %u set %u dead %u hidden %u landing %u reply %u\n",
+            forks, owns, kinds[JN_FREE], kinds[JN_FIXED], kinds[JN_SEND], kinds[JN_RECEIVE], kinds[JN_PORTSET],
+            kinds[JN_DEAD], kinds[JN_HIDDEN], kinds[JN_LANDING], kinds[JN_REPLY]);
+    if (FK_SMALL) {
+        fprintf(stderr, "  fork (small sizes): %u refused for the kernel's room (E_NOMEM), %u children's use refused\n",
+                fk_short, fk_short_use);
+    }
+    JT_CHECK(FK_SMALL ? forks + fk_short == SEEDS / 3u && forks > 0u : forks == SEEDS / 3u && owns > 10u);
+}
+
+/* Phase 7 step 6, the owner's answer 2: a task capability that arrives is
+ * named by its identity (0035). B's own task's, whatever its rights and
+ * whoever sent it, lands as B's start-up name for it (mach_task_self (),
+ * slot 1), the copy gone and its landing name free again; any other
+ * task's gets a name of its own and no key. (Step 5's private SELF_PORT
+ * stood in for this while a task capability had no identity.) */
+JT_TEST(names_own_task_arrives)
+{
+    setup_fork();
+    for (int i = 0; i < 2; i++) {
+        joist_rights mask = i == 0 ? JOIST_R_GRANT : JOIST_R_ALL; /* proof only; and with CONTROL */
+        uint32_t used = 0;
+        for (uint32_t n = 0; n < JN_NAMES; n++) {
+            used += TB.e[n].kind != JN_FREE;
+        }
+        uint32_t name = give_to_b_mask(A_TASK_B, mask);
+        JT_CHECK(name == JN_TASK_NAME);
+        uint32_t after = 0;
+        for (uint32_t n = 0; n < JN_NAMES; n++) {
+            after += TB.e[n].kind != JN_FREE;
+        }
+        JT_CHECK(after == used); /* nothing new named, the landing name free */
+        JT_CHECK(TB.e[JN_TASK_NAME].kind == JN_FIXED);
+        /* B's slots: its task capability at 1, and no other copy of it. */
+        struct joist_cap own, c;
+        JT_REQUIRE(joist_cap_read(&k, B, JN_TASK_NAME, &own) == JOIST_OK);
+        for (uint32_t n = JN_TASK_NAME + 1u; n < JN_NAMES; n++) {
+            JT_CHECK(joist_cap_read(&k, B, n, &c) != JOIST_OK || c.obj != own.obj);
+        }
+        JT_CHECK(arrival_touched == 0);
+    }
+    /* Another task's (one A makes): a name of its own, no key, the
+     * capability there. */
+    uint32_t other;
+    cur = A;
+    JT_REQUIRE(__jn_pinned(&TA, &other) == JN_OK);
+    JT_REQUIRE(joist_task_create(&k, A, 4, other) == JOIST_OK);
+    uint32_t name = give_to_b_mask(other, JOIST_R_GRANT);
+    JT_CHECK(name != 0 && name != JN_TASK_NAME);
+    JT_CHECK(TB.e[name].kind == JN_SEND && TB.e[name].ident == 0 && TB.e[name].refs == 1);
+    struct joist_cap c;
+    JT_CHECK(joist_cap_read(&k, B, name, &c) == JOIST_OK && c.type == JOIST_OBJ_TASK);
+    JT_CHECK(arrival_touched == 0);
+    JT_CHECK(agree());
 }

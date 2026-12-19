@@ -77,6 +77,10 @@ static void fill_siginfo (siginfo_t *si, int signo,
    * to send this information along with the signal.  */
   si->si_status = 0;
 
+  /* Joist (Phase 7 step 6, the design's item 5): procstub's SIGCHLD
+     carries them in its code (joist-sigframe.h).  */
+  joist_chld_info (signo, detail->code, si);
+
   si->si_band = 0;              /* SIGPOLL is not supported yet.  */
   si->si_value.sival_int = 0;   /* sigqueue() is not supported yet.  */
 }

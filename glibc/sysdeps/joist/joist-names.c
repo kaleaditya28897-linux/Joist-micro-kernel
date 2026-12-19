@@ -954,6 +954,28 @@ __jn_arrived (struct jn_table *t, uint32_t slot)
       ident = 0;
     }
   rights &= JN_CAP_RIGHTS;
+  if (type == JN_CAP_TASK && ident != 0 && JN_TASK_NAME < t->fixed)
+    {
+      /* The task's own task capability, whoever sent it (Phase 7 step 6:
+	 0035 gives a task's identity): its own name for it, as on Mach,
+	 where every send right to a port has one name.  The Hurd's
+	 msg routines take "refport == mach_task_self ()" for the task's
+	 own authority (signal_allowed, AUTHCHECK): a kill from another
+	 process proves it with proc_pid2task's capability, the task's
+	 own does so with its own.  (Step 5's private SELF_PORT stood in
+	 for this while a task capability had no identity.)  A start-up
+	 name is never deleted, nor its references counted: the copy that
+	 came goes.  */
+      uint32_t ttype, trights;
+      uint64_t tbadge, own;
+      if (__joist_names_read (JN_TASK_NAME, &ttype, &trights, &tbadge, &own)
+	  == 0 && ttype == JN_CAP_TASK && own == ident)
+	{
+	  (void) __joist_names_delete (slot);
+	  free_name (t, slot);
+	  return JN_TASK_NAME;
+	}
+    }
   /* A key: an endpoint's capability with SEND and GRANT, and no more.
      One without GRANT (a send-once right, mostly) has none: a name of
      its own each time, never merged and never in the index, as Mach's
@@ -1045,4 +1067,273 @@ __jn_mscount_by_badge (const struct jn_table *t, uint32_t ep, uint64_t badge,
 	}
     }
   return JN_INVALID_NAME;
+}
+
+/* ---- fork (the header's; Phase 7 step 6, the design's item 4) ----  */
+
+/* Port sets whose identities __jn_fork_plan keeps at hand; past them, it
+   scans the names (a task with that many sets is rare: libports makes one
+   a bucket, the signal thread one).  */
+#define FORK_SETS 64u
+
+/* Whether the send right E (a name of T's) is to one of T's own ports: a
+   receive right of T's has its key, or its identity is one of T's port
+   sets' (a port whose receive right is gone from the set: its senders'
+   messages still reach the set).  SETS: NSETS of the sets' identities, or
+   NSETS past FORK_SETS (scan).  */
+static int
+own_port (const struct jn_table *t, const struct jn_entry *e,
+	  const uint64_t *sets, uint32_t nsets)
+{
+  if (e->ident == 0)
+    return 0;
+  uint32_t r = __jn_key_name (t, e->ident, e->badge);
+  if (r != 0 && t->e[r].kind == JN_RECEIVE)
+    return 1;
+  if (nsets <= FORK_SETS)
+    {
+      for (uint32_t i = 0; i < nsets; i++)
+	if (sets[i] == e->ident)
+	  return 1;
+      return 0;
+    }
+  for (uint32_t n = 1; n < JN_NAMES; n++)
+    if ((t->e[n].kind == JN_PORTSET || t->e[n].kind == JN_HIDDEN)
+	&& t->e[n].ident == e->ident)
+      return 1;
+  return 0;
+}
+
+void
+__jn_fork_plan (const struct jn_table *t, uint64_t *copy)
+{
+  uint64_t sets[FORK_SETS];
+  uint32_t nsets = 0;
+  for (uint32_t i = 0; i < JN_FORK_COPY_WORDS; i++)
+    copy[i] = 0;
+  for (uint32_t n = 1; n < JN_NAMES; n++)
+    if (t->e[n].kind == JN_PORTSET)
+      {
+	if (nsets < FORK_SETS)
+	  sets[nsets] = t->e[n].ident;
+	nsets++;
+      }
+  for (uint32_t n = 1; n < JN_NAMES; n++)
+    {
+      if (!(t->leaves >> (n / JN_LEAF) & 1))
+	{
+	  n += JN_LEAF - 1 - n % JN_LEAF;
+	  continue;
+	}
+      const struct jn_entry *e = &t->e[n];
+      int c;
+      switch (e->kind)
+	{
+	case JN_FIXED:
+	  c = n < t->fixed;
+	  break;
+	case JN_SEND:
+	  c = !own_port (t, e, sets, nsets);
+	  break;
+	case JN_RECEIVE:
+	  /* Its send capability, if its port set (or endpoint) is gone: it
+	     names nothing the child could make again.  */
+	  c = e->minted && e->refs > 0 && e->set == 0 && e->ep == 0;
+	  break;
+	default:
+	  c = 0;
+	  break;
+	}
+      if (c)
+	copy[n / 64u] |= 1ull << (n % 64u);
+    }
+}
+
+/* NAME forgotten in the child's table while its index is being made
+   again (free_name without the index).  */
+static void
+fork_forget (struct jn_table *t, uint32_t name)
+{
+  struct jn_entry *e = &t->e[name];
+  e->kind = JN_FREE;
+  e->minted = 0;
+  e->spared = 0;
+  e->refs = 0;
+  e->set = e->ep = 0;
+  e->mscount = 0;
+  e->badge = 0;
+  e->ident = 0;
+}
+
+/* Where the child's rewrite failed (__jn_fork_child), for the message the
+   child leaves before it ends (_Fork.c's child_lost): STEP (1 a port's
+   endpoint, 2 a send right to one of its own ports, 3 a receive right's
+   send capability) << 48 | the kernel's code << 32 | the name.  */
+uint64_t __jn_fork_lost;
+
+static int
+fork_lost (unsigned int step, uint32_t name, int kcode, int r)
+{
+  __jn_fork_lost = (uint64_t) step << 48 | (uint64_t) (kcode & 0xffff) << 32 | name;
+  return r;
+}
+
+int
+__jn_fork_child (struct jn_table *t, const uint32_t *keep, uint32_t nkeep)
+{
+  /* 1. A new endpoint for each port set and each receive right's own,
+     under its name (the slot is empty: the copy skips receive rights).
+     The parent's identity is kept in the entry's badge (unused for these
+     two kinds) until the send rights are done; neither kind is in the
+     index, so the parent's index still finds every key.  */
+  for (uint32_t n = 1; n < JN_NAMES; n++)
+    {
+      struct jn_entry *e = &t->e[n];
+      if (e->kind != JN_PORTSET && e->kind != JN_HIDDEN)
+	continue;
+      int e0 = __joist_names_endpoint (n);
+      int r = kern (e0);
+      if (r != JN_OK)
+	return fork_lost (1, n, e0, r);
+      e->badge = e->ident;
+      e->ident = endpoint_ident (n);
+      if (e->ident == 0)
+	return JN_FAILURE;
+    }
+  /* 2. Which send rights are to the parent's own ports (the parent's
+     index and keys, unchanged so far): the endpoint each is made from in
+     the child, kept in its entry's EP (unused for a send right).  */
+  uint64_t sets[FORK_SETS];
+  uint32_t setn[FORK_SETS], nsets = 0;
+  for (uint32_t n = 1; n < JN_NAMES; n++)
+    if (t->e[n].kind == JN_PORTSET)
+      {
+	if (nsets < FORK_SETS)
+	  {
+	    sets[nsets] = t->e[n].badge;
+	    setn[nsets] = n;
+	  }
+	nsets++;
+      }
+  for (uint32_t n = 1; n < JN_NAMES; n++)
+    {
+      struct jn_entry *e = &t->e[n];
+      if (e->kind != JN_SEND || e->ident == 0)
+	continue;
+      uint32_t r = __jn_key_name (t, e->ident, e->badge), ep = 0;
+      if (r != 0 && t->e[r].kind == JN_RECEIVE)
+	ep = t->e[r].set != 0 ? t->e[r].set : t->e[r].ep;
+      else if (nsets <= FORK_SETS)
+	{
+	  for (uint32_t i = 0; i < nsets && ep == 0; i++)
+	    if (sets[i] == e->ident)
+	      ep = setn[i];
+	}
+      else
+	for (uint32_t m = 1; m < JN_NAMES && ep == 0; m++)
+	  if (t->e[m].kind == JN_PORTSET && t->e[m].badge == e->ident)
+	    ep = m;
+      e->ep = ep;
+    }
+  /* 3. The index emptied, to be made again from the names' new keys.
+     Only what changes is written: the table is the parent's pages,
+     copied by mm at the first write to each (80 pages written for
+     nothing would be 80 pages more for every child: the fork test's
+     children found their tree's ceiling).  */
+  for (uint32_t i = 0; i < JN_INDEX; i++)
+    if (t->index[i] != 0)
+      t->index[i] = 0;
+  t->keys = 0;
+  t->spares = 0;
+  for (uint32_t n = 1; n < JN_NAMES; n++)
+    {
+      struct jn_entry *e = &t->e[n];
+      if (e->kind == JN_FREE)
+	continue;
+      if (e->spared)
+	e->spared = 0;
+      switch (e->kind)
+	{
+	case JN_SEND:
+	  if (e->ep != 0)
+	    {
+	      /* To the parent's own port: the child's of that name.  */
+	      uint32_t ep = e->ep;
+	      e->ep = 0;
+	      (void) __joist_names_delete (n);
+	      int e0 = __joist_names_mint (ep, n, e->badge);
+	      int r = kern (e0);
+	      if (r != JN_OK)
+		return fork_lost (2, n, e0, r);
+	      e->ident = t->e[ep].ident;
+	    }
+	  else
+	    {
+	      /* Copied, or skipped by the kernel (no GRANT): then gone.  */
+	      uint32_t type, rights;
+	      uint64_t badge, ident;
+	      if (__joist_names_read (n, &type, &rights, &badge, &ident) != 0)
+		fork_forget (t, n);
+	    }
+	  break;
+	case JN_RECEIVE:
+	  if (e->minted && (e->set != 0 || e->ep != 0))
+	    {
+	      uint32_t src = e->set != 0 ? e->set : e->ep;
+	      e->ident = t->e[src].ident;
+	      if (e->refs > 0)
+		{
+		  int e0 = __joist_names_mint (src, n, e->badge);
+		  int r = kern (e0);
+		  if (r != JN_OK)
+		    return fork_lost (3, n, e0, r);
+		}
+	    }
+	  break;
+	case JN_FIXED:
+	  if (n >= t->fixed)
+	    {
+	      uint32_t i = 0;
+	      while (i < nkeep && keep[i] != n)
+		i++;
+	      if (i == nkeep)
+		fork_forget (t, n);
+	    }
+	  else
+	    {
+	      /* Start-up's, as __jn_init reads them: the child's own task,
+		 thread and process port are new ones.  */
+	      uint32_t type, rights;
+	      uint64_t badge, ident;
+	      e->badge = 0;
+	      e->ident = 0;
+	      if (__joist_names_read (n, &type, &rights, &badge, &ident) == 0
+		  && type == JN_CAP_ENDPOINT && (rights & JN_CAP_SEND)
+		  && (rights & JN_CAP_GRANT) && ident != 0)
+		{
+		  e->badge = badge;
+		  e->ident = ident;
+		}
+	    }
+	  break;
+	case JN_LANDING:
+	  fork_forget (t, n);
+	  break;
+	case JN_PORTSET:
+	case JN_HIDDEN:
+	  e->badge = 0;
+	  break;
+	default:
+	  break;
+	}
+    }
+  /* 4. The keys: receive rights first, so that each is its key's name
+     (badge_fixed's rule), then the fixed names and the send rights.  */
+  for (int pass = 0; pass < 2; pass++)
+    for (uint32_t n = 1; n < JN_NAMES; n++)
+      if (keyed (&t->e[n]) && (t->e[n].kind == JN_RECEIVE) == (pass == 0))
+	key_enter (t, n, 0);
+  if (t->hint < t->fixed || t->hint >= JN_NAMES)
+    t->hint = t->fixed;
+  return JN_OK;
 }

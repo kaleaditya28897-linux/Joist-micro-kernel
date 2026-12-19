@@ -37,6 +37,14 @@ extern int __joist_mig_reply_receive (struct joist_mig_msg *out,
 				      uint64_t timeout);
 /* OUT answers the request received last.  */
 extern int __joist_mig_reply (struct joist_mig_msg *out);
+/* A request answered later (Phase 7 step 6; procstub's proc_wait): its
+   reply held (*HELD) by the routine serving it, which then returns
+   MIG_NO_REPLY; answered with OUT later, from any thread; or dropped (its
+   caller, if still waiting, sees the server gone).  */
+extern int __joist_mig_reply_hold (mach_port_t *held);
+extern int __joist_mig_reply_held (mach_port_t held,
+				   struct joist_mig_msg *out);
+extern void __joist_mig_reply_drop (mach_port_t held);
 /* No-senders for the port set SET: a notification bound to it (*NOTIF),
    a wait on it (0, or EINTR), the next badge that lost its last sender
    (0 if none) with its port's make-send count as the firing was taken.  */

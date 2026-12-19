@@ -115,13 +115,19 @@ static void tree_drop(struct mm *m, uint32_t r)
  * and room for MM_TABLE_GROW more pages within its tree's ceiling, where
  * they count (table pages come from a frame of their own, not the pool, so
  * only the ceiling holds them); and tries the map once more. The runs come
- * back when the task is gone (mm_task_gone). */
+ * back when the task is gone (mm_task_gone). Where the ceiling alone
+ * refuses a fault's run, the tree's own clean cached pages give way to it
+ * (fault_tables; the owner, 2026-12-16). */
 static int grow_tables(struct mm *m, uint32_t t)
 {
     struct mm_task *tk = &m->task[t];
     struct mm_tree *g = &m->tree[tk->tree];
-    if (m->k.donate == NULL || tk->ngrow >= MM_TABLE_GROWS ||
-        MM_TABLE_GROW > g->ceil || g->pages + g->tables > g->ceil - MM_TABLE_GROW) {
+    if (m->k.donate == NULL || tk->ngrow >= MM_TABLE_GROWS || MM_TABLE_GROW > g->ceil) {
+        return 0;
+    }
+    if (g->pages + g->tables > g->ceil - MM_TABLE_GROW) {
+        /* The ceiling alone refuses it: a fault makes room (fault_tables). */
+        m->tables_short = g->pages + g->tables - (g->ceil - MM_TABLE_GROW);
         return 0;
     }
     uint32_t run = 0;
@@ -1114,6 +1120,11 @@ static int krun_flush(struct mm *m, uint32_t j, struct krun *r)
         return MM_OK;
     }
     int e = m->k.region_map(m->k.ctx, m->kreg_slot + j, r->ext, r->page, r->n, r->va, r->perms);
+    /* The child's tables grown once if they ran out, as for a page
+     * (task_map): its first run is fewer than a loader's. */
+    if (e == MM_KE_NOMEM && grow_tables(m, m->kreg[j].task)) {
+        e = m->k.region_map(m->k.ctx, m->kreg_slot + j, r->ext, r->page, r->n, r->va, r->perms);
+    }
     r->n = 0;
     return e == 0 ? MM_OK : MM_E_KERNEL;
 }
@@ -1958,6 +1969,40 @@ static int fault_core(struct mm *m, uint32_t t, uint64_t va, unsigned access, ui
     return file_fault(m, t, ri, va, access, code, f, fp, pp);
 }
 
+/* fault_core, where a table run its tree's ceiling alone refused
+ * (grow_tables) failed it, tried again after the tree's own clean cached
+ * pages gave way to the run, as to a page (evict_for; the owner,
+ * 2026-12-16). Here, not in grow_tables: a map is made inside walks of the
+ * maps, which eviction's scan changes, while a failed try has undone what
+ * it did. The page the fault wants is made the newest first, as one just
+ * read in, so it isn't the one evicted (MM_FRESH). Twice at most: a read's
+ * pages around (MM_AROUND) may take some of the room the first made. */
+static int fault_tables(struct mm *m, uint32_t t, uint64_t va, unsigned access, uint64_t *code,
+                        uint32_t *f, uint64_t *fp, uint32_t *pp)
+{
+    m->tables_short = 0;
+    int r = fault_core(m, t, va, access, code, f, fp, pp);
+    for (unsigned i = 0; i < 2u && r == FC_PASS && m->tables_short != 0; i++) {
+        const struct mm_task *tk = &m->task[t];
+        const struct mm_tree *g = &m->tree[tk->tree];
+        int64_t mi = map_at(tk, va);
+        int64_t p = mi >= 0 ? (int64_t)tk->map[mi].page
+                    : fault_file(m, t, va) >= 0 ? cache_find(m, *f, *fp) : -1;
+        if (p >= 0 && m->pg[p].file != 0) {
+            m->pg[p].age = ++m->clock;
+        }
+        uint64_t pages = g->pages;
+        evict_n(m, tk->tree + 1u, m->tables_short);
+        if (g->pages == pages) {
+            break; /* none of its own to give way */
+        }
+        m->tables_short = 0;
+        *code = 0;
+        r = fault_core(m, t, va, access, code, f, fp, pp);
+    }
+    return r;
+}
+
 int mm_fault_at(struct mm *m, uint32_t t, uint64_t va, unsigned access, uint32_t token,
                 uint64_t *code)
 {
@@ -1968,7 +2013,7 @@ int mm_fault_at(struct mm *m, uint32_t t, uint64_t va, unsigned access, uint32_t
     if (task_ok(m, t)) {
         evict_for(m, m->task[t].tree, 1); /* (a page it may have, not one the cache holds) */
     }
-    int r = fault_core(m, t, va, access, code, &f, &fp, &p);
+    int r = fault_tables(m, t, va, access, code, &f, &fp, &p);
     if (r == FC_READ || r == FC_UNLOCK || r == FC_WAIT) {
         struct mm_work w = {.kind = MM_WK_FAULT, .task = t, .va = va, .access = access, .token = token};
         if (queue_add(m, &w) < 0) {
@@ -2332,7 +2377,7 @@ static int work_step(struct mm *m, uint32_t i, unsigned h, struct mm_job *job)
         uint32_t f = 0;
         uint64_t fp = 0;
         uint32_t p = 0;
-        int r = fault_core(m, w->task, w->va, w->access, &code, &f, &fp, &p);
+        int r = fault_tables(m, w->task, w->va, w->access, &code, &f, &fp, &p);
         if (r == FC_RESUME || r == FC_PASS) {
             answer(m, w->token, r == FC_RESUME ? MM_ANS_RESUME : MM_ANS_PASS, code);
             work_free(m, i);

@@ -139,3 +139,14 @@ builds them:
   only): enough to name the task (0035) and prove a `kill`, no power over
   it. With one user, the Hurd's rule would give every process control of
   every other. Phase 8's `proc` decides again.
+
+## Amendment (2026-12-19, accepted by the owner at step 6's review)
+
+- **`proc_task2proc` gives a process's port only to that process itself, or
+  once to the parent that forked it**, between `proc_child` and the child's
+  start; to anyone else EPERM. The Hurd's takes a task port as authority
+  enough, which there is control of the task. Here `proc_pid2task` gives
+  any process a proof of any other (the amendment above), so the proof
+  would have bought the process's port: the power to mark its exit, to
+  replace its message port, and, by holding the port, to keep its death
+  from being seen (a death is the port's last sender gone).

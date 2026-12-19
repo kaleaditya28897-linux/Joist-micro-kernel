@@ -382,6 +382,20 @@ names refs kept    @@ ../glibc/sysdeps/joist/joist-names.c @@ return set_send_re
 names cap kept     @@ ../glibc/sysdeps/joist/joist-names.c @@   if (new == 0) @@   if (0)
 names member moved @@ ../glibc/sysdeps/joist/joist-names.c @@ JN_INVALID_RIGHT;	/* 0005: nothing moves once it has a badge */ @@ JN_OK;
 names no mint      @@ ../glibc/sysdeps/joist/joist-names.c @@   if (r == JN_OK && e->refs == 0) @@   if (r == JN_OK && e->refs == 0 && 0)
+# fork's rewrite of the child's names (Phase 7 step 6, item 4): test_names.c's names_fork_*
+names fork own as foreign  @@ ../glibc/sysdeps/joist/joist-names.c @@ e->ep = ep; @@ e->ep = 0;
+names fork recv no send    @@ ../glibc/sysdeps/joist/joist-names.c @@ int e0 = __joist_names_mint (src, n, e->badge); @@ int e0 = 0;
+names fork pinned kept     @@ ../glibc/sysdeps/joist/joist-names.c @@ if (i == nkeep) @@ if (0)
+names fork skipped kept    @@ ../glibc/sysdeps/joist/joist-names.c @@ /* Copied, or skipped by the kernel (no GRANT): then gone.  */ @@ break;
+names fork plan pinned     @@ ../glibc/sysdeps/joist/joist-names.c @@ c = n < t->fixed; @@ c = 1;
+names fork plan own        @@ ../glibc/sysdeps/joist/joist-names.c @@ c = !own_port (t, e, sets, nsets); @@ c = !own_port (t, e, sets, nsets) || 1;
+names fork no new endpoint @@ ../glibc/sysdeps/joist/joist-names.c @@ int e0 = __joist_names_endpoint (n); @@ int e0 = 0;
+names fork landing kept    @@ ../glibc/sysdeps/joist/joist-names.c @@ case JN_LANDING: @@ case JN_LANDING: break;
+# The task's own task capability arriving named mach_task_self () by its identity (0035; the owner's
+# answer 2, Phase 7 step 6, in place of step 5's SELF_PORT): test_names.c's names_own_task_arrives
+names own task not renamed    @@ ../glibc/sysdeps/joist/joist-names.c @@ ident != 0 && JN_TASK_NAME < t->fixed @@ ident != 0 && 0
+names own task any task       @@ ../glibc/sysdeps/joist/joist-names.c @@ ttype == JN_CAP_TASK && own == ident) @@ ttype == JN_CAP_TASK)
+names own task landing named  @@ ../glibc/sysdeps/joist/joist-names.c @@ return JN_TASK_NAME; @@ return slot;
 names badge reused @@ ../glibc/sysdeps/joist/joist-names.c @@     e->badge = t->next_badge++; @@     e->badge = t->next_badge;
 names no undo      @@ ../glibc/sysdeps/joist/joist-names.c @@ undo_all (t, name, &u); @@ (void) u;
 names arrived refs @@ ../glibc/sysdeps/joist/joist-names.c @@   l->refs = 1; @@   l->refs = 2;
@@ -559,3 +573,16 @@ mmfk-clone-loses-pager-w @@ ../servers/mm/mmlib.c @@ memcpy(ct->reg, pt->reg, si
 mmfk-clone-gains-pager-w @@ ../servers/mm/mmlib.c @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); for (unsigned q = 0; q < MM_REGIONS; q++) { ct->reg[q].fwrite = 1; }
 mmfk-write-back-cleans-one-task @@ ../servers/mm/mmlib.c @@ for (uint32_t i = 0; tk->live && i < tk->nmap; i++) { @@ for (uint32_t i = 0; tk->live && t == 0 && i < tk->nmap; i++) {
 mmfk-file-used-by-the-first-task-alone @@ ../servers/mm/mmlib.c @@ for (unsigned i = 0; m->task[t].live && i < MM_REGIONS; i++) { @@ for (unsigned i = 0; t == 0 && m->task[t].live && i < MM_REGIONS; i++) {
+# A fault's table run in a tree at its ceiling: the tree's own clean cached pages give way
+# first (the owner, 2026-12-16), none but its own, no more than the run needs, never the
+# page the fault maps; a run past the ceiling never.
+mmft-fault-refused-by-its-own-cache @@ ../servers/mm/mmlib.c @@ evict_n(m, tk->tree + 1u, m->tables_short); @@ (void)0;
+mmft-fault-evicts-anyones @@ ../servers/mm/mmlib.c @@ evict_n(m, tk->tree + 1u, m->tables_short); @@ evict_n(m, 0, m->tables_short);
+mmft-fault-evicts-more-than-it-needs @@ ../servers/mm/mmlib.c @@ evict_n(m, tk->tree + 1u, m->tables_short); @@ evict_n(m, tk->tree + 1u, m->tables_short + MM_TABLE_GROW);
+mmft-fault-evicts-its-own-page @@ ../servers/mm/mmlib.c @@ m->pg[p].age = ++m->clock; @@ (void)0;
+mmft-short-not-counted @@ ../servers/mm/mmlib.c @@ m->tables_short = g->pages + g->tables - (g->ceil - MM_TABLE_GROW); @@ (void)0;
+# A clone's region maps grow the child's tables as a page's map does (Phase 7
+# step 6; the owner, 2026-12-19: glibc's processes never forked without it).
+mmkg-region-map-not-grown @@ ../servers/mm/mmlib.c @@ if (e == MM_KE_NOMEM && grow_tables(m, m->kreg[j].task)) { @@ if (0) {
+mmkg-region-map-grows-another @@ ../servers/mm/mmlib.c @@ if (e == MM_KE_NOMEM && grow_tables(m, m->kreg[j].task)) { @@ if (e == MM_KE_NOMEM && grow_tables(m, (m->kreg[j].task + 1u) % MM_MAX_TASKS)) {
+mmkg-region-map-not-retried @@ ../servers/mm/mmlib.c @@ if (e == MM_KE_NOMEM && grow_tables(m, m->kreg[j].task)) { @@ if (e == MM_KE_NOMEM && grow_tables(m, m->kreg[j].task) && 0) {

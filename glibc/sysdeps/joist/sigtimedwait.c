@@ -35,6 +35,7 @@
 #include "joist-sys.h"
 #include "joist-ports.h"
 #include "joist-thread.h"
+#include "joist-sigframe.h"
 
 /* A wait: its preemptor, and what the preemptor and handler use.  Not the
    nested functions there were, which clang lacks: preempt_fun is given
@@ -77,6 +78,8 @@ preempt_fun (struct hurd_signal_preemptor *pe,
       info->si_status = 0;
       info->si_band = 0;
       info->si_value.sival_int = 0;
+      /* Joist: SIGCHLD's pid, status and code (joist-sigframe.h).  */
+      joist_chld_info (w->signo, detail->code, info);
     }
 
   /* Make sure this is all kosher */
@@ -154,17 +157,29 @@ __sigtimedwait (const sigset_t *set, siginfo_t *info,
 	       process's (locked with SS when the thread receives the
 	       process's signals, and only then part of PENDING).  The
 	       Hurd's leaves it pending: the next sigwait takes the same
-	       signal again, and unblocked it is delivered as well.  */
+	       signal again, and unblocked it is delivered as well.  Its
+	       code kept for the siginfo below: the Hurd's gives the
+	       signal's number alone, Joist SIGCHLD's pid, status and code
+	       too (glibc's posix/tst-wait4 and tst-waitid take a stopped
+	       child's SIGCHLD with sigwaitinfo).  */
+	    long int code;
 	    if (__sigismember (&ss->pending, signo))
-	      __sigdelset (&ss->pending, signo);
+	      {
+		__sigdelset (&ss->pending, signo);
+		code = ss->pending_data[signo].code;
+	      }
 	    else
-	      __sigdelset (&_hurd_global_sigstate->pending, signo);
+	      {
+		__sigdelset (&_hurd_global_sigstate->pending, signo);
+		code = _hurd_global_sigstate->pending_data[signo].code;
+	      }
 	    if (info)
 	      {
 		memset (info, 0, sizeof *info);
 		info->si_signo = signo;
 		info->si_pid = -1;
 		info->si_uid = -1;
+		joist_chld_info (signo, code, info);
 	      }
 	    goto all_done;
 	  }

@@ -53,8 +53,11 @@ __pthread_thread_terminate (struct __pthread *thread)
      below leaves it free to be used again at once.)  */
   struct joist_thread *rec = thread->tcb != NULL ? &thread->tcb->joist : NULL;
 
+  /* Ending, before the mark (joist-stack.h): a fork's stop that reads
+     the mark finds the count above 0 (_Fork.c).  */
+  __atomic_fetch_add (&__joist_threads_ending, 1, __ATOMIC_SEQ_CST);
   /* The kernel thread won't be there any more.  */
-  thread->kernel_thread = MACH_PORT_DEAD;
+  __atomic_store_n (&thread->kernel_thread, MACH_PORT_DEAD, __ATOMIC_RELEASE);
   __pthread_dealloc (thread);
 
   /* After __pthread_dealloc_finish, pthread_create may reuse THREAD and
@@ -100,6 +103,10 @@ __pthread_thread_terminate (struct __pthread *thread)
     /* (A thread that never ran: its name is forgotten after its end,
        below.)  */
     err = KERN_SUCCESS;
+  /* Past its last lock: the calling thread only calls the kernel from
+     here, and a maker ending a thread that never ran (!SELF) is in htl's
+     table itself, for the stop to see.  */
+  __atomic_fetch_sub (&__joist_threads_ending, 1, __ATOMIC_RELEASE);
 
   if (!self)
     {

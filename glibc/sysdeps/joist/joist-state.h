@@ -103,8 +103,14 @@ joist_regs_from_mach (struct joist_regs *j, const struct i386_thread_state *m)
 static inline kern_return_t
 joist_regs_read (mach_port_t thread, struct joist_regs *j)
 {
-  return __joist_sys (JOIST_SYS_THREAD_READ_REGS, thread, (uintptr_t) j, 0,
-		      0, NULL) == JOIST_OK ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
+  uint64_t e = JOIST_E_RANGE;
+  for (unsigned int i = 0; i < JOIST_TOUCH_TRIES && e == JOIST_E_RANGE; i++)
+    {
+      __joist_touch (j, sizeof *j);	/* after a fork (joist-sys.h) */
+      e = __joist_sys (JOIST_SYS_THREAD_READ_REGS, thread, (uintptr_t) j, 0,
+		       0, NULL);
+    }
+  return e == JOIST_OK ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
 }
 
 #endif

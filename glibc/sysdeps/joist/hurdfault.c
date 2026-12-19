@@ -129,6 +129,7 @@ static char faultstack[4096] __attribute__ ((aligned (16)));
    serves it (hurdsig.c: never stopped).  */
 static mach_port_t fault_port;
 extern thread_t __joist_sig_fault_thread;
+extern void __joist_sig_fault_fork_child (void) attribute_hidden;
 
 /* Joist: PAGES of the calling thread's stack, below where it is, written
    once so that they are there.  A program at the end of its memory (mm
@@ -229,6 +230,8 @@ fault_thread (void *arg)
     }
 }
 
+static void fault_start (void);
+
 /* The signal thread's faults go to the fault thread: a port of its own
    (not in the signal thread's set: that thread is the one blocked), its
    send right named as the signal thread's handler.  */
@@ -236,7 +239,6 @@ void
 _hurdsig_fault_init (void)
 {
   error_t err;
-  pthread_t thread;
 
   if (_hurd_msgport_thread == MACH_PORT_NULL || fault_port != MACH_PORT_NULL)
     return;
@@ -247,6 +249,15 @@ _hurdsig_fault_init (void)
 				    fault_port, MACH_MSG_TYPE_MAKE_SEND);
   if (err)
     __libc_fatal ("Joist: no port for the signal thread's faults\n");
+  fault_start ();
+}
+
+/* The fault thread made, and named as the signal thread's fault handler
+   (above, and a fork's child: __joist_sig_fault_fork_child).  */
+static void
+fault_start (void)
+{
+  pthread_t thread;
 #pragma weak __libc_pthread_create
 #pragma weak __pthread_detach
   if (!__libc_pthread_create
@@ -260,4 +271,18 @@ _hurdsig_fault_init (void)
   if (__joist_sys (JOIST_SYS_THREAD_SET_FAULT, _hurd_msgport_thread,
 		   fault_port, 0, 0, NULL) != JOIST_OK)
     __libc_fatal ("Joist: can't set the signal thread's fault handler\n");
+}
+
+/* fork's child (Phase 7 step 6, the design's item 4), after its signal
+   thread is made again (hurdsig.c's __joist_sig_fork_child): the parent's
+   fault thread isn't in it; its port is, a new receive right under the
+   same name (the names table's rewrite).  Nothing if the parent had no
+   fault thread.  */
+void
+__joist_sig_fault_fork_child (void)
+{
+  if (fault_port == MACH_PORT_NULL)
+    return;
+  __joist_sig_fault_thread = MACH_PORT_NULL;
+  fault_start ();
 }

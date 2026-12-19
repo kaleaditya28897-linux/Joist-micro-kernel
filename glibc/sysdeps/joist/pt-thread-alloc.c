@@ -44,6 +44,17 @@ __pthread_thread_alloc (struct __pthread *thread)
     }
   if (__joist_sync_init () != 0)
     return EAGAIN;
+  /* Phase 7 step 6: a structure htl uses again (pt-alloc.c) is in htl's
+     table already, its TCB the last thread's, freed there but still
+     pointed to until pt-create.c stores the new one.  The kernel thread's
+     name makes it a live thread to a fork's stop (_Fork.c's stop_others,
+     which reads the record in the TCB), so the TCB is gone from it first:
+     a fork that read the freed TCB found a critical section in it and
+     waited, the new thread resumed, for its maker, stopped, to leave it
+     (the fork test's thread churn, 2 CPUs under KVM, most boots).  htl's
+     own failure path then frees no TCB twice (pt-alloc.c frees the
+     pointer it finds).  */
+  thread->tcb = NULL;
   if (__thread_create (__mach_task_self (), &thread->kernel_thread)
       != KERN_SUCCESS)
     return EAGAIN;

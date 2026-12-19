@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
-# mutants.sh - Phase 7 steps 4 and 5. Step 4 (docs/phase7-plan.md, step
+# mutants.sh - Phase 7 steps 4, 5 and 6. Step 4 (docs/phase7-plan.md, step
 # 4's design, item 7): the three injected bugs the design names (four
 # mutants: one of the bugs is built two ways), and a fifth mutant, step 4,
 # part 2's; each built as programs for the `stubfs` selftest
@@ -178,6 +178,121 @@
 #                           and the signal pending in it, wait for the
 #                           next thread given the name
 #
+# Phase 7 step 6 (fork, wait, SIGCHLD; the design's item 7): the faults
+# found on the way, each put back (and one of glibc's own on the Hurd,
+# stdio-locks-off); each built as programs for the `fork` selftest, which
+# must fail with each (stdio-locks-off, fork-siglock-held,
+# fork-reused-tcb-kept, fork-turn-wakes-one, fork-turn-siglock-waited and
+# fork-ending-unseen by chance, and only on 2 or 4 CPUs: the hand-off's
+# findings say how often):
+#
+#   fork-proc-port-by-index  sysdeps/joist/_Fork.c: the child's process
+#                           port given at INIT_PORT_PROC (an index, 3), not
+#                           at the cell's name: the child goes on with its
+#                           parent's (its getpid is the parent's)
+#   fork-sig-global-receiver  sysdeps/joist/hurdsig.c: the child's signal
+#                           and fault threads, made again after the caller,
+#                           keep htl's mark of a global receiver: a signal
+#                           to the child can go to its signal thread, which
+#                           runs no handler (kill of itself never returns)
+#   fork-thread-ids-reused  sysdeps/joist/_Fork.c: the parent's other
+#                           threads' records freed at once in the child, so
+#                           that its new signal and fault threads take
+#                           their IDs (pthread_kill of a parent's thread
+#                           finds one)
+#   fork-fpu-not-restored   sysdeps/joist/_Fork.c: the child's resume stub
+#                           without MXCSR and the x87 control word (the
+#                           child runs with the kernel's first FPU state)
+#   fork-names-receive-copied  sysdeps/joist/joist-names.c: the plan of the
+#                           copy takes every receive right's name (the
+#                           parent's endpoints in the child's space)
+#   stdio-locks-off         sysdeps/joist/pt-setup.c: no _IO_enable_locks
+#                           (htl's own behaviour: a program's threads use a
+#                           FILE without its lock)
+#   fork-siglock-held       sysdeps/joist/_Fork.c: the parent's stop keeps
+#                           the siglock while it waits for a thread to
+#                           leave its critical section (a thread making or
+#                           finding its signal state waits for the siglock
+#                           inside one: the fork waits for ever; by chance,
+#                           2 or 4 CPUs)
+#   fork-dcell-locks-kept   sysdeps/joist/_Fork.c: the child keeps the
+#                           descriptors' cells' locks as the parent's
+#                           stopped threads held them (the child's use of
+#                           the descriptor spins for ever)
+#   fork-reused-tcb-kept    sysdeps/joist/pt-thread-alloc.c: a thread
+#                           structure htl uses again keeps its freed TCB's
+#                           pointer until pt-create.c stores the new one,
+#                           with the new kernel thread's name already in
+#                           htl's table: the parent's stop reads `crit'
+#                           from freed memory and may wait for ever (the
+#                           fork test's thread churn; by chance, 2 or 4
+#                           CPUs)
+#   fork-turn-wakes-one     sysdeps/joist/_Fork.c: the parent's stop lets
+#                           the siglock and its state's lock go for a turn
+#                           without waking every waiter: the one wake may
+#                           go to a thread it stopped, and a waiter inside
+#                           a critical section sleeps for ever, the fork
+#                           with it (the thread churn; by chance, 2 or 4
+#                           CPUs)
+#   regs-read-untouched     sysdeps/joist/joist-state.h: a thread's
+#                           registers read into a buffer not written first
+#                           (__joist_touch): after a fork the reader's
+#                           stack page is read-only and the kernel refuses
+#                           the read (thread_get_state; pthread_create's
+#                           thread_set_state, its assertion): the fork
+#                           test's register reader is refused about once
+#                           a fork (run on 2 CPUs under KVM)
+#   regs-touch-once         sysdeps/joist/joist-sys.h: such a read (and a
+#                           reply's) made once after its touch, not again
+#                           when a fork came between the touch and the
+#                           call (E_RANGE): the reader is refused some
+#                           times a boot (2 CPUs under KVM)
+#   fork-turn-siglock-waited  sysdeps/joist/_Fork.c: the parent's stop
+#                           takes the siglock back after a turn by a wait,
+#                           with no back-off: the signal thread, let run,
+#                           takes it and waits for htl's table's lock,
+#                           which the fork holds (a mutex on the Hurd;
+#                           the thread churn; by chance, 2 or 4
+#                           CPUs)
+#   fork-ending-unseen      sysdeps/joist/_Fork.c: the parent's stop
+#                           doesn't wait for threads ending: one past
+#                           htl's MACH_PORT_DEAD mark, suspended under the
+#                           name read before it, holds the names lock seen
+#                           by nobody, and the fork waits for that lock
+#                           for ever (the thread churn; by chance, 4 CPUs
+#                           emulated)
+#   fork-ending-waited      sysdeps/joist/_Fork.c: the stop waits for an
+#                           ending thread with no back-off: one waits for
+#                           htl's table's lock, which the fork holds (the
+#                           thread churn, 2 CPUs under KVM)
+#   fork-ending-not-drained sysdeps/joist/_Fork.c: the back-off takes
+#                           htl's table's lock again at once: the ending
+#                           thread woken for it never gets it (an unlock
+#                           wakes, it doesn't hand over; the thread churn,
+#                           2 CPUs under KVM)
+#   sigwait-chld-undecoded  sysdeps/joist/sigtimedwait.c: SIGCHLD's siginfo
+#                           from sigtimedwait (pending, or waited for)
+#                           without procstub's pid, status and code
+#   procstub-setpgrp-silent user/procstub/proctab.c: proc_setpgrp sends no
+#                           msg_proc_newids to the process it moved (both
+#                           marks gone: its own, and ids_after's for a
+#                           changed group; the Hurd's setpgid (0, ...)
+#                           waits for one: the child's setpgid never
+#                           returns; the host test catches it too:
+#                           setpgrp-not-told). (Removing the first alone,
+#                           as first written, changes only a setpgid to
+#                           the group a process already has, which the
+#                           fork selftest doesn't make: it survived.)
+#   procstub-held-kept      user/procstub/procstub.c: a held request's slot
+#                           (a blocking wait's reply, a proc_getmsgport)
+#                           stays taken once it is answered or dropped:
+#                           the fork selftest's waiter test, 70 waiters
+#                           killed in waitpid, runs past the 64 slots.
+#                           (The drop's alone, as first written, is
+#                           covered by waits_check, which answers a dead
+#                           waiter's held wait (ECHILD) and frees its
+#                           slot: it survived.)
+#
 # And three of sysdeps/joist/getcwd.c's leaks (Phase 7 step 4's faults 3
 # and 4), built only with GETCWD_LEAK_MUTANTS=1 in the environment or when
 # named (each is a glibc build more, and step 4's tests have not changed
@@ -207,7 +322,7 @@
 #         stubfs.elf, stubfs-extra.elf, procstub.elf, fsroot.o): the
 #         selftest's GLIBCTEST and STUBFS. OUT/NAME-wg is the copy of
 #         GLIBCWORK of each of glibc's mutants.
-#   $5... (optional) the mutants to build; without, the thirty-five (the
+#   $5... (optional) the mutants to build; without, the fifty-four (the
 #         three of getcwd's leaks too with GETCWD_LEAK_MUTANTS=1).
 # The working tree is never touched. Then, where QEMU is, from kernel/, for
 # each NAME (a build directory of its own, or make keeps the last ELFs):
@@ -266,12 +381,17 @@ stubfs_mutant() { # NAME
 
 # A procstub mutant: a copy of user/procstub, FILE changed, built by
 # stubs.sh (with the unmutated stubfs beside it).
-procstub_mutant() { # NAME FILE FIND REPLACE
+procstub_mutant() { # NAME FILE FIND REPLACE [FIND REPLACE]... (one file)
     name=$1
     rm -rf "$OUT/$name" "$OUT/$name-src"
     mkdir -p "$OUT/$name"
     cp -r "$repo/user/procstub" "$OUT/$name-src"
-    swap "$OUT/$name-src/$2" "$3" "$4" || return 1
+    f="$OUT/$name-src/$2"
+    shift 2
+    while [ $# -ge 2 ]; do
+        swap "$f" "$1" "$2" || return 1
+        shift 2
+    done
     PROCSTUB_SRC="$OUT/$name-src" sh "$here/stubs.sh" "$W" "$H" "$OUT/$name" > "$OUT/$name/stubs.log" 2>&1 ||
         { echo "$name: DID NOT BUILD ($OUT/$name/stubs.log)"; return 1; }
     cp "$BINS/glibctest.elf" "$BINS/glibctest.elf.console.o" "$OUT/$name/"
@@ -298,6 +418,11 @@ glibc_mutant() { # NAME FILE FIND REPLACE [FILE FIND REPLACE]...
     shift
     while [ $# -ge 3 ]; do
         swap "$M/src/glibc-2.43/sysdeps/joist/$1" "$2" "$3" || return 1
+        # (A header: every file of Joist's made again. glibc's objects of
+        # the RPC stubs, Joist's RPC_*.c among them, have no dependency
+        # files (mach/ and hurd/ keep only .o.dt), so make wouldn't see a
+        # header change and would keep the old object: seen, p7-fork2.)
+        case $1 in *.h) touch "$M"/src/glibc-2.43/sysdeps/joist/*.c ;; esac
         shift 3
     done
     (cd "$M/build" && make -k -j"${MUTATE_JOBS:-4}" > "$OUT/$name/make.log" 2>&1) ||
@@ -514,6 +639,103 @@ MUTANT_STOPS=check
   __asm__ volatile ("pxor %%xmm0, %%xmm0" : : : "xmm0");
 ' || r=1
 MUTANT_STOPS=
+# Phase 7 step 6.
+! wanted fork-proc-port-by-index || glibc_mutant fork-proc-port-by-index _Fork.c \
+    '	  && __joist_sys (JOIST_SYS_CAP_GIVE, n_task, newproc, proc,' \
+    '	  && __joist_sys (JOIST_SYS_CAP_GIVE, n_task, newproc, INIT_PORT_PROC,' || r=1
+! wanted fork-sig-global-receiver || glibc_mutant fork-sig-global-receiver hurdsig.c \
+    '	s->actions[0].sa_handler = SIG_DFL;
+	__spin_unlock (&s->lock);' '	__spin_unlock (&s->lock);' || r=1
+! wanted fork-thread-ids-reused || glibc_mutant fork-thread-ids-reused _Fork.c \
+    '      __pthread_enqueue (&fork_dead_threads, t);' '      __pthread_enqueue (&__pthread_free_threads, t);' || r=1
+! wanted fork-fpu-not-restored || glibc_mutant fork-fpu-not-restored _Fork.c \
+    '	 "	ldmxcsr 64(%rdi)\n"
+	 "	fldcw 68(%rdi)\n"
+' '' || r=1
+! wanted fork-names-receive-copied || glibc_mutant fork-names-receive-copied joist-names.c \
+    '	  c = e->minted && e->refs > 0 && e->set == 0 && e->ep == 0;' '	  c = 1;' || r=1
+! wanted stdio-locks-off || glibc_mutant stdio-locks-off pt-setup.c '  _IO_enable_locks ();
+' '' || r=1
+! wanted fork-siglock-held || glibc_mutant fork-siglock-held _Fork.c \
+    '      __spin_unlock (&ss->lock);
+      __mutex_unlock (&_hurd_siglock);
+      /* Every waiter' '      __spin_unlock (&ss->lock);
+      /* Every waiter' _Fork.c \
+    '      for (unsigned int tries = 0;; tries++)
+	{
+' '      for (;;)
+	{
+' _Fork.c \
+    '	  if (__mutex_trylock (&_hurd_siglock))
+	    {
+	      if (__spin_try_lock (&ss->lock))
+		break;
+	      __mutex_unlock (&_hurd_siglock);
+	    }
+	  if (tries >= STOP_TRIES)
+	    return 1;
+' '	  __spin_lock (&ss->lock);
+	  break;
+' || r=1
+! wanted fork-dcell-locks-kept || glibc_mutant fork-dcell-locks-kept _Fork.c \
+    '	__spin_lock_init (&_hurd_dtable[i]->port.lock);
+	__spin_lock_init (&_hurd_dtable[i]->ctty.lock);' '	;' || r=1
+! wanted fork-reused-tcb-kept || glibc_mutant fork-reused-tcb-kept pt-thread-alloc.c \
+    '  thread->tcb = NULL;
+' '' || r=1
+! wanted fork-turn-wakes-one || glibc_mutant fork-turn-wakes-one _Fork.c \
+    '      lll_wake (ss->lock, GSYNC_BROADCAST);
+      lll_wake (*(int *) &_hurd_siglock, GSYNC_BROADCAST);
+' '' || r=1
+! wanted fork-turn-siglock-waited || glibc_mutant fork-turn-siglock-waited _Fork.c \
+    '      for (unsigned int tries = 0;; tries++)
+	{
+' '      for (;;)
+	{
+' _Fork.c \
+    '	  if (__mutex_trylock (&_hurd_siglock))
+	    {
+	      if (__spin_try_lock (&ss->lock))
+		break;
+	      __mutex_unlock (&_hurd_siglock);
+	    }
+	  if (tries >= STOP_TRIES)
+	    return 1;
+' '	  __mutex_lock (&_hurd_siglock);
+	  if (__spin_try_lock (&ss->lock))
+	    break;
+	  __mutex_unlock (&_hurd_siglock);
+' || r=1
+! wanted fork-ending-unseen || glibc_mutant fork-ending-unseen _Fork.c \
+    '      if (__atomic_load_n (&__joist_threads_ending, __ATOMIC_SEQ_CST) != 0)
+' '      if (0)
+' || r=1
+! wanted fork-ending-waited || glibc_mutant fork-ending-waited _Fork.c \
+    '	  if (ending >= STOP_ENDING)
+' '	  if (ending >= STOP_ENDING && 0)
+' || r=1
+! wanted fork-ending-not-drained || glibc_mutant fork-ending-not-drained _Fork.c \
+    '	       drain < STOP_DRAIN
+' '	       0 && drain < STOP_DRAIN
+' || r=1
+! wanted regs-read-untouched || glibc_mutant regs-read-untouched joist-state.h \
+    '      __joist_touch (j, sizeof *j);	/* after a fork (joist-sys.h) */
+' '' || r=1
+! wanted regs-touch-once || glibc_mutant regs-touch-once joist-sys.h \
+    '#define JOIST_TOUCH_TRIES	4' '#define JOIST_TOUCH_TRIES	1' || r=1
+! wanted sigwait-chld-undecoded || glibc_mutant sigwait-chld-undecoded sigtimedwait.c \
+    '      joist_chld_info (w->signo, detail->code, info);
+' '' sigtimedwait.c '		joist_chld_info (signo, code, info);
+' '' || r=1
+! wanted procstub-setpgrp-silent || procstub_mutant procstub-setpgrp-silent proctab.c \
+    '    p->newids = 1; /* (told even if its group is the same, as the Hurd'"'"'s) */
+    ids_after(t, &b);
+' '' || r=1
+! wanted procstub-held-kept || procstub_mutant procstub-held-kept procstub.c \
+    '                __joist_mig_reply_drop(held[h].reply);
+                held[h].kind = HELD_FREE;' '                __joist_mig_reply_drop(held[h].reply);' \
+    '    (void)__joist_mig_reply_held(held[h].reply, &out_msg);
+    held[h].kind = HELD_FREE;' '    (void)__joist_mig_reply_held(held[h].reply, &out_msg);' || r=1
 # Step 4's getcwd leaks: with GETCWD_LEAK_MUTANTS=1, or named.
 leak() { [ "$ONLY" != "  " ] && wanted "$1" || { [ "$ONLY" = "  " ] && [ "${GETCWD_LEAK_MUTANTS:-0}" = 1 ]; }; }
 ! leak getcwd-root-identity-leaks || glibc_mutant getcwd-root-identity-leaks getcwd.c \

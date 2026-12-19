@@ -37,6 +37,7 @@
    mm is made while it is held: what is to be unmapped is taken off the
    list under it and unmapped after.  */
 static struct joist_stack *idle;
+unsigned int __joist_threads_ending;
 __libc_lock_define_initialized (static, idle_lock)
 
 static struct joist_thread *
@@ -151,6 +152,31 @@ __joist_stack_flush (void)
   struct joist_stack *out = over_limit (0, 0);
   idle_leave (self);
   return unmap_chain (out);
+}
+
+/* fork's child (Phase 7 step 6, the design's item 4 and step 5 part 2's
+   item 8), its one thread, before any other: the parent's other threads
+   are not in the child, and none of them will make its last store.  Every
+   stack on the list is off (its thread was ending in the parent), and
+   each other thread's stack REC is put on it, off.  The lock as new: no
+   thread held it (_Fork stopped none inside a critical section).  */
+void
+__joist_stack_fork_child (void)
+{
+  __libc_lock_init (idle_lock);
+  for (struct joist_stack *r = idle; r != NULL; r = r->next)
+    __atomic_store_n (&r->off, 1, __ATOMIC_RELAXED);
+}
+
+void
+__joist_stack_adopt (struct joist_stack *rec)
+{
+  for (struct joist_stack *r = idle; r != NULL; r = r->next)
+    if (r == rec)
+      return;
+  __atomic_store_n (&rec->off, 1, __ATOMIC_RELAXED);
+  rec->next = idle;
+  idle = rec;
 }
 
 /* __joist_thread_last (WORD, THREAD, FIRST): every operand of the calls is

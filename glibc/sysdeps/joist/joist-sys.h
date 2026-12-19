@@ -85,6 +85,37 @@ __joist_sys (uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
   return rax;
 }
 
+/* Every page of [P, P + N) written once, its bytes unchanged (an atomic
+   add of 0: a write access that loses no other thread's store), before a
+   call that has the kernel write there (Phase 7 step 6).  The kernel
+   writes user memory only through a writable mapping and takes no fault
+   (copy_to_user, hk_copy_msg): a private page mm's clone made read-only
+   for a fork (0011) is refused (E_RANGE) or, an IPC buffer's, skipped,
+   until the task's own write has copied it.  The touch is no promise: a
+   fork between it and the call makes the page read-only again (the caller
+   stopped there, outside any critical section), so a call refused with
+   E_RANGE is touched and made again (JOIST_TOUCH_TRIES times at most: a
+   name out of range is refused with E_RANGE too).  Seen: thread_get_state
+   and pthread_create's thread_set_state refused about once a fork in a
+   thread reading registers while the parent forked (the fork test, 2 CPUs
+   under KVM).  */
+#define JOIST_E_RANGE		1
+#define JOIST_TOUCH_TRIES	4
+static inline void __attribute__ ((unused))
+__joist_touch (void *p, size_t n)
+{
+  if (n == 0)
+    return;
+  uintptr_t a = (uintptr_t) p, last = a + n - 1;
+  for (;;)
+    {
+      __atomic_fetch_add ((unsigned char *) a, 0, __ATOMIC_RELAXED);
+      if ((a | 4095u) >= last)
+	break;
+      a = (a | 4095u) + 1;
+    }
+}
+
 /* The clock call (56): the monotonic time in nanoseconds since boot, and
    the number of CPUs.  Always OK.  */
 static inline void

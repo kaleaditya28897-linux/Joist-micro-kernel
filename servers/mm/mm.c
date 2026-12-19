@@ -861,6 +861,25 @@ static uint64_t lend_tables(uint32_t t, uint64_t slot)
     if (run != 0 && j_space_donate(slot, run) == J_OK) {
         return MM_OK;
     }
+    if (run != 0) {
+        /* The task that had this index may still be being destroyed:
+         * collect() deletes its capability, and the kernel finishes the
+         * destruction on its own time (abi.md, "Who finishes it"), the
+         * run still lent to the dead space until then. Finished here, on
+         * the caller's time, and lent again. Before, a new run was taken
+         * and the old one lost to mm for good: a parent forking and
+         * reaping fast ran mm out of runs after some 40 children
+         * (Phase 7 step 6; the owner, 2026-12-19). */
+        int more = 1;
+        for (unsigned i = 0; more && i < 1000u; i++) {
+            if (j_continue(0, &more) != J_OK) {
+                break;
+            }
+        }
+        if (j_space_donate(slot, run) == J_OK) {
+            return MM_OK;
+        }
+    }
     run = table_run_new();
     if (run == 0) {
         return MM_E_NOMEM;

@@ -40,6 +40,13 @@
 #   built with GT_PROC and gives the test a process port, so glibc starts
 #   its signal thread and signals work. Without it: no process port, as
 #   before.
+#   GT_FORK (with GT_PROC; Phase 7 step 6): not empty, the image of
+#   kernel/test/selftest.sh's fork runs, so that a test's fork works: the
+#   program's pages moved into mm before it starts (GT_MM_IMAGE), mm's 48
+#   task records and a child's quota of 128, the kernel's threads, leaves
+#   and badge accounts as there, mm's pool 32768 pages (GT_MMFLAGS, if
+#   set, still wins), and glibcroot's own stack (32 pages: GT_MM_IMAGE's
+#   stage is placed for it), not the 768 pages given otherwise.
 # Run from anywhere; it builds the kernel and glibcroot here first.
 set -eu
 TESTS=$(cd "$1" && pwd)
@@ -94,15 +101,24 @@ if [ -n "${GT_STUBFS:-}" ]; then
         # A fourth task: the sizes of the selftest's signals image (with
         # the ones below the root's task_create is refused, JOIST_E_NOMEM).
         GT_KSIZES=${GT_KSIZES:--DJOIST_MAX_OBJECTS=8192u -DJOIST_MAX_CSPACES=64u -DJOIST_MAX_THREADS=128u -DJOIST_MAX_LEAVES=256u -DJOIST_MAX_REGIONS=128u -DROOT_BUDGET=16384u}
+        if [ -n "${GT_FORK:-}" ]; then
+            b=build/glibc-tests-fork
+            pool="-DGT_POOL_PAGES=32768u -DGT_MM_TABLES=160u"
+            GT_UEXTRA="-DGT_MM_IMAGE -DGT_TREE_TASKS=36u -DLD_LOG=8192u $GT_UEXTRA"
+            GT_MMFLAGS=${GT_MMFLAGS:--DMM_MAX_TASKS=48u -DMM_TASK_PAGES=16384u -DMM_PAGES=32768u -DMM_CHILD_QUOTA=128u}
+            GT_KSIZES=-DJOIST_MAX_OBJECTS=8192u\ -DJOIST_MAX_CSPACES=64u\ -DJOIST_MAX_THREADS=256u\ -DJOIST_MAX_LEAVES=512u\ -DJOIST_MAX_REGIONS=128u\ -DJOIST_MAX_BADGE_ACCTS=1024u\ -DROOT_BUDGET=16384u
+            GT_KEXTRA="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=40960u ${GT_KEXTRA:-}"
+            runpool=""
+        fi
     fi
 fi
 # Afresh: make doesn't see flags change.
 rm -rf "$K/$b" "$K/../user/$b"
 # shellcheck disable=SC2086
 (cd "$K" && make -s BUILD=$b ROOT_TASK=glibcroot MODULES="$mods" $fsmake \
-    UEXTRA="-DGT_POOL_PAGES=16384u -DGT_MM_TABLES=80u -DGT_STACK_PAGES=768u ${GT_UEXTRA:-}" \
+    UEXTRA="${pool:--DGT_POOL_PAGES=16384u -DGT_MM_TABLES=80u -DGT_STACK_PAGES=768u} ${GT_UEXTRA:-}" \
     MMFLAGS="${GT_MMFLAGS:--DMM_MAX_TASKS=4u -DMM_TASK_PAGES=16384u -DMM_PAGES=16384u}" \
-    KEXTRA="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=20480u ${GT_KEXTRA:-}" \
+    KEXTRA="${runpool--DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=20480u} ${GT_KEXTRA:-}" \
     KSIZES="${GT_KSIZES:--DJOIST_MAX_OBJECTS=2560u -DJOIST_MAX_CSPACES=64u -DJOIST_MAX_THREADS=128u -DJOIST_MAX_LEAVES=256u -DJOIST_MAX_REGIONS=128u}" \
     USER_BUILD=$b GLIBCTEST="$first" GLIBC_CONSOLE="$CONSOLE" $b/joist.iso > "$OUT/build.log" 2>&1) ||
     { echo "build failed: $OUT/build.log"; exit 1; }
