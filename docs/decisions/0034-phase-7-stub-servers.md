@@ -150,3 +150,26 @@ builds them:
   would have bought the process's port: the power to mark its exit, to
   replace its message port, and, by holding the port, to keep its death
   from being seen (a death is the port's last sender gone).
+
+## Amendment (2026-12-19, accepted by the owner with Phase 7 step 7's design)
+
+`execstub` and the calls to it, as step 7's design (`docs/phase7-plan.md`)
+builds them. A Joist message carries at most two capabilities, so the
+Hurd's calls with arrays of rights can't be carried as they are.
+
+- **The caller fills the new task.** `execve` and `posix_spawn` make an
+  empty task through `mm` and put the program's ports in it themselves. The
+  port arrays of `file_exec_paths` and `exec_exec_paths` are numbers: the
+  new task's slots. glibc's `_hurd_exec_paths` and the end of `__spawni`
+  are therefore Joist's, not the Hurd's as "Consequences" said.
+- **`execstub` builds memory only**, through a capability to `mm` (a
+  *builder*) that acts on that one empty task until it is built. It holds
+  no descriptor of the program's and no control of its task, and keeps
+  nothing between requests.
+- **`exec_startup_get_info` isn't served:** the start-up data is written on
+  the new program's stack, where `hurdstartup.c` reads it already.
+- **`execve` gives the process a new task** (`proc_reassign`, added to
+  `procstub`'s list with `proc_mark_exec`), not the old one emptied.
+- **Not possible this way:** a set-user-ID program, whose caller must not
+  control it. Phase 8, with users, decides how its exec server gets the
+  rights.
