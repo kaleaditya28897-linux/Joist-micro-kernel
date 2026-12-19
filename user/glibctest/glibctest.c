@@ -20,7 +20,9 @@
  * "iobench", "tlsbench" measurements; Phase 7 step 3's "abort" (abort.c:
  * critical sections and aborted waits) and "abortbench" (abortbench.c);
  * Phase 7 step 5, part 2's "stacks", "stackloop", "stacksmain",
- * "stacksown" and "stackskill" (stacks.c: threads' stacks freed). */
+ * "stacksown" and "stackskill" (stacks.c: threads' stacks freed); Phase 7
+ * step 6's "fork", "forkanon", "forkfill", "forkbench1" and "forkbench64"
+ * (fork.c). */
 #include <errno.h>
 #include <mach.h>
 #include <malloc.h>
@@ -55,6 +57,7 @@ int abortbench(void);
 int files_mode(const char *mode);
 int signals_mode(const char *mode);
 int stacks_mode(const char *mode);
+int fork_mode(const char *mode);
 
 static void check(int ok, const char *what)
 {
@@ -389,6 +392,9 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && strcmp(argv[1], "tlsbench") == 0) {
         return tlsbench();
+    }
+    if (argc == 2 && strncmp(argv[1], "fork", 4) == 0) {
+        return fork_mode(argv[1]);
     }
     if (argc == 2 && strcmp(argv[1], "abort") == 0) {
         return abort_mode();

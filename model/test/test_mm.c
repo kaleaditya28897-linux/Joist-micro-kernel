@@ -2401,6 +2401,130 @@ JT_TEST(mm_clone_in_a_tree_full_of_its_own_cache)
     JT_CHECK(g->pages + g->tables <= g->ceil && clean());
 }
 
+/* A fork of a task whose kernel regions span more 2 MiB tables than the
+ * child's first run and the runs its pages took leave room for: the
+ * regions' maps grow the child's tables as a page's map does (grow_tables).
+ * Until then such a clone failed, MM_E_KERNEL, every time: glibc's
+ * processes, their region tables past the child's 16 pages, never forked
+ * (Phase 7 step 6; the owner, 2026-12-19). */
+#define KL (64u * JOIST_PT_ENTRIES)
+JT_TEST(mm_clone_region_maps_grow_the_childs_tables)
+{
+    setup();
+    grow_world(4);
+    JT_REQUIRE(joist_frame_split(&k, root, MEMC, 6, 12) == JOIST_OK &&
+               joist_task_create(&k, root, 20, TC) == JOIST_OK &&
+               joist_space_donate(&k, root, TC, MEMC) == JOIST_OK && mm_task_add_child(&m, TC, e, &c) == MM_OK);
+    C = k.obj[k.cs[root].slot[TC].obj - 1u].target - 1u;
+    /* E: span 0 (its 6 lent pages), span 1 (a run of 16: 14 left), a
+     * region's 4 tables mapped (8 more), spans 2-4 (the run full), span 5
+     * (a second run). */
+    JT_REQUIRE(span_fault(0) == 1 && span_fault(1) == 1);
+    JT_REQUIRE(mm_region_new(&m, e, KL, 4, MM_W, RS) == MM_OK);
+    uint32_t x;
+    JT_REQUIRE(mm_region_grow(&m, e, RS, 4, &x) == MM_OK);
+    for (unsigned i = 0; i < 4; i++) {
+        JT_REQUIRE(joist_region_map(&k, E, RS, x, i, 1, KL + (uint64_t)i * JOIST_PT_ENTRIES, JOIST_MAP_W) ==
+                   JOIST_OK);
+        seen_in(E, KL + (uint64_t)i * JOIST_PT_ENTRIES)[7] = (uint8_t)(0x60u + i);
+    }
+    for (unsigned i = 2; i <= 5; i++) {
+        JT_REQUIRE(span_fault(i) == 1);
+    }
+    JT_REQUIRE(m.task[e].ngrow == 2);
+    /* C: its pages take its 6 and 10 of a run; the region's 4 tables need 8. */
+    JT_CHECK(mm_clone(&m, e, c) == MM_OK);
+    JT_CHECK(m.task[c].ngrow == 2);
+    for (unsigned i = 0; i < 4; i++) {
+        uint64_t va = KL + (uint64_t)i * JOIST_PT_ENTRIES;
+        JT_CHECK(pte_in(C, va) != 0 && seen_in(C, va) != seen_in(E, va) && seen_in(C, va)[7] == 0x60u + i);
+    }
+    for (unsigned i = 0; i <= 5; i++) {
+        JT_CHECK(pte_in(C, 0x400 + (uint64_t)i * JOIST_PT_ENTRIES) != 0);
+    }
+    JT_CHECK(clean());
+}
+#undef KL
+
+/* E (grow_world) with its first run of tables full and 24 clean cached
+ * pages of its own (files 0, 1, 2 and 4, 6 each, at 0x6400, one span), read
+ * after T's 6 (file 5: another tree's, the oldest); its ceiling where it is
+ * now and `slack` more. */
+static void own_cache_world(uint64_t slack)
+{
+    file_world();
+    grow_world(3);
+    m.low = 0; /* (only the ceiling evicts here) */
+    uint64_t code;
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, 0, 5) == MM_OK);
+    for (uint64_t p = 0; p < 6; p++) {
+        JT_REQUIRE(fault_f(t, 0x400 + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    }
+    for (unsigned i = 0; i <= 2; i++) {
+        JT_REQUIRE(span_fault(i) == 1);
+    }
+    static const unsigned files[4] = {0, 1, 2, 4};
+    for (unsigned i = 0; i < 4; i++) {
+        JT_REQUIRE(mapf(e, 0x6400 + 0x10u * i, 6, 0, 0, files[i]) == MM_OK);
+        for (uint64_t p = 0; p < 6; p++) {
+            JT_REQUIRE(fault_f(e, 0x6400 + 0x10u * i + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+        }
+    }
+    for (unsigned i = 3; i <= 7; i++) {
+        JT_REQUIRE(span_fault(i) == 1); /* the run's last 10 pages */
+    }
+    const struct mm_tree *g = &m.tree[m.task[e].tree];
+    JT_REQUIRE(m.task[e].ngrow == 1 && g->tables == MM_TABLE_GROW && g->pages == 8u + 24u);
+    JT_REQUIRE(mm_set_limit(&m, e, 0, g->pages + g->tables + slack, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(m.evicted == 0 && clean());
+}
+
+/* A fault in a new span by a tree at its ceiling, most of it its own clean
+ * cached pages: the span's tables need a run (grow_tables), and those pages
+ * give way to it, as to a page and to a clone's runs (the owner,
+ * 2026-12-16). Until then the fault was refused. */
+JT_TEST(mm_tables_for_a_fault_in_a_tree_full_of_its_own_cache)
+{
+    if (JOIST_MAX_BADGE_ACCTS < 6u) {
+        return; /* (as above) */
+    }
+    own_cache_world(1); /* (the page itself fits) */
+    const struct mm_tree *g = &m.tree[m.task[e].tree];
+    JT_CHECK(span_fault(8) == 1);
+    JT_CHECK(m.task[e].ngrow == 2 && g->tables == 2u * MM_TABLE_GROW && g->pages + g->tables <= g->ceil);
+    JT_CHECK(pte_in(E, 0x400 + 8u * JOIST_PT_ENTRIES) != 0);
+    JT_CHECK(m.evicted == MM_TABLE_GROW && clean()); /* no more than the run took */
+    for (uint64_t p = 0; p < 6; p++) {
+        JT_CHECK(cached(5, p) >= 0 && pte(0x400 + p) != 0); /* T's untouched */
+        JT_CHECK(cached(0, p) < 0 && cached(1, p) < 0 && cached(4, p) >= 0); /* the oldest went */
+    }
+    /* One evicted is read again, at the ceiling still. */
+    uint64_t code;
+    JT_CHECK(fault_f(e, 0x6400, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_CHECK(seen_in(E, 0x6400) != NULL && seen_in(E, 0x6400)[3] == pattern(0, 0, 3));
+    JT_CHECK(g->pages + g->tables <= g->ceil && clean());
+}
+
+/* As above, the fault's page a cached one, the oldest of the tree's: it is
+ * not the one that gives way (the fault maps it, with no read). */
+JT_TEST(mm_tables_for_a_fault_keep_the_page_it_maps)
+{
+    if (JOIST_MAX_BADGE_ACCTS < 6u) {
+        return; /* (as above) */
+    }
+    own_cache_world(1);
+    const struct mm_tree *g = &m.tree[m.task[e].tree];
+    JT_REQUIRE(mapf(e, 0x6600, 6, 0, 0, 0) == MM_OK); /* file 0 again, in a new span */
+    int64_t p = cached(0, 0);
+    unsigned reads = sim.calls[MM_PG_READ];
+    uint64_t code;
+    JT_CHECK(fault_f(e, 0x6600, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_CHECK(m.task[e].ngrow == 2 && g->tables == 2u * MM_TABLE_GROW && g->pages + g->tables <= g->ceil);
+    JT_CHECK(cached(0, 0) == p && sim.calls[MM_PG_READ] == reads && m.pg[p].refs == 2);
+    JT_CHECK(seen_in(E, 0x6600) != NULL && seen_in(E, 0x6600)[3] == pattern(0, 0, 3));
+    JT_CHECK(m.evicted == MM_TABLE_GROW - 1u && cached(0, 1) < 0 && clean());
+}
+
 /* ---- a clone's file mappings (Phase 7 step 6, item 2): the child counted
  * wherever its parent is ---- */
 

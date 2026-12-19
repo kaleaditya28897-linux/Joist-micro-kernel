@@ -15,8 +15,12 @@ ld {
     __joist_brk_hold; __joist_brk_grow;
     __joist_mig_reply_read; __joist_mig_reply_write;
     __joist_mig_receive; __joist_mig_reply_receive; __joist_mig_reply;
+    __joist_mig_reply_hold; __joist_mig_reply_held; __joist_mig_reply_drop;
     __joist_nosenders_bind; __joist_nosenders_wait; __joist_nosenders_next;
     __joist_ipc_make; __joist_ipc_free;
+    # Phase 7 step 6: fork's child (_Fork.c).
+    __joist_mig_fork_child; __joist_sync_fork_child;
+    __jn_fork_plan; __jn_fork_child; __jn_fork_lost; __joist_names_read;
     # Threads' notifications and the gsync calls (joist-sync.c).
     __joist_thread0; __joist_thread_make; __joist_thread_free;
     __joist_thread_free_last;

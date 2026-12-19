@@ -93,6 +93,18 @@ extern void __joist_stack_idle (struct joist_stack *rec) attribute_hidden;
    new one): how many.  */
 extern unsigned int __joist_stack_flush (void) attribute_hidden;
 
+/* fork's child (_Fork.c, Phase 7 step 6): every stack on the list off,
+   and another thread's stack REC put on it, off (once).  The child's one
+   thread only, before it makes another.  */
+extern void __joist_stack_fork_child (void) attribute_hidden;
+extern void __joist_stack_adopt (struct joist_stack *rec) attribute_hidden;
+
+/* How many threads are ending: counted before htl's entry for the thread
+   says MACH_PORT_DEAD, and no longer once the thread is past its last
+   lock (pt-thread-terminate.c).  From the mark on a fork's stop neither
+   suspends the thread nor sees it, so it waits until the count is 0
+   (_Fork.c's stop_others).  */
+extern unsigned int __joist_threads_ending attribute_hidden;
 /* The calling thread's last instructions: 1 stored in the byte at WORD
    (its stack's record's OFF, or its structure's `terminated'), then the
    kernel's delete of its own capability THREAD, which ends it; for the

@@ -382,6 +382,9 @@ struct mm {
                          * whose fault waited for one gets to use it (no livelock) */
     uint64_t own;       /* pages charged to mm itself (MM_TREE_MM) */
     uint32_t low;       /* eviction's low mark: MM_LOW, a test may set it */
+    uint64_t tables_short; /* the pages by which a table run (grow_tables) last overran its
+                            * tree's ceiling, 0 if none did: a fault evicts them and tries
+                            * again (fault_tables) */
     /* Counted (reported; never reset). */
     uint64_t lost_dirty;   /* dirty pages dropped: their server dead */
     uint64_t wb_errors;    /* write-backs the pager refused */

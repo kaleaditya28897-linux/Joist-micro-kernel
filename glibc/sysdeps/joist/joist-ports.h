@@ -60,6 +60,11 @@ rtld_hidden_proto (__jn_pinned)
 /* (Phase 7 step 5: the signal thread tells its ports apart by it.)  */
 rtld_hidden_proto (__jn_badge)
 rtld_hidden_proto (__jn_unpin)
+/* (Phase 7 step 6: fork, _Fork.c in libc.)  */
+rtld_hidden_proto (__jn_fork_plan)
+rtld_hidden_proto (__jn_fork_child)
+rtld_hidden_proto (__jn_fork_lost)
+rtld_hidden_proto (__joist_names_read)
 /* MIG's runtime (joist-mig.c, joist_mig.h): one in a program, as the
    table.  */
 struct joist_mig_msg;
@@ -105,6 +110,15 @@ extern int __joist_mig_reply (struct joist_mig_msg *out);
 rtld_hidden_proto (__joist_mig_receive)
 rtld_hidden_proto (__joist_mig_reply_receive)
 rtld_hidden_proto (__joist_mig_reply)
+/* A request answered later (Phase 7 step 6, procstub): held (its reply
+   capability in a reply object, *HELD), answered, or dropped.  */
+extern int __joist_mig_reply_hold (mach_port_t *held);
+extern int __joist_mig_reply_held (mach_port_t held,
+				   struct joist_mig_msg *out);
+extern void __joist_mig_reply_drop (mach_port_t held);
+rtld_hidden_proto (__joist_mig_reply_hold)
+rtld_hidden_proto (__joist_mig_reply_held)
+rtld_hidden_proto (__joist_mig_reply_drop)
 /* No-senders for a port set (joist-mig.c; libports' notifier): a
    notification bound to its endpoint, in a pinned name *NOTIF; a wait on
    it (0, or EINTR); the next badge that lost its last sender, 0 if none,
@@ -149,6 +163,12 @@ extern void __joist_sc_unmade (void);
 /* A thread's IPC buffer made, given back (joist-mig.c).  */
 extern int __joist_ipc_make (struct joist_thread *t);
 extern void __joist_ipc_free (struct joist_thread *t);
+/* fork's child (Phase 7 step 6): joist-mig.c's locks as new, the
+   regions' names mm gave it (at most 3, in KEEP: how many); joist-sync.c's
+   kept contexts gone, the thread's notification and the futex buckets
+   made again (_Fork.c).  */
+extern int __joist_mig_fork_child (uint32_t *keep);
+extern int __joist_sync_fork_child (struct joist_thread *self);
 /* thread_terminate's two halves (RPC_thread_terminate.c): the name
    forgotten, then the kernel's calls alone.  */
 extern kern_return_t __joist_thread_forget (thread_t thread);
@@ -197,6 +217,8 @@ rtld_hidden_proto (__joist_sc_grow)
 rtld_hidden_proto (__joist_sc_unmade)
 rtld_hidden_proto (__joist_ipc_make)
 rtld_hidden_proto (__joist_ipc_free)
+rtld_hidden_proto (__joist_mig_fork_child)
+rtld_hidden_proto (__joist_sync_fork_child)
 rtld_hidden_proto (__joist_thread_forget)
 rtld_hidden_proto (__joist_thread_end)
 rtld_hidden_proto (__joist_gsync_wait_call)

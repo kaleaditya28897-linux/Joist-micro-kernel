@@ -122,7 +122,7 @@
 
 == parent-unchecked proctab.c
 -- find
-    if (parent != -1 && !valid(t, parent)) {
+    if (parent != -1 && (!valid(t, parent) || t->p[parent].zombie)) {
         return -1;
     }
 -- replace
@@ -149,3 +149,212 @@
         return -1; /* no pid left: never used again */
     }
 -- replace
+
+# Phase 7 step 6 (fork, wait, SIGCHLD; the design's item 5): each takes
+# away one rule of a fork's child, a zombie, a wait or a notice
+# (test_proctab.c's test_child, test_wait, test_died, test_notice and the
+# random run's model).
+
+== died-not-a-zombie proctab.c
+-- find
+        p->zombie = 1;
+-- replace
+        (void)0;
+
+== died-no-sigkill-status proctab.c
+-- find
+p->status = 9; /* killed by SIGKILL
+-- replace
+p->status = 0; /* killed by SIGKILL
+
+== died-orphan-zombie-kept proctab.c
+-- find
+            if (c->zombie || !c->given) {
+-- replace
+            if (!c->given) {
+
+== died-unfinished-fork-kept proctab.c
+-- find
+            if (c->zombie || !c->given) {
+-- replace
+            if (c->zombie) {
+
+== died-children-not-to-pid-1 proctab.c
+-- find
+                c->ppid = 1;
+-- replace
+                (void)0;
+
+== wait-stop-told-twice proctab.c
+-- find
+c->reported = 1;
+-- replace
+(void)0;
+
+== wait-zombie-not-reaped proctab.c
+-- find
+t->p[k] = (struct pt_proc){0}; /* waited for: gone */
+-- replace
+(void)0;
+
+== wait-no-echild proctab.c
+-- find
+    if (!any) {
+-- replace
+    if (0) {
+
+== wait-nohang-waits proctab.c
+-- find
+return (options & PT_WNOHANG) ? t->e.eagain : PT_WAIT_LATER;
+-- replace
+return PT_WAIT_LATER;
+
+== wait-group-unchecked proctab.c
+-- find
+pid == 0 ? c->pgrp != me->pgrp
+-- replace
+pid == 0 ? 0
+
+== child-task-twice proctab.c
+-- find
+return t->e.ebusy;
+-- replace
+(void)0;
+
+== pid2task-zombie-task proctab.c
+-- find
+        *q = -1;
+-- replace
+        *q = k;
+
+== stop-notice-despite-nocldstop proctab.c
+-- find
+if (par >= 0 && !t->p[par].nostopchild) {
+-- replace
+if (par >= 0) {
+
+== new-child-of-zombie proctab.c
+-- find
+(!valid(t, parent) || t->p[parent].zombie)
+-- replace
+(!valid(t, parent))
+
+== task2proc-not-given proctab.c
+-- find
+            t->p[k].given = 1;
+-- replace
+            (void)0;
+
+== task2proc-of-a-stranger proctab.c
+-- find
+            if ((int)k != i && (t->p[k].given || t->p[k].ppid != t->p[i].pid)) {
+-- replace
+            if ((int)k != i && t->p[k].given) {
+
+== task2proc-given-twice proctab.c
+-- find
+            if ((int)k != i && (t->p[k].given || t->p[k].ppid != t->p[i].pid)) {
+-- replace
+            if ((int)k != i && t->p[k].ppid != t->p[i].pid) {
+
+== task2proc-not-its-own proctab.c
+-- find
+            if ((int)k != i && (t->p[k].given || t->p[k].ppid != t->p[i].pid)) {
+-- replace
+            if (t->p[k].given || t->p[k].ppid != t->p[i].pid) {
+
+== notice-not-taken proctab.c
+-- find
+            p->notice = 0;
+            *pid = p->n_pid;
+-- replace
+            *pid = p->n_pid;
+
+# proc_setpgrp and msg_proc_newids (Phase 7 step 6: a fork's child's
+# setpgid).
+
+== setpgrp-of-a-stranger proctab.c
+-- find
+    if (q < 0 || t->p[q].zombie || (q != i && t->p[q].ppid != t->p[i].pid)) {
+-- replace
+    if (q < 0 || t->p[q].zombie) {
+
+== setpgrp-of-a-zombie proctab.c
+-- find
+    if (q < 0 || t->p[q].zombie || (q != i && t->p[q].ppid != t->p[i].pid)) {
+-- replace
+    if (q < 0 || (q != i && t->p[q].ppid != t->p[i].pid)) {
+
+== setpgrp-negative-group proctab.c
+-- find
+    if (pgid < 0) {
+        return t->e.einval;
+    }
+    int q = named(t, i, pid);
+-- replace
+    int q = named(t, i, pid);
+
+== setpgrp-of-a-leader proctab.c
+-- find
+    if (p->sid == p->pid || p->sid != t->p[i].sid) {
+-- replace
+    if (p->sid != t->p[i].sid) {
+
+== setpgrp-across-sessions proctab.c
+-- find
+    if (p->sid == p->pid || p->sid != t->p[i].sid) {
+-- replace
+    if (p->sid == p->pid) {
+
+== setpgrp-into-any-group proctab.c
+-- find
+            if (t->p[k].used && t->p[k].pgrp == pgid && t->p[k].sid == t->p[i].sid) {
+-- replace
+            if (t->p[k].used && t->p[k].pgrp == pgid) {
+
+== setpgrp-not-told proctab.c
+-- find
+    p->newids = 1; /* (told even if its group is the same, as the Hurd's) */
+-- replace
+    (void)0;
+
+== newids-orphaned-unwatched proctab.c
+-- find
+            (p->ppid != b->ppid[k] || p->pgrp != b->pgrp[k] || o[k] != b->orphaned[k])) {
+-- replace
+            (p->ppid != b->ppid[k] || p->pgrp != b->pgrp[k])) {
+
+== newids-orphan-untold proctab.c
+-- find
+                c->ppid = 1;
+            }
+            changed = 1;
+        }
+    }
+    ids_after(t, &b);
+-- replace
+                c->ppid = 1;
+            }
+            changed = 1;
+        }
+    }
+
+== newids-reap-untold proctab.c
+-- find
+            t->p[k] = (struct pt_proc){0}; /* waited for: gone */
+            ids_after(t, &b);
+-- replace
+            t->p[k] = (struct pt_proc){0}; /* waited for: gone */
+
+== newids-not-taken proctab.c
+-- find
+            p->newids = 0;
+            *ppid = p->ppid;
+-- replace
+            *ppid = p->ppid;
+
+== newids-zombie-told proctab.c
+-- find
+        if (p->used && !p->zombie && p->pid == b->pid[k] &&
+-- replace
+        if (p->used && p->pid == b->pid[k] &&

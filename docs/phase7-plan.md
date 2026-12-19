@@ -1738,3 +1738,94 @@ Built by one P53 hand-off (`/srv/joist/handoff/p7-fork1`) on cd1a929.
 The owner accepted, 2026-12-16: the clone's eviction of the tree's own
 clean cached pages (rather than refusing the fork), and the same eviction
 for a fault's table run (`grow_tables`), to be built with items 3-8.
+
+### Step 6, items 3-8: `fork` in glibc, the child's start, `procstub`'s `wait` and `SIGCHLD`, `kill` between processes (2026-12-16 to 2026-12-19)
+
+Built by one P53 hand-off (p7-fork2), then reviewed; the review's change to
+`procstub` is below. No kernel source changed.
+
+- **Item 3, the parent's stop.** Every other thread is suspended, rather
+  than Joist's own locks being taken: they have no order among them, and
+  the forker needs them. The signal thread goes first, then the fault
+  thread, then htl's table. A thread found inside a Joist critical section
+  is let run to leave it. The Hurd's fork locks are taken in the Hurd's
+  order. Faults of the stop found on 2 and 4 CPUs and mended:
+  - the siglock held while a thread inside a section waits for it;
+  - a lost wake, and a lock-order inversion with the signal thread: wakes
+    are broadcast, and the stop backs off after 100 turns (everyone
+    resumed, the locks let go, the stop begun again);
+  - a thread ending, unseen once its htl entry is marked dead: threads
+    ending are counted, and the stop waits for them.
+- **Item 4, the copy and the child's start.** `__jn_fork_plan` says which
+  names are copied, `__jn_fork_child` rewrites the child's table (both
+  host-tested). The child's thread first grows its capability space, on
+  registers alone, then starts at a stub that loads the caller's registers,
+  MXCSR, x87 control word and TLS base. IPC buffers live in a kernel region
+  of their own, so a stopped thread's message isn't lost to a page the
+  clone made read-only. The signal and fault threads are made again; the
+  descriptors' cell locks are reset.
+- **Item 5, `procstub`**: `proc_child` (before `proc_task2proc`, the Hurd's
+  order reversed), `proc_task2pid`, `proc_pid2task` (GRANT only),
+  `proc_wait` with WNOHANG and WUNTRACED, its reply held; zombies;
+  `SIGCHLD` from a notifier with a 100 ms timeout; `proc_setpgrp` with
+  `msg_proc_newids`; EAGAIN for a full table.
+- **The review's change:** `proc_task2proc` gave any process's port to
+  whoever held the proof `proc_pid2task` gives everyone. Now only to the
+  process itself, or once to the parent that forked it (0034's amendment of
+  2026-12-19); 3 new mutations, and 2 checks in the `fork` mode.
+- **Item 6**: any process may signal any other; SIGKILL is posted to the
+  target's message port. Step 5's EPERM went.
+- **`mm`**, three changes, each accepted by the owner, with model tests
+  and mutations (the second's reuse of a run is `mm.c`'s, tested by the
+  fork selftests):
+  - a fault's table run evicts the tree's own clean cached pages
+    (`fault_tables`; 2026-12-16);
+  - a task index's table run is lent again once the kernel has finished the
+    last task's destruction (`lend_tables`; 2026-12-19). Before, runs were
+    lost and forks refused from about the 270th child on 1 CPU;
+  - a clone's region maps grow the child's tables (`krun_flush`;
+    2026-12-19).
+- **`SELF_PORT` is gone**: an arriving task capability is compared with the
+  task's own by identity (0035).
+- **Item 7, tests.** glibctest's modes `fork` and `forkfill` (the tree out
+  of memory) in `kernel check` on 1, 2 and 4 CPUs; `forkanon` fails and
+  isn't in it (MAP_SHARED anonymous memory, below). 19 mutants in
+  `tools/phase7/mutants.sh`: 13 directed, all caught; 6 by chance, their
+  caught boots of 30: `stdio-locks-off` 24, `fork-siglock-held` 30,
+  `fork-turn-wakes-one` 14, `fork-turn-siglock-waited` 14,
+  `fork-ending-unseen` 3, `fork-reused-tcb-kept` 0. The last one's line
+  stays: it avoids a read of freed memory (accepted).
+- **Item 8, forkbench** (KVM, 1 CPU): `fork`, `_exit` and `waitpid` 7.95 ms
+  with 1 MiB touched, 7.62 ms with 64 MiB. Linux in a like guest: 106 and
+  133 us. GNU Mach: not measured.
+- **Runs of the hand-off:** `model mutate` 520 of 520 and the new `mm`
+  mutations, `refine` 10 000 seeds, `kernel test` 69 of 69, the host tests
+  of glibc, `procstub` and `stubfs` with every mutant caught, libports'
+  seeds 21 of 21. glibc's tests: 185 of 223 and 125 of 166 as before, 235
+  pass with forks. Its `kernel check` passed every selftest, but the IPC
+  gate's null call measured 708 cycles (limit 620) in two runs, 456 alone;
+  a stray process held a CPU of the P53 then.
+- **Runs of what is committed** (2026-12-19, the stray process stopped):
+  `kernel check` exit 0, 165 selftests, the null call 456 cycles; the
+  `fork` mode 30 of 30 boots; `forkfill`, signals and stacks 6 of 6 each;
+  `model check` 417 tests under 6 builds; `procstub`'s `check`, and its
+  mutants 50 of 50.
+
+The owner accepted, 2026-12-19, the differences from the design above, and:
+
+- **to step 7:** the program's pages given to `mm` when it is loaded (the
+  fork images do it in glibcroot, `GT_MM_IMAGE`); the defaults too small for
+  forks (`JOIST_MAX_BADGE_ACCTS` 64, `MM_CHILD_QUOTA` 32: the fork images
+  build with 1024 and 128); a profile of `fork`'s fixed cost;
+- **later:** MAP_SHARED anonymous memory across a fork; `WCONTINUED` and
+  `CLD_CONTINUED` (EINVAL now; glibc's `tst-wait3`, `tst-wait4` and
+  `tst-waitid` time out); a dropped `SIGCHLD` sent again; kernel regions
+  copied, not shared, at a clone; IPC buffers past 512 threads; the
+  kernel's copy-out taking no fault; header dependencies of Joist's
+  `RPC_*.c` files.
+
+Five faults of glibc's own were found, for the owner to report: htl never
+calls `_IO_enable_locks`; the Hurd's `fork` can leave a descriptor's cell
+locked in the child; `sigwaitinfo` gives only a pending signal's number;
+`hurd/fd.h` can't be included by clang outside glibc; `pthread_create` frees
+a TCB twice after `__pthread_thread_alloc` fails.

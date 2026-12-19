@@ -67,4 +67,24 @@ struct joist_thread;
 extern struct joist_thread *__joist_sig_rec (struct hurd_sigstate *ss)
   attribute_hidden;
 
+/* SIGCHLD's siginfo from its code (Phase 7 step 6, the design's item 5):
+   procstub's SIGCHLD carries si_code in bits 0-3 (CLD_EXITED ..
+   CLD_CONTINUED), si_status in bits 4-11, the child's pid in bits 12-30
+   (0: not known); user/procstub/procstub.c's chld_code.  The Hurd's proc
+   sends no more than a code, and its glibc leaves si_status 0 and si_pid
+   -1.  Anything else is left as it is.  For a handler's siginfo
+   (trampoline.c) and sigtimedwait's (sigtimedwait.c).  */
+static inline void
+joist_chld_info (int signo, long int code, siginfo_t *si)
+{
+  if (signo == SIGCHLD && code > 0
+      && (code & 0xf) >= CLD_EXITED && (code & 0xf) <= CLD_CONTINUED)
+    {
+      unsigned int c = (unsigned int) code;
+      si->si_code = c & 0xf;
+      si->si_status = (c >> 4) & 0xff;
+      si->si_pid = (c >> 12) != 0 ? (pid_t) (c >> 12) : -1;
+    }
+}
+
 #endif

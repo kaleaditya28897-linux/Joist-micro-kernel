@@ -12,7 +12,7 @@ boot() { # ISO LOG: boot it, return QEMU's exit status
     if [ -n "${P53:-}" ]; then
         ../tools/p53/boot.sh "$1" bios 60 "$2"
     else
-        timeout ${tmo:-${QEMU_TIMEOUT:-60}} qemu-system-x86_64 -M q35 -m 256M ${cpu:+-cpu $cpu} ${smp:+-smp $smp} -cdrom "$1" -display none -no-reboot \
+        timeout ${tmo:-${QEMU_TIMEOUT:-60}} qemu-system-x86_64 -M q35 -m ${mem:-256M} ${cpu:+-cpu $cpu} ${smp:+-smp $smp} -cdrom "$1" -display none -no-reboot \
             -serial file:"$2" -device isa-debug-exit,iobase=0xf4,iosize=0x04
     fi
 }
@@ -20,7 +20,7 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
        #  build; N a name: the normal kernel with user/N as the root task)
     n=$1; want=$2; shift 2
     ub="-fsanitize=undefined -fsanitize-trap=undefined"
-    mods=""; uextra=""; ubuild=build; ksizes=""; cpu=""; smp=""; tmo=""; xmake=""; mmflags=""
+    mods=""; uextra=""; ubuild=build; ksizes=""; cpu=""; smp=""; tmo=""; xmake=""; mmflags=""; mem=""
     chk="-DRUN_CHECK_INVARIANTS"
     # Phase 3 step 9: NAME on 2 or 4 CPUs (smp2-NAME, smp4-NAME); with
     # "kvm" before the count, on the real CPU's (kvm-smp4-NAME), where
@@ -202,6 +202,53 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
         uextra="-DGT_FS -DGT_PROC -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=16384u -DGT_MM_TABLES=80u"
         mmflags="-DMM_MAX_TASKS=4u -DMM_TASK_PAGES=16384u -DMM_PAGES=16384u"; ubuild=build/$n; tmo=1500
         ksizes=$big
+        [ -n "${STUBFS:-}" ] && [ -n "${GLIBCTEST:-}" ] ||
+            { echo "selftest $full: SKIPPED (STUBFS or GLIBCTEST unset: tools/phase7/stubs.sh)"; return; }
+        xmake="GLIBC_MODE=$n STUBS=$STUBFS" ;;
+    # Phase 7 step 6: fork, wait and SIGCHLD (the plan's design of step 6,
+    # item 7) under glibctest's "fork" mode (user/glibctest/fork.c): the
+    # stacks runs' arrangement (stubfs and procstub, a process port), with
+    # 48 task records in mm (the most its slots allow) and the program's tree
+    # 36 of them (GT_TREE_TASKS; mm's default is half: "forkfill" sets 12,
+    # where "fork with mm out of tasks" stops), a child's
+    # quota of 128 (MM_CHILD_QUOTA, 32 by default: its leaves, 16 futex
+    # buckets, its threads' notifications, its signal and fault threads and
+    # their contexts, its own children's threads and contexts), the root's
+    # loader's log of pages (LD_LOG) for mm's 48 table runs, the
+    # kernel's threads 256 (a child has three) and its badge accounts 1024
+    # (64 by default, over all tasks: a glibc child mints its receive
+    # rights' send capabilities again, and the seventh live child found
+    # the table full). GT_MM_IMAGE: the program's
+    # pages moved into mm before it starts, so that a clone copies them
+    # (glibcroot.c: the loader maps them, and mm knows nothing of them; the
+    # plan's execstub builds an image in mm's memory). forkanon: MAP_SHARED anonymous memory across a fork, which
+    # mm keeps private (findings: it fails). forkbench1 and forkbench64: the
+    # measurement (item 8), a pool for a parent of 64 MiB and its tree's
+    # ceiling (half the pool): the pool comes from one root frame (two of
+    # 81920 pages, a VM of 1 GiB); mm's own tables 320 pages (the pool's
+    # map alone takes 256); mm's tasks 16 and a tree of 12 (one child at a
+    # time; with 48 tasks of 32768 pages mm's image needs more tables than
+    # the loader's LD_TABLE_PAGES). The others: mm's pool
+    # 32768 pages, the tree's ceiling half of it, in a VM of 512 MiB: each
+    # child costs its tree about 390 pages at its clone once the parent
+    # has a window region (mm copies the parent's kernel regions; findings
+    # 2026-12-16): with 16384 the ceiling came at 17 children. The fork
+    # runs' "fork with mm out of pages" then stops at 32 children, at mm's
+    # pages for page tables (each child takes a run of 16 for its kernel
+    # regions' maps, of mm's 64: HOST_TABLE_SHARED; findings 2026-12-17),
+    # before the tree's 36 tasks or its pages' ceiling.
+    fork|forkanon|forkfill|forkbench1|forkbench64) kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=40960u"; root=glibcroot; mem=512M
+        mods="$gmods stubfs fsarchive procstub"
+        uextra="-DGT_FS -DGT_PROC -DGT_MM_IMAGE -DGT_TREE_TASKS=36u -DLD_LOG=8192u -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=32768u -DGT_MM_TABLES=160u"
+        mmflags="-DMM_MAX_TASKS=48u -DMM_TASK_PAGES=16384u -DMM_PAGES=32768u -DMM_CHILD_QUOTA=128u"; ubuild=build/$n; tmo=1500
+        ksizes="-DJOIST_MAX_OBJECTS=8192u -DJOIST_MAX_CSPACES=64u -DJOIST_MAX_THREADS=256u -DJOIST_MAX_LEAVES=512u -DJOIST_MAX_REGIONS=128u -DJOIST_MAX_BADGE_ACCTS=1024u -DROOT_BUDGET=16384u"
+        case $n in forkfill)
+            uextra="-DGT_FS -DGT_PROC -DGT_MM_IMAGE -DGT_TREE_TASKS=12u -DLD_LOG=8192u -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=32768u -DGT_MM_TABLES=160u" ;;
+        forkbench*)
+            kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=81920u"; mem=1024M
+            uextra="-DGT_FS -DGT_PROC -DGT_MM_IMAGE -DGT_TREE_TASKS=12u -DLD_LOG=8192u -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=65536u -DGT_MM_TABLES=320u"
+            mmflags="-DMM_MAX_TASKS=16u -DMM_TASK_PAGES=32768u -DMM_PAGES=65536u -DMM_CHILD_QUOTA=128u" ;;
+        esac
         [ -n "${STUBFS:-}" ] && [ -n "${GLIBCTEST:-}" ] ||
             { echo "selftest $full: SKIPPED (STUBFS or GLIBCTEST unset: tools/phase7/stubs.sh)"; return; }
         xmake="GLIBC_MODE=$n STUBS=$STUBFS" ;;
@@ -670,8 +717,9 @@ done
 # and end), real faults with their codes and addresses, faults a program
 # recovers from by a signal preemptor (pager_memcpy's case), the timers,
 # the FPU and SSE registers across a handler, the message port's and
-# procstub's checks of their arguments, SIGSTOP and SIGCONT with a second
-# process, and default actions (the second process ends by SIGSEGV, the
+# procstub's checks of their arguments, signals to and from a second
+# process (step 6: no longer EPERM), SIGSTOP and SIGCONT with it, and
+# default actions (the second process ends by SIGSEGV, the
 # program by SIGTERM: "exit status 15"). 1, 2 and 4 CPUs, emulated and
 # under KVM. Skipped where STUBFS or GLIBCTEST is unset.
 for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
@@ -686,7 +734,6 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
         "signals: kill of its process group (proc_getpgrppids) reaches it ok" \
         "signals: kill with signal 0: 0; of a pid nobody has: ESRCH ok" \
         "signals: kill with a signal number out of range: EINVAL ok" \
-        "signals: kill of the other process with SIGUSR2: EPERM (no task port for it: only SIGCONT, by the session port) ok" \
         "signals: sigaction: the old action; SA_NODEFER leaves the signal unblocked in its handler, sa_mask's is blocked ok" \
         "signals: sa_mask's signal is unblocked after the handler ok" \
         "signals: SA_RESETHAND: the action is the default after one delivery ok" \
@@ -760,12 +807,13 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
         "signals: msg_get_env_variable answers whoever has the message port, as on the Hurd (no proof is asked for) ok" \
         "signals: with the task's port: msg_get_init_int answers; an index out of range EINVAL, a descriptor out of range EBADF ok" \
         "signals: a forged fault message to the message port: MIG_BAD_ID, no signal ok" \
-        "signals: procstub refuses bad pids (ESRCH), process groups, signal numbers, wait statuses and flags (EINVAL), a routine it doesn't serve (MIG_BAD_ID, decision 0034) and a port that is no process (EOPNOTSUPP) ok" \
+        "signals: procstub refuses bad pids (ESRCH), process groups, signal numbers, wait statuses and flags (EINVAL), a session's leader's setpgid (EPERM), a routine it doesn't serve (MIG_BAD_ID, decision 0034) and a port that is no process (EOPNOTSUPP) ok" \
         "signals: procstub: a routine's number with no arguments, too many, or a false length MIG_BAD_ARGUMENTS, a number that is nobody's MIG_BAD_ID ok" \
         "signals: procstub: the process is as it was after them (its pids, its message port; kill of itself finds it) ok" \
         "signals: the other process: procstub's second (its pid, its parent this one, the same process group and session), at work ok" \
-        "sigvictim: SIGUSR1 to its parent refused (EPERM) ok" \
-        "signals: SIGTERM and SIGKILL to the other process refused, its SIGUSR1 to this one too (it says so): both go on ok" \
+        "signals: SIGUSR2 to the other process by its pid and by the group, and SIGTERM, reach its handlers (and the group's this one) ok" \
+        "sigvictim: SIGUSR1 to its parent sent ok" \
+        "signals: the other process's SIGUSR1 to this one reaches its handler (it says so): both go on ok" \
         "signals: SIGSTOP to itself: stopped, every thread (a spinning one saw the gap), until the other process's SIGCONT; its handler ran ok" \
         "signals: the other process stops itself (its count stands still) and goes on at this one's SIGCONT (by the session port); its handler ran ok" \
         "signals: the other process ends by a fault with SIGSEGV at its default (the root and procstub say its status); kill of it then: ESRCH ok" \
@@ -878,5 +926,65 @@ for cpus in "" kvm-smp2-; do
         "stacksmain: all ok" \
         "glibcroot: exit status 0, code 0" \
         "glibcroot: all ok" "root task exited with code 0"
+done
+# Phase 7 step 6: fork, wait and SIGCHLD (glibctest's "fork" mode,
+# user/glibctest/fork.c; the plan's design of step 6, item 7): fork, _exit
+# and waitpid, WNOHANG, WUNTRACED, ECHILD, 500 children one after another
+# and 30 at once, a child killed by SIGSEGV, an orphan reaped by procstub,
+# a waiter killed with its wait held (a zombie and a live child of its);
+# memory private across the fork, a file MAP_SHARED and MAP_PRIVATE, a
+# file's page flushed under two tasks; a multithreaded parent whose
+# children take every lock, make threads and fork again; a thread stopped
+# holding a descriptor's cell; pthread_atfork's
+# order; the child's capability space read slot by slot; a descriptor's
+# shared offset; kill of a child, of the parent and of a group, SIGCHLD's
+# siginfo (a handler's and sigtimedwait's), a parent that ignores it, a deaf parent; proc_pid2task's
+# proof; fork with mm out of tasks and a parent killed mid-fork, nothing
+# left behind (glibcroot's last check: mm has forgotten every task and has
+# every page). 1, 2 and 4 CPUs, emulated and under KVM. Skipped where
+# STUBFS or GLIBCTEST is unset.
+for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
+    run ${cpus}fork 1 \
+        "glibcroot: stubfs and procstub started, their ports given" \
+        "fork: fork, _exit (42), waitpid: the child's pid and status ok" \
+        "fork: the child's first state: its TLS (a __thread variable's address and value), its thread, the FPU's control words (MXCSR, x87) the parent's ok" \
+        "fork: 500 children one after another: each one's status ok" \
+        "fork: 30 children at once: wait gives each one's status once, then ECHILD ok" \
+        "fork: when it ends, procstub reaps it (nobody waits for it) ok" \
+        "fork: a waiter killed in waitpid (its reply held by procstub), 70 times: its zombie reaped, its live child given to pid 1, a wait after them answered ok" \
+        "fork: a write in either is not seen by the other (static data, 1 MiB of heap) ok" \
+        "fork: a file's page flushed (truncated, grown again) while two tasks map it: zeros in both ok" \
+        "fork: and a fourth thread making and joining threads all the while ok" \
+        "fork: and a fifth reading a worker's registers all the while: never refused ok" \
+        "fork: a fork while another thread holds a descriptor's cell (in a Hurd critical section): the child writes on it, the parent's thread goes on ok" \
+        "fork: pthread_atfork: prepare in reverse order, parent and child in order ok" \
+        "fork: the child's capability space, every slot read: nothing of the parent's threads, task, regions or receive rights ok" \
+        "fork: SIGCHLD with SA_SIGINFO: si_pid, si_status 5, si_code CLD_EXITED ok" \
+        "fork: sigtimedwait for SIGCHLD (blocked), pending and waited for: si_pid, si_status, si_code CLD_EXITED ok" \
+        "fork: kill of a group (kill (-pgrp)): the child and its two children ended by SIGTERM (theirs reaped by procstub) ok" \
+        "fork: fork with mm out of pages for the children's page tables (its clone refused): EAGAIN ok" \
+        "fork: once they are reaped, as many again (nothing left behind) ok" \
+        "fork: and mm has every task back: as many children as before ok" \
+        "fork: all ok" \
+        "procstub: pid 2 marked its exit, status 0" \
+        "glibcroot: exit status 0, code 0" \
+        "glibcroot: all ok" \
+        "root task exited with code 0"
+done
+# The same image with a tree of 12 tasks (glibctest's "forkfill"): fork
+# with mm out of tasks, where the fork runs above meet mm's pages for page
+# tables first.
+for cpus in "" kvm-smp1- kvm-smp4-; do
+    run ${cpus}forkfill 1 \
+        "glibcroot: stubfs and procstub started, their ports given" \
+        "fork: fork with mm out of tasks (a tree of 12: the program and 11 children): EAGAIN ok" \
+        "fork: once they are reaped, as many again (nothing left behind) ok" \
+        "fork: a parent ended between mm's clone and its confirmation: killed (SIGKILL, procstub's) ok" \
+        "fork: and mm has every task back: as many children as before ok" \
+        "forkfill: all ok" \
+        "procstub: pid 2 marked its exit, status 0" \
+        "glibcroot: exit status 0, code 0" \
+        "glibcroot: all ok" \
+        "root task exited with code 0"
 done
 exit $fail

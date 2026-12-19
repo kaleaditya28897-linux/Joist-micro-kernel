@@ -9,8 +9,7 @@
  * write, the last "signals: all ok"; then the program ends itself by
  * SIGTERM's default action, and the root says its exit status (15).
  *
- *  1. raise; kill of itself, of its process group, of nobody (ESRCH), of
- *     the other process (EPERM but for SIGCONT: glibc's kill.c); signal
+ *  1. raise; kill of itself, of its process group, of nobody (ESRCH); signal
  *     and sigaction (SA_SIGINFO: si_signo, si_code; the old action; the
  *     mask inside a handler, sa_mask, SA_NODEFER, SA_RESETHAND; SIG_IGN);
  *     a handler interrupted by another signal's.
@@ -58,7 +57,10 @@
  *     signal numbers, wait statuses and flags, a routine it doesn't
  *     serve, a port of its that is no process, and messages that aren't
  *     the stubs' are each refused, the process's record as it was.
- * 11. SIGSTOP and SIGCONT: this program stops itself (every thread: a
+ * 11. kill between processes (step 6, its design's item 6; step 5 had it
+ *     EPERM but for SIGCONT): SIGUSR2 and SIGTERM to the other by its
+ *     pid and by the group reach its handlers, its SIGUSR1 this one's.
+ *     SIGSTOP and SIGCONT: this program stops itself (every thread: a
  *     spinning one sees the gap) and the other process continues it (its
  *     SIGCONT handler runs); the other stops itself (procstub's mark; its
  *     file stops changing) and this one continues it.
@@ -123,12 +125,15 @@ extern void __joist_ports_unlock(void);
 #define PG 4096u
 
 static int failed;
+/* (A check's line: 320 bytes, so that the longest says its "ok" or
+ * "FAILED" whole; at 240 the step 6 text of procstub's refusals was cut
+ * there, and the selftest's pattern never matched.) */
 static volatile unsigned long progress; /* checks and notes so far (the watchdog's) */
 
 static void check(int ok, const char *what)
 {
     __atomic_add_fetch(&progress, 1, __ATOMIC_RELAXED);
-    char line[240];
+    char line[320];
     (void)snprintf(line, sizeof line, "signals: %s %s\n", what, ok ? "ok" : "FAILED");
     gt_say(line);
     failed |= !ok;
@@ -137,7 +142,7 @@ static void check(int ok, const char *what)
 static void note(const char *what, long a, long b)
 {
     __atomic_add_fetch(&progress, 1, __ATOMIC_RELAXED);
-    char line[240];
+    char line[320];
     (void)snprintf(line, sizeof line, "signals: (%s: %ld, %ld)\n", what, a, b);
     gt_say(line);
 }
@@ -147,14 +152,14 @@ static void note(const char *what, long a, long b)
 
 static void say_hex(const char *what, unsigned long a, unsigned long b)
 {
-    char line[240];
+    char line[320];
     (void)snprintf(line, sizeof line, "signals: (stuck: %s: %#lx, %#lx)\n", what, a, b);
     gt_say(line);
 }
 
 static void note_hex(const char *what, unsigned long a, unsigned long b)
 {
-    char line[240];
+    char line[320];
     (void)snprintf(line, sizeof line, "signals: (%s: %#lx, %#lx)\n", what, a, b);
     gt_say(line);
 }
@@ -389,21 +394,22 @@ static void test_basic(void)
     (void)sigprocmask(SIG_BLOCK, NULL, &now);
     check(!sigismember(&now, SIGUSR2), "and not after it");
 
+    /* (SIGWINCH: its default is to ignore it, so the other process, in
+     * this group and reached too since step 6, goes on whether or not it
+     * has its handlers yet: test_other's SIGUSR2 checks that it is
+     * reached.) */
     reset();
-    r = kill(0, SIGUSR2);
-    check(r == 0 && h_count == 1, "kill of its process group (proc_getpgrppids) reaches it");
+    (void)act(SIGWINCH, h_info, 0);
+    r = kill(0, SIGWINCH);
+    check(r == 0 && h_count == 1 && h_sig == SIGWINCH, "kill of its process group (proc_getpgrppids) reaches it");
+    (void)signal(SIGWINCH, SIG_DFL);
     errno = 0;
     check(kill(getpid(), 0) == 0 && kill(999, SIGUSR2) == -1 && errno == ESRCH && h_count == 1,
           "kill with signal 0: 0; of a pid nobody has: ESRCH");
     errno = 0;
     r = kill(getpid(), 1000);
     check(r == -1 && errno == EINVAL, "kill with a signal number out of range: EINVAL");
-    if (other_pid != 0) {
-        errno = 0;
-        r = kill(other_pid, SIGUSR2);
-        check(r == -1 && errno == EPERM,
-              "kill of the other process with SIGUSR2: EPERM (no task port for it: only SIGCONT, by the session port)");
-    }
+    /* (Another process: test_other, step 6's item 6.) */
 
     /* sa_mask, SA_NODEFER, the old action. */
     struct sigaction sa, osa;
@@ -2905,9 +2911,18 @@ static void test_procstub(void)
     WANT(proc_dostop(proc, MACH_PORT_NULL), EINVAL);
     WANT(proc_setowner(proc, 0, 7), EINVAL);
     WANT(proc_setowner(proc, 0, -1), EINVAL);
+    /* Step 6's routines: proc_pid2task of nobody; proc_setpgrp of nobody,
+     * of a pid that isn't a child, into a negative group, and of this
+     * process, which leads its session (EPERM). */
+    WANT(proc_pid2task(proc, 99, &task), ESRCH);
+    WANT(proc_pid2task(proc, -7, &task), ESRCH);
+    WANT(proc_setpgrp(proc, 99, 0), ESRCH);
+    WANT(proc_setpgrp(proc, 1, 0), ESRCH);
+    WANT(proc_setpgrp(proc, 0, -1), EINVAL);
+    WANT(proc_setpgrp(proc, 0, 0), EPERM);
     /* A routine procstub doesn't serve (0034: MIG_BAD_ID, as the stub gives it:
      * kill makes it EOPNOTSUPP), and a port of its that is no process (the session's). */
-    WANT(proc_pid2task(proc, me, &task), MIG_BAD_ID);
+    WANT(proc_getloginid(proc, me, &pg), MIG_BAD_ID);
     WANT(proc_getsidport(proc, &sess), 0);
     if (MACH_PORT_VALID(sess)) {
         WANT(proc_getpids(sess, &got, &pp, &orphaned), EOPNOTSUPP);
@@ -2953,7 +2968,7 @@ static void test_procstub(void)
     (void)signal(SIGUSR1, h_plain);
     int kr = kill(me, SIGUSR1);
     check(bad == 0 && asked >= 25 && port == MACH_PORT_NULL && task == MACH_PORT_NULL,
-          "procstub refuses bad pids (ESRCH), process groups, signal numbers, wait statuses and flags (EINVAL), a routine it doesn't serve (MIG_BAD_ID, decision 0034) and a port that is no process (EOPNOTSUPP)");
+          "procstub refuses bad pids (ESRCH), process groups, signal numbers, wait statuses and flags (EINVAL), a session's leader's setpgid (EPERM), a routine it doesn't serve (MIG_BAD_ID, decision 0034) and a port that is no process (EOPNOTSUPP)");
     check(raw[0] == 0 && raw[1] == 0 && raw[2] == 0 && raw[3] == 0 && code[0] == MIG_BAD_ARGUMENTS && code[1] == MIG_BAD_ARGUMENTS &&
               code[2] == MIG_BAD_ID && code[3] == MIG_BAD_ARGUMENTS,
           "procstub: a routine's number with no arguments, too many, or a false length MIG_BAD_ARGUMENTS, a number that is nobody's MIG_BAD_ID");
@@ -2973,29 +2988,43 @@ static void test_procstub(void)
 #define V_CMD  "/tmp/sigv.cmd"
 
 struct v_tick {
-    uint64_t n, conts, pid, ppid;
+    uint64_t n, conts, pid, ppid, usr2, terms;
 };
 
-static volatile int v_conts;
+static volatile int v_conts, v_usr2, v_terms;
 static void h_cont(int s)
 {
     (void)s;
     __atomic_add_fetch(&v_conts, 1, __ATOMIC_SEQ_CST);
+}
+static void h_v_usr2(int s)
+{
+    (void)s;
+    __atomic_add_fetch(&v_usr2, 1, __ATOMIC_SEQ_CST);
+}
+static void h_v_term(int s)
+{
+    (void)s;
+    __atomic_add_fetch(&v_terms, 1, __ATOMIC_SEQ_CST);
 }
 
 /* "glibctest sigvictim". */
 static int victim_run(void)
 {
     (void)signal(SIGCONT, h_cont);
+    (void)signal(SIGUSR2, h_v_usr2); /* (before its first count: test_other's signals find them) */
+    (void)signal(SIGTERM, h_v_term);
     int fd = open(V_TICK, O_CREAT | O_RDWR, 0644);
     if (fd < 0) {
         gt_say("sigvictim: FAILED to open its file\n");
         return 1;
     }
-    struct v_tick t = {0, 0, (uint64_t)getpid(), (uint64_t)getppid()};
+    struct v_tick t = {0, 0, (uint64_t)getpid(), (uint64_t)getppid(), 0, 0};
     for (;;) {
         t.n++;
         t.conts = (uint64_t)v_conts;
+        t.usr2 = (uint64_t)v_usr2;
+        t.terms = (uint64_t)v_terms;
         if (pwrite(fd, &t, sizeof t, 0) != (ssize_t)sizeof t) {
             gt_say("sigvictim: FAILED to write\n");
             return 1;
@@ -3026,11 +3055,10 @@ static int victim_run(void)
             }
             break;
         case 'u': {
-            /* What this process may not send. */
+            /* A signal to another process (step 6: any process may). */
             errno = 0;
             int r = kill((pid_t)t.ppid, SIGUSR1);
-            gt_say(r == -1 && errno == EPERM ? "sigvictim: SIGUSR1 to its parent refused (EPERM) ok\n"
-                                             : "sigvictim: SIGUSR1 to its parent FAILED to be refused\n");
+            gt_say(r == 0 ? "sigvictim: SIGUSR1 to its parent sent ok\n" : "sigvictim: SIGUSR1 to its parent FAILED\n");
             break;
         }
         case 'f':
@@ -3097,7 +3125,7 @@ static void *spinner(void *arg)
 
 static void test_other(void)
 {
-    struct v_tick t = {0, 0, 0, 0};
+    struct v_tick t = {0, 0, 0, 0, 0, 0};
     for (int i = 0; i < 3000 && v_fd < 0; i++) {
         v_fd = open(V_TICK, O_RDONLY);
         if (v_fd < 0) {
@@ -3110,20 +3138,52 @@ static void test_other(void)
     if (!alive) {
         return;
     }
-    /* What may not be sent across. */
+    /* Step 6 (the design's item 6): any process may signal any other.
+     * SIGUSR2 to it by its pid and by the group, SIGTERM (its handlers
+     * count them), its SIGUSR1 to this one; both go on. SIGKILL ends a
+     * process: fork mode's ("kill of a child"), not here, where the
+     * other is needed to the end. */
+    struct v_tick t0v, t1v;
+    (void)v_read(&t0v);
+    reset();
+    (void)signal(SIGUSR2, h_plain);
     errno = 0;
-    int r = kill(other_pid, SIGTERM);
+    int r = kill(other_pid, SIGUSR2);
     int e = errno;
+    /* The second SIGUSR2 only once the first has been handled there: a
+     * signal like it isn't queued, so one sent while the first is still
+     * pending is the same one (POSIX; seen once in 12 boots on 4 emulated
+     * CPUs: the other's handler ran once). */
+    int got_first = 0;
+    for (int i = 0; i < 400 && !got_first; i++) {
+        got_first = v_read(&t1v) && t1v.usr2 == t0v.usr2 + 1;
+        if (!got_first) {
+            sleep_ms(5);
+        }
+    }
+    int r1 = kill(0, SIGUSR2);
+    int self_usr2 = h_count;
     errno = 0;
-    int r2 = kill(other_pid, SIGKILL);
+    int r2 = kill(other_pid, SIGTERM);
     int e2 = errno;
+    (void)signal(SIGUSR2, SIG_DFL);
+    int got_them = 0;
+    for (int i = 0; i < 400 && !got_them; i++) {
+        sleep_ms(5);
+        got_them = v_read(&t1v) && t1v.usr2 == t0v.usr2 + 2 && t1v.terms == t0v.terms + 1;
+    }
+    check(r == 0 && got_first && r1 == 0 && self_usr2 == 1 && r2 == 0 && got_them,
+          "SIGUSR2 to the other process by its pid and by the group, and SIGTERM, reach its handlers (and the group's this one)");
+    note("kill's errno by pid, SIGTERM's", e, e2);
+    note("the other's SIGUSR2 and SIGTERM handlers ran", (long)(t1v.usr2 - t0v.usr2), (long)(t1v.terms - t0v.terms));
     reset();
     (void)signal(SIGUSR1, h_plain);
     int asked = v_ask('u');
-    sleep_ms(150);
-    check(r == -1 && e == EPERM && r2 == -1 && e2 != 0 && asked && h_count == 0 && v_moves(2000) == 1,
-          "SIGTERM and SIGKILL to the other process refused, its SIGUSR1 to this one too (it says so): both go on");
-    note("errno of kill with SIGKILL (no proc_pid2task)", e2, 0);
+    for (int i = 0; i < 400 && h_count == 0; i++) {
+        sleep_ms(5);
+    }
+    check(asked && h_count == 1 && h_sig == SIGUSR1 && v_moves(2000) == 1,
+          "the other process's SIGUSR1 to this one reaches its handler (it says so): both go on");
 
     /* This program stops itself; the other continues it. */
     pthread_t sp;

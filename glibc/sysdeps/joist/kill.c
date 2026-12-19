@@ -1,10 +1,15 @@
 /* Joist replaces sysdeps/mach/hurd/kill.c (Phase 7 step 5): the Hurd's
    file, but for the process's own task port, which it takes from the
    proc server (proc_pid2task) as the reference port that lets it signal
-   itself.  procstub holds no task ports (0034), and a program has its
-   own: taken directly for its own pid (joist_pid2task below; the Hurd's own
-   __pid2task does the same on Joist, sysdeps/joist/pid2task.c).  Another
-   process's is still asked of proc.  Changes marked "Joist:".
+   itself: a program has its own, taken directly for its own pid
+   (joist_pid2task below; the Hurd's own __pid2task does the same on
+   Joist, sysdeps/joist/pid2task.c).  Another process's is asked of proc
+   (procstub, Phase 7 step 6): a capability with GRANT alone, proof that
+   names the task (its msg_sig_post compares its identity with its own
+   task's, 0035) and no control of it.  So SIGKILL to another process
+   can't destroy its task as the Hurd's does (task_terminate): it is
+   posted to its message port like any signal, and its signal thread ends
+   it.  Changes marked "Joist:".
 
    Copyright (C) 1991-2026 Free Software Foundation, Inc.
    This file is part of the GNU C Library.
@@ -103,7 +108,7 @@ kill_pid (mach_port_t proc, pid_t pid, int sig, int *delivered)
 
   /* SIGKILL is not delivered as a normal signal.
      Sending SIGKILL to a process means to terminate its task.  */
-  if (sig == SIGKILL)
+  if (sig == SIGKILL && pid == _hurd_pid)	/* Joist: our own task alone */
     /* Fetch the process's task port and terminate the task.  We
        loop in case the process execs and changes its task port.
        If the old task port dies after we fetch it but before we

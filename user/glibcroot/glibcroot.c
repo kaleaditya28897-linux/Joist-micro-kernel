@@ -110,6 +110,43 @@
  * log has by default. */
 #define LD_LOG 4096u
 #endif
+#ifdef GT_MM_IMAGE
+/* Phase 7 step 6 (glibctest's fork mode; hand-off p7-fork2): the program's
+ * pages moved into mm before it starts, so that mm's clone (0023) copies
+ * them. The loader maps an image's pages itself (give_page), and mm knows
+ * nothing of them: a child mm makes would have no text, data or stack.
+ * The pages the loader gives the program are noted here, in runs (one
+ * page table at most, the same permissions); a stage (gt_stage_code,
+ * below) moves them in the program's task before its entry. On the Hurd
+ * the exec server builds the image in mm's memory (the plan's execstub,
+ * step 7): then this goes. */
+#include <stdint.h>
+#define GT_MMI_RUNS 64u
+struct gt_mmi_run {
+    uint64_t va, n, perms;
+};
+static uint64_t mmi_task; /* the task whose pages are noted: 0 none */
+static uint64_t mmi_n;
+static int mmi_over;
+static struct gt_mmi_run mmi_run[GT_MMI_RUNS];
+static void mmi_note(uint64_t tslot, uint64_t va, unsigned perms)
+{
+    if (mmi_task == 0 || tslot != mmi_task) {
+        return;
+    }
+    struct gt_mmi_run *l = mmi_n != 0 ? &mmi_run[mmi_n - 1u] : 0;
+    if (l != 0 && l->va + l->n * 4096u == va && l->perms == perms && va % 0x200000u != 0) {
+        l->n++;
+        return;
+    }
+    if (mmi_n == GT_MMI_RUNS) {
+        mmi_over = 1;
+        return;
+    }
+    mmi_run[mmi_n++] = (struct gt_mmi_run){va, 1, perms};
+}
+#define LD_GIVE_NOTE(t, va, perms) mmi_note((t), (va), (perms))
+#endif
 #include "../lib/testroot.h"
 /* mm's pool: at most one of the root's frames; the program's tree may have
  * half. A build for glibc's tests (tools/phase5/glibc-tests-run.sh) sets a
@@ -183,6 +220,11 @@ _Static_assert(GT_STACK_PAGES >= 1u && GT_STACK_PAGES <= 768u, "the stack must f
 #define GT_SLOT_CRDIR   9u
 #define GT_SLOT_CWDIR   10u
 #define GT_SLOT_PROC    11u
+/* GT_PROC: where procstub finds the program's task capability (GRANT
+ * alone), and with GT_SIGV the second client's (user/procstub's
+ * PROCSTUB_SLOT_TASK1 and 2). */
+#define GT_PROCSTUB_TASK1 12u
+#define GT_PROCSTUB_TASK2 13u
 #define GT_ARCHIVE_VA   0x80000000ull
 #define GT_STUBREG      47200u /* stubreg.defs' routine */
 #define STUBREG_FS      1
@@ -431,7 +473,18 @@ static uint64_t lay_out(uint64_t task, uint64_t entry, uint64_t nmods)
      * the descriptor table
      * (the console, three times). */
     clear();
+#ifdef GT_MM_IMAGE
+    /* Each in a page of its own (the page below given three times, each
+     * array read from its own copy), as hurdstartup.c says and the Hurd's
+     * exec server gives them: glibc deallocates each (whole pages), the
+     * descriptor table first, and reads the init ports after. Pages mm
+     * knows (GT_MM_IMAGE) go when deallocated; the loader's otherwise
+     * stay, and one page for the three does. */
+    uint64_t ports = GT_ARRAYS_VA, ints = GT_ARRAYS_VA + J_PAGE + 64u,
+             dtable = GT_ARRAYS_VA + 2u * J_PAGE + 128u;
+#else
     uint64_t ports = GT_ARRAYS_VA, ints = GT_ARRAYS_VA + 64u, dtable = GT_ARRAYS_VA + 128u;
+#endif
     put32(64u + 4u * INIT_UMASK, 022u);
     /* The bootstrap port: _hurd_init makes it the task's from here. */
     put32(4u * INIT_PORT_BOOTSTRAP, GT_SLOT_BOOT);
@@ -462,6 +515,10 @@ static uint64_t lay_out(uint64_t task, uint64_t entry, uint64_t nmods)
         put32(128u + 4u * i, lay_fd_more[i - GT_FDS]);
     }
     give_page(task, GT_ARRAYS_VA, J_MAP_W, page, 0, J_PAGE);
+#ifdef GT_MM_IMAGE
+    give_page(task, GT_ARRAYS_VA + J_PAGE, J_MAP_W, page, 0, J_PAGE);
+    give_page(task, GT_ARRAYS_VA + 2u * J_PAGE, J_MAP_W, page, 0, J_PAGE);
+#endif
 
     /* The stack. A stub server's is the default's size whatever the
      * program's (glibc's tests are given 3 MiB: 768 frames, an object of
@@ -580,6 +637,198 @@ static void map_stdin(uint64_t nmods)
     must(j_map_run(ld_mod_first + 3u, 0, pages, J_ROOT_SELF, GT_STDIN_VA / J_PAGE, 0), "map (stdin)");
     stdin_bytes = (const uint8_t *)(uintptr_t)GT_STDIN_VA;
 }
+
+#ifdef GT_MM_IMAGE
+/* The stage: its code at GT_STAGE_VA, its words and its stack in the page
+ * after. It runs as the program's first thread, before the program, and
+ * for each run of noted pages: mm maps GT_STAGE_TMP (anonymous memory, as
+ * many pages), the pages are copied there, the loader's unmapped (the
+ * task's own capability, slot 1), mm maps the run's addresses, the copy
+ * goes back, its permissions set (mm's PROTECT), GT_STAGE_TMP unmapped.
+ * Then it jumps to the entry with the start-up block's sp, every other
+ * register 0 (as thread_spawn gives them; glibc's _start reads rdx). Code
+ * that refers to no address but the words page's: it runs where it is
+ * copied. A failure: "glibcroot: the stage failed at step N" (debug_write)
+ * and a fault, which ends the program. Both pages stay in the program's
+ * task, mapped by the loader: below glibc's allocator's range (JV_LO), and
+ * nothing of the program refers to them, so that its children don't miss
+ * them. */
+#define GT_STAGE_VA     0x39f000ull /* (plain numbers: the assembler's too) */
+#define GT_STAGE_WORDS  0x3a0000
+#define GT_STAGE_TMP    0x80000000ull /* (2 GiB: below JV_LO, on a table of its own) */
+#define GT_STAGE_MSG    2048           /* the failure's message, in the words page */
+#define GT_STAGE_RUNS   80             /* the runs: va, pages, mm's permissions */
+_Static_assert(GT_STAGE_VA == GT_ARRAYS_VA - 0x10000u && GT_STAGE_WORDS == GT_STAGE_VA + J_PAGE,
+               "the stage's pages: below the arrays, a gap between");
+_Static_assert(GT_STAGE_RUNS + GT_MMI_RUNS * 24u <= GT_STAGE_MSG, "the stage's runs fit");
+#define GT_S(x) #x
+#define GT_SX(x) GT_S(x)
+/* Words: 0 entry, 8 sp, 16 runs, 24 GT_STAGE_TMP, 32 mm's slot, 40 the
+ * task's slot, 48 the step, 56 the run, then the runs from GT_STAGE_RUNS. */
+__asm__(".pushsection .text\n"
+        ".globl gt_stage_code\n"
+        ".globl gt_stage_end\n"
+        "gt_stage_code:\n"
+        "  movabs $" GT_SX(GT_STAGE_WORDS) ", %rbx\n"
+        "  xor %ebp, %ebp\n"
+        "  cld\n"
+        "0:\n"
+        "  cmp 16(%rbx), %rbp\n"
+        "  jae 8f\n"
+        "  lea (%rbp,%rbp,2), %rax\n"
+        "  lea " GT_SX(GT_STAGE_RUNS) "(%rbx,%rax,8), %rax\n"
+        "  mov %rax, 56(%rbx)\n"
+        /* 1: GT_STAGE_TMP, mm's. */
+        "  movq $1, 48(%rbx)\n"
+        "  mov 24(%rbx), %r13\n"
+        "  shr $12, %r13\n"
+        "  mov 8(%rax), %r14\n"
+        "  mov $1, %r15\n"
+        "  mov $0x10001, %r12\n"
+        "  call 7f\n"
+        /* 2: the run's pages copied there. */
+        "  mov 56(%rbx), %rax\n"
+        "  mov (%rax), %rsi\n"
+        "  mov 24(%rbx), %rdi\n"
+        "  mov 8(%rax), %rcx\n"
+        "  shl $9, %rcx\n"
+        "  rep movsq\n"
+        /* 3: the loader's unmapped. */
+        "  movq $3, 48(%rbx)\n"
+        "  mov 56(%rbx), %rcx\n"
+        "  mov 40(%rbx), %rdi\n"
+        "  mov (%rcx), %rsi\n"
+        "  shr $12, %rsi\n"
+        "  mov 8(%rcx), %rdx\n"
+        "  xor %r10d, %r10d\n"
+        "  mov $42, %eax\n"
+        "  syscall\n"
+        "  test %rax, %rax\n"
+        "  jnz 9f\n"
+        /* 4: mm's there. */
+        "  movq $4, 48(%rbx)\n"
+        "  mov 56(%rbx), %rax\n"
+        "  mov (%rax), %r13\n"
+        "  shr $12, %r13\n"
+        "  mov 8(%rax), %r14\n"
+        "  mov $1, %r15\n"
+        "  mov $0x10001, %r12\n"
+        "  call 7f\n"
+        /* 5: the copy back. */
+        "  mov 56(%rbx), %rax\n"
+        "  mov 24(%rbx), %rsi\n"
+        "  mov (%rax), %rdi\n"
+        "  mov 8(%rax), %rcx\n"
+        "  shl $9, %rcx\n"
+        "  rep movsq\n"
+        /* 6: its permissions, unless writable. */
+        "  movq $6, 48(%rbx)\n"
+        "  mov 56(%rbx), %rax\n"
+        "  cmpq $1, 16(%rax)\n"
+        "  je 1f\n"
+        "  mov (%rax), %r13\n"
+        "  shr $12, %r13\n"
+        "  mov 8(%rax), %r14\n"
+        "  mov 16(%rax), %r15\n"
+        "  mov $0x10003, %r12\n"
+        "  call 7f\n"
+        /* 7: GT_STAGE_TMP unmapped. */
+        "1:\n"
+        "  movq $7, 48(%rbx)\n"
+        "  mov 56(%rbx), %rax\n"
+        "  mov 24(%rbx), %r13\n"
+        "  shr $12, %r13\n"
+        "  mov 8(%rax), %r14\n"
+        "  xor %r15d, %r15d\n"
+        "  mov $0x10002, %r12\n"
+        "  call 7f\n"
+        "  inc %rbp\n"
+        "  jmp 0b\n"
+        /* The program's entry. */
+        "8:\n"
+        "  movq $8, 48(%rbx)\n"
+        "  mov 8(%rbx), %rsp\n"
+        "  mov (%rbx), %r11\n"
+        "  xor %eax, %eax\n"
+        "  xor %ebx, %ebx\n"
+        "  xor %ecx, %ecx\n"
+        "  xor %edx, %edx\n"
+        "  xor %esi, %esi\n"
+        "  xor %edi, %edi\n"
+        "  xor %ebp, %ebp\n"
+        "  xor %r8d, %r8d\n"
+        "  xor %r9d, %r9d\n"
+        "  xor %r10d, %r10d\n"
+        "  xor %r12d, %r12d\n"
+        "  xor %r13d, %r13d\n"
+        "  xor %r14d, %r14d\n"
+        "  xor %r15d, %r15d\n"
+        "  jmp *%r11\n"
+        /* A call to mm: r12-r15 the request; back only if it was done. */
+        "7:\n"
+        "  mov $10, %eax\n"
+        "  mov 32(%rbx), %rdi\n"
+        "  mov $-1, %rsi\n"
+        "  xor %r9d, %r9d\n"
+        "  syscall\n"
+        "  test %rax, %rax\n"
+        "  jnz 9f\n"
+        "  test %r12, %r12\n"
+        "  jnz 9f\n"
+        "  ret\n"
+        /* A failure: the step in the message, which is written; a fault. */
+        "9:\n"
+        "  mov 48(%rbx), %rax\n"
+        "  add $0x30, %al\n"
+        "  lea " GT_SX(GT_STAGE_MSG) "(%rbx), %rdi\n"
+        "  mov %al, 36(%rdi)\n"
+        "  mov $38, %esi\n"
+        "  mov $1, %eax\n"
+        "  syscall\n"
+        "  ud2\n"
+        "gt_stage_end:\n"
+        ".popsection\n");
+extern const uint8_t gt_stage_code[], gt_stage_end[];
+
+/* The stage's pages in the program's task: its first thread's pc. */
+static uint64_t stage_make(uint64_t task, uint64_t entry, uint64_t sp)
+{
+    check(!mmi_over && mmi_n != 0, "the program's pages: none noted, or more runs than GT_MMI_RUNS");
+    uint64_t len = (uint64_t)(gt_stage_end - gt_stage_code);
+    check(len <= J_PAGE, "the stage's code: over a page");
+    give_page(task, GT_STAGE_VA, J_MAP_X, gt_stage_code, 0, len);
+    static uint64_t w[J_PAGE / 8u];
+    w[0] = entry;
+    w[1] = sp;
+    w[2] = mmi_n;
+    w[3] = GT_STAGE_TMP;
+    w[4] = MM_SLOT;
+    w[5] = 1; /* the task's own capability (given before it runs) */
+    for (uint64_t i = 0; i < mmi_n; i++) {
+        check(mmi_run[i].va % J_PAGE == 0 && mmi_run[i].n <= J_MAP_SPAN, "a noted run");
+        w[GT_STAGE_RUNS / 8u + 3u * i] = mmi_run[i].va;
+        w[GT_STAGE_RUNS / 8u + 3u * i + 1u] = mmi_run[i].n;
+        w[GT_STAGE_RUNS / 8u + 3u * i + 2u] = (mmi_run[i].perms & J_MAP_W ? MM_W : 0u) |
+                                              (mmi_run[i].perms & J_MAP_X ? MM_X : 0u);
+    }
+    static const char msg[] = "glibcroot: the stage failed at step ?\n";
+    _Static_assert(sizeof msg - 1u == 38u, "the stage's message: 38 bytes, the step at 36");
+    for (unsigned i = 0; i < sizeof msg - 1u; i++) {
+        ((char *)w)[GT_STAGE_MSG + i] = msg[i];
+    }
+    give_page(task, GT_STAGE_WORDS, J_MAP_W, (const uint8_t *)w, 0, J_PAGE);
+    j_puts("glibcroot: the program's pages moved into mm first: ");
+    uint64_t pages = 0;
+    for (uint64_t i = 0; i < mmi_n; i++) {
+        pages += mmi_run[i].n;
+    }
+    j_putu(pages);
+    j_puts(" pages, ");
+    j_putu(mmi_n);
+    j_puts(" runs\n");
+    return GT_STAGE_VA;
+}
+#endif
 
 static uint64_t root_ep_c;
 static __attribute__((aligned(J_PAGE))) uint64_t ipc_buf[J_MSG_WORDS];
@@ -1465,6 +1714,9 @@ static void stub_start(unsigned n, uint64_t mod, uint64_t badge, uint64_t nmods)
         must(j_cap_give(k->task, stub_port[STUBREG_FS], GT_SLOT_CWDIR, J_R_SEND | J_R_GRANT), "cap_give (its working directory)");
 #ifdef GT_SIGV
         must(j_cap_give(k->task, stub_port[STUBREG_PROC2], GT_SLOT_PROC, J_R_SEND | J_R_GRANT), "cap_give (the second client's process port)");
+        /* procstub's proof of the second client's task (GRANT alone; Phase
+         * 7 step 6): its SIGCHLD's and proc_pid2task's. */
+        must(j_cap_give(stub[1].task, k->task, GT_PROCSTUB_TASK2, J_R_GRANT), "cap_give (the second client's task, to procstub)");
 #endif
     }
     must(j_thread_spawn(k->task, k->thread, entry, sp), "thread_spawn (a stub)");
@@ -1509,6 +1761,11 @@ static void stubs_start(uint64_t task, uint64_t nmods)
     must(j_cap_give(task, stub_port[STUBREG_FS], GT_SLOT_CWDIR, J_R_SEND | J_R_GRANT), "cap_give (the working directory)");
 #ifdef GT_PROC
     must(j_cap_give(task, stub_port[STUBREG_PROC], GT_SLOT_PROC, J_R_SEND | J_R_GRANT), "cap_give (the process port)");
+    /* procstub's proof of the program's task (Phase 7 step 6, the design's
+     * item 5): GRANT alone, a capability that names the task and can't
+     * control it; the proof its SIGCHLD carries, and what proc_pid2task
+     * gives. */
+    must(j_cap_give(stub[1].task, task, GT_PROCSTUB_TASK1, J_R_GRANT), "cap_give (the program's task, to procstub)");
     j_puts("glibcroot: stubfs and procstub started, their ports given\n");
 #else
     j_puts("glibcroot: stubfs started, its root directory given (no process port)\n");
@@ -1616,8 +1873,14 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     k.task = slot_new();
     k.thread = slot_new();
     k.sc = slot_new();
+#ifdef GT_MM_IMAGE
+    mmi_task = k.task;
+#endif
     uint64_t entry = ld_load_quota(1, k.task, GT_DONATION);
     uint64_t sp = lay_out(k.task, entry, nmods);
+#ifdef GT_MM_IMAGE
+    mmi_task = 0;
+#endif
     map_stdin(nmods);
     root_ep_c = slot_new();
     must(j_obj_create(J_ENDPOINT, root_ep_c), "obj_create (console)");
@@ -1634,10 +1897,27 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     must(j_cap_give(mm_task, k.task, MM_S_ROOT, J_R_ALL), "cap_give (the program, to mm)");
     struct j_msg r = ask(MM_REQ_ADOPT, MM_S_ROOT);
     check(r.r[0] == MM_OK, "mm's ADOPT failed");
+#ifdef GT_TREE_TASKS
+    /* Phase 7 step 6 (glibctest's fork mode): the program's tree may have
+     * GT_TREE_TASKS tasks, its children among them, past mm's default of
+     * half its records (0028); its pages' ceiling and reservation as mm
+     * gives every tree (half the pool, MM_TREE_RESERVE). */
+    {
+        struct j_msg l = {.r = {MM_REQ_SET_LIMIT, r.r[1],
+                                (uint64_t)(HOST_POOL_PAGES / 2u) << 32 | MM_TREE_RESERVE, GT_TREE_TASKS}};
+        must(j_call(mm_root, &l, J_FOREVER), "call (mm)");
+        check(l.r[0] == MM_OK, "mm's SET_LIMIT failed");
+    }
+#endif
 #ifdef GT_FS
     stubs_start(k.task, nmods);
 #endif
+#ifdef GT_MM_IMAGE
+    must(j_thread_spawn(k.task, k.thread, stage_make(k.task, entry, sp), GT_STAGE_WORDS + J_PAGE),
+         "thread_spawn (the program's stage)");
+#else
     must(j_thread_spawn(k.task, k.thread, entry, sp), "thread_spawn (the program)");
+#endif
     must(j_cap_give(k.task, k.task, 1, J_R_ALL), "cap_give (the task's own)");
     must(j_cap_give(k.task, k.thread, 2, J_R_ALL), "cap_give (its thread's)");
     j_puts("glibcroot: started\n");

@@ -602,6 +602,30 @@ __joist_sync_init (void)
 }
 rtld_hidden_def (__joist_sync_init)
 
+/* fork (Phase 7 step 6, the design's item 4), in the child, its one
+   thread SELF (its record reset by _Fork, its names table rewritten):
+   what the copy brought of the parent's threads made the child's.  The
+   kept contexts are the parent's (their names forgotten with every other
+   pinned name: __jn_fork_child), so none is kept; the one context is the
+   thread's own.  The thread's notification and its two capabilities made
+   again; the futex buckets too if the parent had made them (their queues
+   held the parent's threads' waiters).  0, or KERN_RESOURCE_SHORTAGE (the
+   child can't go on).  No lock is held: no thread was stopped inside a
+   critical section (_Fork), and this is the child's one thread.  */
+int
+__joist_sync_fork_child (struct joist_thread *self)
+{
+  __libc_lock_init (sc_lock);
+  kept_n = 0;
+  sc_made = self->sc != 0;
+  int ready = atomic_load_relaxed (&table_ready);
+  atomic_store_relaxed (&table_ready, 0);
+  if (__joist_thread_make (self, self->self) != 0)
+    return KERN_RESOURCE_SHORTAGE;
+  return ready ? __joist_sync_init () : 0;
+}
+rtld_hidden_def (__joist_sync_fork_child)
+
 /* The gsync calls (gnumach.defs), on this task's own addresses.  Before
    the table is made the program has one thread: no lock is contended, so
    a wait returns at once and a wake has no one to wake.  */

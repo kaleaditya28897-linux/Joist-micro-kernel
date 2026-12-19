@@ -219,6 +219,9 @@ static void give_page(uint64_t tslot, uint64_t va, unsigned perms, const uint8_t
     }
     must(j_unmap(J_ROOT_SELF, SCRATCH_VA / J_PAGE), "unmap (scratch)");
     must(j_map(f, tslot, va / J_PAGE, perms), "map (task)");
+#ifdef LD_GIVE_NOTE
+    LD_GIVE_NOTE(tslot, va, perms); /* (glibcroot's GT_MM_IMAGE: the pages it moves into mm) */
+#endif
 }
 
 /* Module `index`'s image, and a stack, in the task in tslot, which has its

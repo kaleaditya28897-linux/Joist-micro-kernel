@@ -78,6 +78,9 @@ rtld_hidden_def (__jn_arrived)
 rtld_hidden_def (__jn_unland)
 rtld_hidden_def (__jn_pinned)
 rtld_hidden_def (__jn_badge)
+rtld_hidden_def (__jn_fork_plan)
+rtld_hidden_def (__jn_fork_child)
+rtld_hidden_def (__jn_fork_lost)
 rtld_hidden_def (__jn_unpin)
 
 /* The table's environment (joist-names.h): the kernel's calls on this
@@ -123,7 +126,7 @@ __joist_names_shrink (uint32_t leaf)
 }
 
 /* cap_read (Joist's call 24): RDX the type | the rights << 8, R8 the
-   badge, R10 an endpoint's identity (0033; a frame's size, which the
+   badge, R10 the object's identity (0033, 0035; a frame's size, which the
    table doesn't ask).  */
 int
 __joist_names_read (uint32_t slot, uint32_t *type, uint32_t *rights,
@@ -141,8 +144,9 @@ __joist_names_read (uint32_t slot, uint32_t *type, uint32_t *rights,
   *type = (uint32_t) (rdx & 0xff);
   *rights = (uint32_t) ((rdx >> 8) & 0xff);
   *badge = r8;
-  *ident = *type == JOIST_OBJ_ENDPOINT ? r10 : 0;
+  *ident = *type != JN_CAP_FRAME ? r10 : 0;
   return (int) rax;
 }
+rtld_hidden_def (__joist_names_read)
 
 #endif

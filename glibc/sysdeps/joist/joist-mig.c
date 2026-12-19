@@ -55,11 +55,24 @@
    come IPC_CHUNK at a time, one mm region for that many threads (a task
    has few regions), and a page given back is kept for the next thread,
    on a list through the pages' first words: never returned, so the most
-   threads alive at once bound them, as the stacks htl keeps.  */
+   threads alive at once bound them, as the stacks htl keeps.
+
+   Phase 7 step 6 (fork): the pages come from a region of the task's own
+   (0030; ipc_region_grow, below), one page table of them, as the window
+   region's: a kernel region is copied for a fork's child and stays
+   writable in the parent, where mm's clone makes every private page
+   read-only.  The kernel writes a message into an IPC buffer only
+   through a writable mapping (it takes no fault: hk_copy_msg copies
+   nothing into a page it can't write), so a stopped thread's call
+   answered while its parent forks, or a request it receives, would
+   otherwise lose its words.  Past the region's 512 buffers (or if mm
+   refuses one), IPC_CHUNK pages at a time from vm_allocate, as before:
+   a fork then can lose such a thread's words (findings, Phase 7 step 6).  */
 #define IPC_CHUNK 16u
 #define IPC_PAGE (JOIST_MIG_BUF_WORDS * 8)
 static uint64_t *ipc_free;
 __libc_lock_define_initialized (static, ipc_lock)
+static int ipc_region_grow (uint64_t *va, uint32_t *n);
 
 /* ipc_lock and win_lock are critical sections of the calling thread's
    (Phase 7 step 3, the design's item 1), as every Joist lock: the count
@@ -72,15 +85,22 @@ __joist_ipc_make (struct joist_thread *t)
   __libc_lock_lock (ipc_lock);
   if (ipc_free == NULL)
     {
-      vm_address_t a = 0;
-      if (__vm_allocate (__mach_task_self (), &a, IPC_CHUNK * IPC_PAGE, 1)
-	  != KERN_SUCCESS)
+      uint64_t a = 0;
+      uint32_t n = IPC_CHUNK;
+      if (ipc_region_grow (&a, &n) != 0)
 	{
-	  __libc_lock_unlock (ipc_lock);
-	  __joist_crit_leave (self);
-	  return KERN_RESOURCE_SHORTAGE;
+	  vm_address_t v = 0;
+	  n = IPC_CHUNK;
+	  if (__vm_allocate (__mach_task_self (), &v, IPC_CHUNK * IPC_PAGE, 1)
+	      != KERN_SUCCESS)
+	    {
+	      __libc_lock_unlock (ipc_lock);
+	      __joist_crit_leave (self);
+	      return KERN_RESOURCE_SHORTAGE;
+	    }
+	  a = v;
 	}
-      for (unsigned int i = IPC_CHUNK; i-- > 0;)
+      for (unsigned int i = n; i-- > 0;)
 	{
 	  uint64_t *p = (uint64_t *) (a + i * IPC_PAGE);
 	  *p = (uint64_t) (uintptr_t) ipc_free;
@@ -123,6 +143,9 @@ ipc_buffer (void)
     return self->ipc_buf;
   if (self->ipc_buf == NULL && __joist_ipc_make (self) != 0)
     return NULL;
+  /* A page of vm_allocate's, after a fork, may be read-only until
+     written (joist-sys.h); the region's never are.  */
+  __joist_touch (self->ipc_buf, IPC_PAGE);
   if (__joist_sys (JOIST_SYS_IPC_BUFFER, (uintptr_t) self->ipc_buf, 0, 0, 0,
 		   NULL) != JOIST_OK)
     return NULL;
@@ -236,18 +259,13 @@ ipc_leave (struct joist_thread *self)
     __joist_crit_pending (self);
 }
 
-/* The task's own task port as a reference port (Phase 7 step 5).  The
+/* The task's own task port as a reference port (Phase 7 step 5): the
    Hurd's msg routines take "refport == mach_task_self ()" for the task's
-   own authority (signal_allowed, AUTHCHECK), and a program proves it to
-   its own signal thread by sending its task port.  A task capability has
-   no identity on Joist (cap_read), so the one that arrives gets a new
-   name, never the task's own.  So in a message a task sends to a receive
-   right of its own, a private port (SELF_PORT, a receive right whose send
-   rights are never given to another task: it only ever goes into messages
-   to the task's own ports) goes in the task capability's place, and when
-   that port arrives its name is changed back to the task's own.  Another
-   task can't make it arrive: it has no right to it.  */
-static mach_port_t self_port;
+   own authority.  Since step 6 a task capability that arrives is named
+   by its identity (0035): the task's own lands as mach_task_self ()
+   whoever sent it (joist-names.c's __jn_arrived), and step 5's private
+   self port, which stood in for it in the task's messages to itself,
+   is gone.  */
 
 /* The rights a disposition passes: a send-once right can't be passed on
    (it has no GRANT).  */
@@ -321,20 +339,6 @@ mig_call (uint32_t port, struct joist_mig_msg *m, uint64_t timeout, int intr,
       sent_as[n] = m->cap[n];
       sdisp[n] = m->disp[n];
       extra[n] = 0;
-      if (m->cap[n] == JOIST_SLOT_TASK && (type & JN_TYPE_RECEIVE)
-	  && m->disp[n] == MACH_MSG_TYPE_COPY_SEND)
-	{
-	  /* The task's own port to a port of its own: the self port in its
-	     place (above).  */
-	  if (self_port == MACH_PORT_NULL
-	      && __jn_allocate (t, JN_RIGHT_RECEIVE, &self_port) != JN_OK)
-	    self_port = MACH_PORT_NULL;
-	  if (self_port != MACH_PORT_NULL)
-	    {
-	      sent_as[n] = self_port;
-	      sdisp[n] = MACH_MSG_TYPE_MAKE_SEND;
-	    }
-	}
       if (intr && sdisp[n] == MACH_MSG_TYPE_MOVE_SEND
 	  && __jn_mod_refs (t, sent_as[n], JN_RIGHT_SEND, 1) == JN_OK)
 	/* An interruptible RPC may be sent again after its server took
@@ -721,13 +725,6 @@ server_ipc_in (struct joist_thread *self, struct joist_mig_msg *out,
       if (s != JOIST_SLOT_NONE16 && s == land[i])
 	{
 	  in->cap[i] = __jn_arrived (t, s);	/* the port's name (above) */
-	  if (self_port != MACH_PORT_NULL && in->cap[i] == self_port)
-	    {
-	      /* The task's own port, sent by the task itself (self_port,
-		 above): its own name for it, as on Mach.  */
-	      (void) __jn_deallocate (t, self_port);
-	      in->cap[i] = JOIST_SLOT_TASK;
-	    }
 	}
       else
 	{
@@ -788,6 +785,121 @@ __joist_mig_reply (struct joist_mig_msg *out)
   return server_ipc (out, MACH_PORT_NULL, NULL, 0);
 }
 rtld_hidden_def (__joist_mig_reply)
+
+/* A request answered later (Phase 7 step 6: procstub's proc_wait, and its
+   proc_getmsgport of a child that has no message port yet): its reply
+   capability moved into a reply object of its own (reply_save, the 0001
+   amendment), so the serving thread receives again and never waits for
+   the event.  Called by the routine serving it, which then returns
+   MIG_NO_REPLY.  *HELD the object's name, for __joist_mig_reply_held or
+   __joist_mig_reply_drop; 0, or an error and the request still the
+   thread's to answer.  */
+
+#define JOIST_SYS_REPLY_SAVE	17
+#define JOIST_OBJ_REPLY		5
+
+static void
+reply_obj_delete (uint32_t obj)
+{
+  struct jn_table *t = __joist_ports_lock ();
+  (void) __joist_names_delete (obj);
+  __jn_unpin (t, obj);
+  __joist_ports_unlock ();
+}
+
+int
+__joist_mig_reply_hold (mach_port_t *held)
+{
+  struct joist_thread *self = __joist_thread_self ();
+  uint32_t obj = 0;
+  struct jn_table *t = __joist_ports_lock ();
+  int ok = __jn_pinned (t, &obj) == JN_OK;
+  __joist_ports_unlock ();
+  if (!ok)
+    return KERN_RESOURCE_SHORTAGE;
+  if (__joist_sys (JOIST_SYS_OBJ_CREATE, JOIST_OBJ_REPLY, obj, 0, 0, NULL)
+      != JOIST_OK)
+    {
+      t = __joist_ports_lock ();
+      __jn_unpin (t, obj);
+      __joist_ports_unlock ();
+      return KERN_RESOURCE_SHORTAGE;
+    }
+  if (self->reply_saved)
+    {
+      /* A wait as it served (the names lock's, above, say) saved it in
+	 the thread's own object already: that one is held, the new one
+	 the thread's.  */
+      *held = self->reply_obj;
+      self->reply_obj = obj;
+      self->reply_saved = 0;
+      return 0;
+    }
+  if (__joist_sys (JOIST_SYS_REPLY_SAVE, obj, 0, 0, 0, NULL) != JOIST_OK)
+    {
+      reply_obj_delete (obj);
+      return KERN_FAILURE;
+    }
+  *held = obj;
+  return 0;
+}
+rtld_hidden_def (__joist_mig_reply_hold)
+
+/* OUT answers the request held in HELD, which goes (the caller gone since:
+   no error, as for any answer).  0, or the answer's refusal (an error
+   alone answered it then, as answer_send does).  */
+int
+__joist_mig_reply_held (mach_port_t held, struct joist_mig_msg *out)
+{
+  uint32_t slot[JOIST_MIG_CAPS];
+  int temp[JOIST_MIG_CAPS];
+  uint64_t *buf = ipc_buffer ();
+  if (buf == NULL)
+    return MACH_SEND_NO_BUFFER;
+  struct joist_thread *self = __joist_thread_self ();
+  joist_mig_nulls_out (out);
+  ipc_enter (self);
+  uint64_t r9 = 0, badge, e = JOIST_E_GONE;
+  struct jn_table *t = __joist_ports_lock ();
+  int err = answer_prepare (t, out, buf, slot, temp, &r9);
+  __joist_ports_unlock ();
+  if (err == 0)
+    {
+      uint64_t r[4];
+      memcpy (r, out->r, sizeof r);
+      e = joist_ipc (JOIST_SYS_REPLY_SAVED, held, 0, r, &r9, &badge);
+    }
+  if (e != JOIST_OK && e != JOIST_E_PEER)
+    {
+      uint64_t r0[4] = { (uint32_t) (err != 0 ? err
+				     : MACH_SEND_INVALID_REPLY), 0, 0, 0 };
+      uint64_t r90 = 0;
+      (void) joist_ipc (JOIST_SYS_REPLY_SAVED, held, 0, r0, &r90, &badge);
+    }
+  ipc_leave (self);
+  if (err == 0)
+    {
+      int sent = e == JOIST_OK || e == JOIST_E_PEER;
+      t = __joist_ports_lock ();
+      for (uint32_t i = 0; i < out->ncaps; i++)
+	__jn_send_done (t, out->cap[i], out->disp[i], slot[i], temp[i], sent);
+      __joist_ports_unlock ();
+    }
+  reply_obj_delete (held);
+  return err != 0 ? err : e == JOIST_OK || e == JOIST_E_PEER ? 0
+			  : MACH_SEND_INVALID_REPLY;
+}
+rtld_hidden_def (__joist_mig_reply_held)
+
+/* The request held in HELD never answered: its object goes, and its
+   caller, if still waiting, wakes with the server gone (Joist's E_PEER,
+   I10: MIG_SERVER_DIED).  */
+void
+__joist_mig_reply_drop (mach_port_t held)
+{
+  reply_obj_delete (held);
+}
+rtld_hidden_def (__joist_mig_reply_drop)
 
 /* No-senders for a port set (libports' notifier, the owner's design of
    2026-11-12): a notification bound to the set's endpoint, which the
@@ -1085,6 +1197,79 @@ win_grow (void)
   return __jw_grow (&win, n) == JW_OK ? 0 : -1;
 }
 
+/* The IPC buffers' region (above, at __joist_ipc_make; ipc_lock held):
+   one page table's range held in libc's address table and a region of
+   mm's there, made at the first need; each call grows it by its next
+   extent (IPC_FIRST pages twice, then doubling: 8 extents, the 512
+   pages), mapped writable here, its first page in *VA and its pages in
+   *N.  0, or -1: mm refused (asked again at the next need) or the region
+   is full or stuck (an extent the kernel wouldn't map).  */
+#define IPC_FIRST	4u
+#define IPC_EXTENTS	8u
+_Static_assert (IPC_FIRST << (IPC_EXTENTS - 1) == WIN_TABLE,
+		"the IPC region: its extents (4, 4, 8, ... 256) fill one table");
+static uint64_t ipc_first;	/* the region's first page: 0 until made */
+static uint32_t ipc_slot;	/* its capability's name */
+static uint32_t ipc_ext;	/* extents grown */
+static uint32_t ipc_mapped;	/* pages mapped */
+static int ipc_stuck;
+
+static int
+ipc_region_grow (uint64_t *va, uint32_t *n)
+{
+  if (ipc_stuck || ipc_ext == IPC_EXTENTS)
+    return -1;
+  if (ipc_slot == 0)
+    {
+      uint64_t first;
+      struct jv_table *vt = __joist_vm_lock ();
+      int e = __jv_hold (vt, WIN_TABLE, WIN_TABLE, &first);
+      __joist_vm_unlock ();
+      if (e != JV_OK)
+	{
+	  ipc_stuck = 1;
+	  return -1;
+	}
+      uint32_t slot = 0;
+      struct jn_table *t = __joist_ports_lock ();
+      int ok = __jn_pinned (t, &slot) == JN_OK;
+      __joist_ports_unlock ();
+      ok = ok && win_mm (JOIST_MM_REGION_NEW, first, 1u | JOIST_MM_W << 8,
+			 slot, NULL) == 0;
+      if (!ok)
+	{
+	  if (slot != 0)
+	    {
+	      t = __joist_ports_lock ();
+	      __jn_unpin (t, slot);
+	      __joist_ports_unlock ();
+	    }
+	  vt = __joist_vm_lock ();
+	  (void) __jv_unhold (vt, first);
+	  __joist_vm_unlock ();
+	  ipc_stuck = 1;	/* vm_allocate's pages from now on */
+	  return -1;
+	}
+      ipc_first = first;
+      ipc_slot = slot;
+    }
+  uint32_t k = ipc_ext < 2 ? IPC_FIRST : IPC_FIRST << (ipc_ext - 1);
+  uint64_t ext = 0;
+  if (win_mm (JOIST_MM_REGION_GROW, ipc_slot, k, 0, &ext) != 0)
+    return -1;
+  if (region_map (ipc_slot, ext, 0, k, ipc_first + ipc_mapped, JOIST_MM_W)
+      != JOIST_OK)
+    {
+      ipc_stuck = 1;
+      return -1;
+    }
+  *va = (ipc_first + ipc_mapped) << WIN_PAGE_SHIFT;
+  *n = k;
+  ipc_mapped += k;
+  ipc_ext++;
+  return 0;
+}
+
 void *
 __joist_mig_window_allocate (size_t bytes)
 {
@@ -1135,7 +1320,15 @@ reply_copy (uint64_t nr, uint64_t off, uintptr_t va, size_t bytes,
   struct joist_thread *self = __joist_thread_self ();
   uint32_t reply = self->reply_saved ? self->reply_obj : JOIST_SLOT_NONE32;
   uint64_t n = 0;
-  uint64_t e = __joist_sys (nr, reply, off, va, bytes, &n);
+  uint64_t e = JOIST_E_RANGE;
+  for (unsigned int i = 0; i < JOIST_TOUCH_TRIES && e == JOIST_E_RANGE; i++)
+    {
+      if (nr == JOIST_SYS_REPLY_READ)
+	__joist_touch ((void *) va, bytes);	/* after a fork (joist-sys.h) */
+      else if (i > 0)
+	break;			/* (a write into the reply: no touch to make) */
+      e = __joist_sys (nr, reply, off, va, bytes, &n);
+    }
   *done = e == JOIST_OK ? (size_t) n : 0;
   return e == JOIST_OK ? 0 : -1;
 }
@@ -1275,5 +1468,26 @@ __joist_brk_grow (uint64_t end, uint64_t *mapped)
   return 0;
 }
 rtld_hidden_def (__joist_brk_grow)
+
+/* fork (Phase 7 step 6, the design's item 4), in the child, its one
+   thread, before anything else.  The locks as new (no thread holds one:
+   _Fork stopped none inside a critical section, and none is left but
+   this one).  The regions' names, which mm gave the child at the same
+   slots (0030), put in KEEP (at most 3): how many.  */
+int
+__joist_mig_fork_child (uint32_t *keep)
+{
+  __libc_lock_init (ipc_lock);
+  __libc_lock_init (win_lock);
+  int n = 0;
+  if (win_first != 0)
+    keep[n++] = win_slot;
+  if (brk_slot != 0)
+    keep[n++] = brk_slot;
+  if (ipc_slot != 0)
+    keep[n++] = ipc_slot;
+  return n;
+}
+rtld_hidden_def (__joist_mig_fork_child)
 
 #endif

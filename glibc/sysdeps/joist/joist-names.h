@@ -142,12 +142,19 @@ extern int __joist_names_grow (uint32_t leaf);
 /* A leaf grown for a call that then failed, given back (it is empty).  */
 extern int __joist_names_shrink (uint32_t leaf);
 /* The capability in SLOT (the kernel's cap_read): its type, its rights,
-   its badge and, for an endpoint, the endpoint's identity (0033; 0 for
-   any other type).  */
+   its badge and its object's identity (0033 for endpoints, 0035 for every
+   other type; 0 for a frame, whose size cap_read gives there).  The
+   table keys endpoints only; a task's identity tells its own task
+   capability when one arrives (__jn_arrived).  */
 extern int __joist_names_read (uint32_t slot, uint32_t *type,
 			       uint32_t *rights, uint64_t *badge,
 			       uint64_t *ident);
 #define JN_CAP_ENDPOINT 1u		/* cap_read's type: an endpoint */
+#define JN_CAP_TASK 3u			/* a task */
+#define JN_CAP_FRAME 7u			/* a frame */
+/* The name start-up gives the task's own task capability (Joist's slot 1,
+   mach_task_self ()).  */
+#define JN_TASK_NAME 1u
 #define JN_CAP_SEND 0x1u		/* its rights */
 #define JN_CAP_GRANT 0x8u
 #define JN_CAP_RIGHTS 0xfu
@@ -309,5 +316,47 @@ extern int __jn_mscount_by_badge (const struct jn_table *t, uint32_t ep,
 /* The name the index gives the port with key (IDENT, BADGE), or 0.  */
 extern uint32_t __jn_key_name (const struct jn_table *t, uint64_t ident,
 			       uint64_t badge);
+
+/* fork (Phase 7 step 6, the design's item 4).  The parent copies its space
+   into the child slot to slot (cap_copy_batch), the table unchanged from
+   the clone to the copy's end; the child rewrites its copy of the table
+   (__jn_fork_child) before anything else uses it.  Mach's rule (glibc's
+   sysdeps/mach/hurd/_Fork.c): a send right and a dead name go to the
+   child as they are; a receive right is made again there, under its name,
+   and a send right to one of the parent's own ports names the child's
+   port of that name; nothing of the parent's threads does.
+
+   The names whose capability the parent copies, a bit each in COPY
+   (JN_NAMES bits): a send right to another task's port; a name start-up
+   fixed (but the caller's own: _Fork gives the child its own task, thread
+   and process port); a receive right whose port set or endpoint is gone,
+   as its send capability is (it names nothing).  Never: a receive right's
+   own send capability, a port set's or a receive right's endpoint (the
+   kernel skips receive rights: the child makes its own), a send right to
+   one of the task's own ports (the child makes it from its own port), a
+   pinned name (libc's own objects: a thread's notifications, its reply
+   object, a context, a region; mm gives the child its regions), a landing
+   slot.  The kernel skips, besides, what has no GRANT (a send-once
+   right): the child forgets those names (__jn_fork_child).  */
+extern void __jn_fork_plan (const struct jn_table *t, uint64_t *copy);
+#define JN_FORK_COPY_WORDS (JN_NAMES / 64u)
+/* The child's table: T is its parent's as it was at the clone, the space
+   holds what the parent copied (__jn_fork_plan's names) and what _Fork
+   gave (the fixed names, KEEP).  Each port set and each receive right's
+   own endpoint a new endpoint at its name; each receive right with send
+   references its send capability again, its badge kept, from its new
+   endpoint; each send right to one of the parent's own ports the same,
+   from the child's port of that name; a send right whose slot is empty
+   (the copy skipped it) forgotten, as a send-once right is on Mach; every
+   pinned name forgotten but the NKEEP of KEEP (what _Fork gave the
+   child: its thread, its context; mm's regions); every landing slot
+   forgotten; the index made again from the names' keys.  Its kernel calls
+   are the environment's, on the child's own space (the caller is the
+   child's one thread).  JN_OK, or the kernel's refusal (the child can't go
+   on: its caller ends it).  */
+extern int __jn_fork_child (struct jn_table *t, const uint32_t *keep,
+			    uint32_t nkeep);
+/* Where it failed: the step, the kernel's code and the name (joist-names.c).  */
+extern uint64_t __jn_fork_lost;
 
 #endif
