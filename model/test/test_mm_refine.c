@@ -19,7 +19,11 @@
  * page both tasks have (a write in either read in the other, a sync, a flush
  * either way, an eviction, either's end); a capability without MM_PAGER_W,
  * ranges of no access (MM_NONE), and a task gone that mm has not heard of
- * yet (mm collects a death at its next message). After every step: every
+ * yet (mm collects a death at its next message). Step 7: a child made empty
+ * (TASK_NEW) and filled through its builder's badge (anonymous memory, pages
+ * with contents, file mappings), built, kept, cancelled (with a mapping still
+ * waiting for its pager too) and orphaned; a builder no longer good acts on
+ * nothing, whatever task has its index since. After every step: every
  * value read must be the abstract one, mm's records and the kernel's
  * invariants must hold, and mm's records must cover the kernel's mappings
  * exactly (no page mapped that mm doesn't know of, none it knows of
@@ -27,6 +31,7 @@
 #include "harness.h"
 #include "internal.h"
 #include "joist/core.h"
+#include "mm_proto.h"
 #include "mmlib.h"
 
 #include <stdlib.h>
@@ -193,9 +198,18 @@ static struct {
     uint32_t id;     /* never used again: 1 for the first task, then on */
     uint32_t parent; /* the task (id) it was cloned from; 0: none */
     int pending;     /* a fork its parent hasn't confirmed */
+    int build;       /* made empty (TASK_NEW; Phase 7 step 7): B_* */
+    uint64_t badge;  /* ... its builder's */
+    uint64_t entry, sp; /* ... what BUILT gave */
     int gone;        /* ended (live 0), mm not yet told */
     struct apage pg[WN];
 } at[NT];
+enum { B_NONE = 0, B_OPEN, B_BUILT, B_DONE };
+/* Builders no longer good (built, cancelled, orphaned), the last ones: no
+ * badge of them may ever act again, whatever task has the index now. */
+#define NDEADB 32u
+static uint64_t deadb[NDEADB];
+static unsigned ndeadb;
 static uint32_t next_tree;
 static uint32_t next_task;
 
@@ -347,6 +361,8 @@ static int start_task(unsigned i, unsigned parent)
     at[i].id = ++next_task;
     at[i].parent = parent < NT ? at[parent].id : 0;
     at[i].pending = parent < NT;
+    at[i].build = B_NONE;
+    at[i].badge = 0;
     at[i].s = k.obj[k.cs[root].slot[TSLOT(i)].obj - 1u].target - 1u;
     memset(at[i].pg, 0, sizeof at[i].pg);
     return 1;
@@ -361,6 +377,7 @@ static int setup(void)
     memset(ar, 0, sizeof ar);
     next_tree = 0;
     next_task = 0;
+    ndeadb = 0;
     ncells = 0;
     next_region = 0;
     k.hooks.page = page;
@@ -457,6 +474,13 @@ static struct {
     unsigned long kshared, kdirty, kprivate, kcopied, kkept, kcancelled, korphans;
     unsigned long kwrites, kpwrites, kflushes, kdrops, ksyncs, kevicts, kends;
     unsigned long late, late_steps, rofiles, nones, dropped;
+    /* Empty children built by a builder's holder (Phase 7 step 7): made;
+     * pages sent, and read back through the kernel's entry; refused; maps
+     * of files, and those that waited; BUILT, refused while a map waits, or
+     * for its entry; kept, KEEP refused, cancelled (with a map waiting),
+     * orphaned; a thread's own steps in a kept one. */
+    unsigned long bnew, bpages, bpages_in, bread, brefused, bfull, banon, bfiles, bbuilt, bwaits, bbad;
+    unsigned long bkept, bunkept, bcancelled, bcancelled_wait, borphans, orphans_gone;
 } cov;
 #define WRONG(...)                                                                                 \
     do {                                                                                           \
@@ -911,8 +935,10 @@ static int process_answers(void)
             WRONG("an answer (kind %u) to task %u's 0x%x, not waiting on it", kind, owner, tok);
         }
         if (kind == MM_ANS_GONE) {
-            if (!at[owner].exiting) {
-                WRONG("task %u's wait answered GONE while it lives", owner);
+            if (!at[owner].exiting || v != MM_E_STATE) {
+                /* (a builder's holder is there to read it) */
+                WRONG("task %u's wait answered GONE, %llu%s", owner, (unsigned long long)v,
+                      at[owner].exiting ? "" : ", while it lives");
             }
             w->token = 0;
             cov.fgone++;
@@ -1249,6 +1275,17 @@ static int server_request(uint32_t o, uint32_t mf, uint64_t fpage, uint64_t n, u
     return sync_check(&w, (uint64_t)e, how != PG_SYNC1 ? "PG_FLUSH" : "PG_SYNC") && process_answers();
 }
 
+/* Task i's build over: its badge never good again. */
+static void builder_dead(unsigned i)
+{
+    if (at[i].build == B_OPEN) {
+        deadb[ndeadb++ % NDEADB] = at[i].badge;
+    }
+    if (at[i].build != B_NONE) {
+        at[i].build = B_DONE;
+    }
+}
+
 /* mm hears that task place i's task is gone (its badge's no-senders), and,
  * as its server does, destroys the children it left pending, hearing of
  * each in turn. */
@@ -1261,6 +1298,7 @@ static int collect(unsigned i)
     if (joist_cap_delete(&k, root, TSLOT(i)) != JOIST_OK) {
         WRONG("task %u's capability could not be deleted", i);
     }
+    uint64_t id = mm_id(&m, at[i].mt);
     mm_task_gone(&m, at[i].mt);
     if (!process_answers()) {
         return 0;
@@ -1271,9 +1309,23 @@ static int collect(unsigned i)
     at[i].live = 0;
     at[i].exiting = 0;
     cov.late += was_late != 0;
-    for (unsigned c = 0; c < NT; c++) {
-        if (at[c].live && at[c].pending && at[c].parent == at[i].id) {
-            at[c].pending = 0;
+    for (uint32_t o; (o = mm_orphan(&m, id)) < MM_MAX_TASKS;) {
+        unsigned c = 0;
+        while (c < NT && !((at[c].live || at[c].gone) && at[c].mt == o)) {
+            c++;
+        }
+        if (c == NT || !at[c].pending || at[c].parent != at[i].id) {
+            WRONG("mm's task %u isn't a child task %u left pending", o, i);
+        }
+        at[c].pending = 0;
+        if (at[c].gone) { /* it ended first, mm not told yet: there is nothing left to destroy */
+            if (joist_task_destroy(&k, root, TSLOT(c)) != JOIST_E_GONE) {
+                WRONG("task %u, left pending and gone, was there to destroy", c);
+            }
+            cov.orphans_gone++;
+        } else {
+            cov.borphans += at[c].build == B_OPEN || at[c].build == B_BUILT;
+            builder_dead(c);
             if (joist_task_destroy(&k, root, TSLOT(c)) != JOIST_OK || k_finish(NULL) != 1) {
                 WRONG("task %u, left pending, could not be destroyed", c);
             }
@@ -1283,6 +1335,11 @@ static int collect(unsigned i)
             if (!collect(c)) {
                 return 0;
             }
+        }
+    }
+    for (unsigned c = 0; c < NT; c++) {
+        if (at[c].live && at[c].pending && at[c].parent == at[i].id) {
+            WRONG("task %u, pending, outlives its parent %u", c, i);
         }
     }
     return 1;
@@ -1311,6 +1368,10 @@ static int end_task(unsigned i, int late)
     }
     memset(&ar[i], 0, sizeof ar[i]);
     cov.exits++;
+    if (late && at[i].build == B_OPEN) {
+        late = 0; /* (its badge is good until mm hears; what it does then no task sees) */
+    }
+    builder_dead(i);
     if (late) {
         at[i].live = 0;
         at[i].gone = 1;
@@ -1686,12 +1747,35 @@ static int region_step(unsigned i)
     }
 }
 
-/* A live task whose thread isn't waiting, or NT. */
+/* MAP_ANON of [a, a + n) by task i, or its builder. */
+static int anon_step(unsigned i, uint64_t a, uint64_t n, unsigned perms)
+{
+    int clash = 0;
+    for (uint64_t b = a; b < a + n; b++) {
+        clash |= at[i].pg[b].region != 0;
+    }
+    int e = mm_map_anon(&m, at[i].mt, WLO + a, n, perms);
+    int want = perms == (MM_W | MM_X) ? MM_E_RANGE : clash ? MM_E_STATE : MM_OK;
+    if (e != want && !(want == MM_OK && e == MM_E_NOMEM)) {
+        WRONG("map_anon(task %u, 0x%llx, %llu, %u): %d, expected %d", i, (unsigned long long)(WLO + a),
+              (unsigned long long)n, perms, e, want);
+    }
+    if (e == MM_OK) {
+        uint32_t id = ++next_region;
+        for (uint64_t b = a; b < a + n; b++) {
+            at[i].pg[b] = (struct apage){.region = id, .perms = (uint8_t)perms};
+        }
+    }
+    return 1;
+}
+
+/* A live task whose thread isn't waiting (and has one: not a child still
+ * being built, or built and not yet kept), or NT. */
 static unsigned ready_task(void)
 {
     unsigned i = pick(NT);
     for (unsigned j = 0; j < NT; j++, i = (i + 1u) % NT) {
-        if (at[i].live && at[i].w.token == 0) {
+        if (at[i].live && at[i].w.token == 0 && at[i].build != B_OPEN && at[i].build != B_BUILT) {
             return i;
         }
     }
@@ -1707,6 +1791,176 @@ static int unwait(unsigned i)
     for (unsigned n = 0; n < 24u && at[i].live && at[i].w.token != 0; n++) {
         if (!helper_step(n % MM_HELPERS)) {
             return 0;
+        }
+    }
+    return 1;
+}
+
+/* MM_REQ_CLONE_DONE from task x for its pending child y: kept, unless it is
+ * empty and not built, or cancelled. */
+static int confirm_step(unsigned x, unsigned y)
+{
+    int keep = pick(2) == 0, open = at[y].build == B_OPEN;
+    uint32_t who = MM_MAX_TASKS;
+    uint64_t entry = 1, sp = 1, id = mm_id(&m, at[y].mt);
+    int e = mm_child_done(&m, at[x].mt, id, keep ? MM_CLONE_KEEP : MM_CLONE_CANCEL, &who, &entry, &sp);
+    if (e != (keep && open ? MM_E_STATE : MM_OK)) {
+        WRONG("clone_done(task %u's child %u, %s, build %d): %d", x, y, keep ? "keep" : "cancel", at[y].build, e);
+    }
+    if (e != MM_OK) {
+        cov.bunkept++;
+        return 1; /* pending still, its builder good */
+    }
+    int built = keep && at[y].build == B_BUILT;
+    if (who != at[y].mt || entry != (built ? at[y].entry : 0) || sp != (built ? at[y].sp : 0)) {
+        WRONG("clone_done(task %u's child %u): task %u, entry 0x%llx, stack 0x%llx", x, y, who,
+              (unsigned long long)entry, (unsigned long long)sp);
+    }
+    at[y].pending = 0;
+    if (keep) {
+        cov.kkept += at[y].build == B_NONE;
+        cov.bkept += at[y].build != B_NONE;
+        builder_dead(y);
+        return 1;
+    }
+    cov.kcancelled += at[y].build == B_NONE;
+    cov.bcancelled += at[y].build != B_NONE;
+    cov.bcancelled_wait += at[y].build != B_NONE && at[y].w.token != 0;
+    builder_dead(y);
+    return end_task(y, 0);
+}
+
+/* What a builder's holder does to the child being built (Phase 7 step 7),
+ * each request on the badge: mm must find the child by it. */
+static int builder_step(void)
+{
+    unsigned i = pick(NT);
+    for (unsigned j = 0; j < NT && at[i].build != B_OPEN; j++) {
+        i = (i + 1u) % NT;
+    }
+    if (!at[i].live || at[i].build != B_OPEN) {
+        return 1;
+    }
+    uint32_t t = MM_MAX_TASKS;
+    if (mm_builder_of(&m, at[i].badge, &t) != MM_OK || t != at[i].mt) {
+        WRONG("task %u's builder 0x%llx names task %u", i, (unsigned long long)at[i].badge, t);
+    }
+    static const unsigned some[4] = {0, MM_W, MM_W, MM_X};
+    uint64_t a = pick(WN);
+    int waits = at[i].w.token != 0;
+    unsigned what = pick(16);
+    /* Mostly what it still lacks: something to run, then a stack. */
+    int has_x = 0, has_w = 0;
+    for (uint64_t b = 0; b < WN; b++) {
+        has_x |= at[i].pg[b].region != 0 && (at[i].pg[b].perms & MM_X) != 0;
+        has_w |= at[i].pg[b].region != 0 && (at[i].pg[b].perms & MM_W) != 0;
+    }
+    unsigned lack = pick(4) == 0 ? some[pick(4)] : !has_x ? MM_X : !has_w ? MM_W : some[pick(4)];
+    if (waits && what < 14u) {
+        return 1; /* its holder waits for the pager */
+    }
+    if (what < 2u) {
+        unsigned long was = cov.fmaps;
+        int ok = map_file_step(i);
+        cov.bfiles += cov.fmaps != was || at[i].w.token != 0;
+        return ok;
+    }
+    if (what < 4u) {
+        cov.banon++;
+        return anon_step(i, a, 1u + pick((uint32_t)(WN - a < 24u ? WN - a : 24u)), lack);
+    }
+    if (what < 10u) { /* MM_REQ_PAGE: mostly where one may go */
+        unsigned perms = pick(12) == 0 ? (pick(2) == 0 ? MM_W | MM_X : MM_NONE) : lack;
+        if (pick(2) == 0) {
+            a = pick_used(i, 1);
+            perms = at[i].pg[a].region != 0 && pick(8) != 0 ? at[i].pg[a].perms : perms;
+        }
+        struct apage *p = &at[i].pg[a];
+        int there = pte(at[i].s, WLO + a) != 0;
+        static uint64_t send[JOIST_PAGE_SIZE / 8u];
+        uint64_t v = rng | 1u;
+        for (unsigned w = 0; w < JOIST_PAGE_SIZE / 8u; w++) {
+            send[w] = v + w;
+        }
+        int want = perms == (MM_W | MM_X) || perms == MM_NONE ? MM_E_RANGE
+                   : p->region != 0 && (p->fobj != 0 || p->shared || p->perms != perms || there) ? MM_E_STATE : MM_OK;
+        unsigned used = 0;
+        for (unsigned r = 0; r < MM_REGIONS; r++) {
+            used += m.task[t].reg[r].n != 0;
+        }
+        int e = mm_build_page(&m, t, WLO + a, perms, send);
+        if (e != want && !(want == MM_OK && e == MM_E_NOMEM &&
+                           (!tree_room1(i) || (p->region == 0 && used == MM_REGIONS)))) {
+            WRONG("page(task %u, 0x%llx, %u): %d, expected %d", i, (unsigned long long)(WLO + a), perms, e, want);
+        }
+        cov.brefused += e == MM_E_RANGE || e == MM_E_STATE;
+        cov.bfull += e == MM_E_NOMEM;
+        if (e != MM_OK) {
+            if (!there && pte(at[i].s, WLO + a) != 0) {
+                WRONG("page(task %u, 0x%llx) refused, and mapped", i, (unsigned long long)(WLO + a));
+            }
+            return process_answers();
+        }
+        cov.bpages++;
+        cov.bpages_in += p->region != 0;
+        if (p->region == 0) {
+            *p = (struct apage){.region = ++next_region, .perms = (uint8_t)perms};
+        }
+        p->cell = cell_new(v);
+        uint64_t pe = pte(at[i].s, WLO + a);
+        const uint64_t *got = pe != 0 ? word(pe) : NULL;
+        if (got == NULL || memcmp(got, send, sizeof send) != 0 || ((pe & JOIST_PTE_W) != 0) != (perms == MM_W) ||
+            ((pe & JOIST_PTE_X) != 0) != (perms == MM_X)) {
+            WRONG("page(task %u, 0x%llx): not mapped as sent", i, (unsigned long long)(WLO + a));
+        }
+        return process_answers();
+    }
+    if (what < 14u) { /* what it holds so far, read as its thread will */
+        cov.bread++;
+        return do_read(i, pick_used(i, 0)) && process_answers() && unwait(i);
+    }
+    /* MM_REQ_BUILT, mostly with an entry and a stack that can be. */
+    uint64_t x = pick(WN), y = pick(WN);
+    for (uint64_t q = pick(6) == 0 ? WN : 0; q < WN && (at[i].pg[x].perms & MM_X) == 0; q++) {
+        x = (x + 1u) % WN;
+    }
+    for (uint64_t q = 0; q < WN && (at[i].pg[y].perms & MM_W) == 0; q++) {
+        y = (y + 1u) % WN;
+    }
+    uint64_t entry = (WLO + x) * JOIST_PAGE_SIZE + pick(JOIST_PAGE_SIZE);
+    uint64_t sp = (WLO + y) * JOIST_PAGE_SIZE + 1u + pick(JOIST_PAGE_SIZE);
+    int mapw = waits && at[i].w.kind == TK_MAP;
+    int fit = at[i].pg[x].region != 0 && (at[i].pg[x].perms & MM_X) != 0 && at[i].pg[y].region != 0 &&
+              (at[i].pg[y].perms & MM_W) != 0;
+    int e = mm_built(&m, t, entry, sp);
+    if (e != (mapw ? MM_E_STATE : fit ? MM_OK : MM_E_RANGE)) {
+        WRONG("built(task %u, 0x%llx, 0x%llx): %d (waiting %d, fit %d)", i, (unsigned long long)entry,
+              (unsigned long long)sp, e, mapw, fit);
+    }
+    cov.bwaits += mapw != 0;
+    cov.bbad += e == MM_E_RANGE;
+    if (e == MM_OK) {
+        cov.bbuilt++;
+        builder_dead(i);
+        at[i].build = B_BUILT;
+        at[i].entry = entry;
+        at[i].sp = sp;
+    }
+    return 1;
+}
+
+/* Builders dead stay dead, and each child's being built names it alone. */
+static int builders_agree(void)
+{
+    uint32_t t;
+    for (unsigned q = 0; q < NDEADB && q < ndeadb; q++) {
+        if (mm_builder_of(&m, deadb[q], &t) == MM_OK) {
+            WRONG("the dead builder 0x%llx acts on task %u", (unsigned long long)deadb[q], t);
+        }
+    }
+    for (unsigned i = 0; i < NT; i++) {
+        if (at[i].live && (mm_builder_of(&m, mm_builder_badge(&m, at[i].mt), &t) == MM_OK) != (at[i].build == B_OPEN)) {
+            WRONG("task %u (build %d): its builder is %s", i, at[i].build, at[i].build == B_OPEN ? "dead" : "good");
         }
     }
     return 1;
@@ -1742,13 +1996,7 @@ static int kin_step(void)
         return 1;
     }
     if (at[y].pending && pick(3) == 0) { /* MM_REQ_CLONE_DONE from the parent */
-        at[y].pending = 0;
-        if (pick(2) == 0) {
-            cov.kkept++;
-            return 1;
-        }
-        cov.kcancelled++;
-        return end_task(y, 0);
+        return confirm_step(x, y);
     }
     /* A page of one file's, at one place in it, in both; a writable one if
      * there is. */
@@ -1857,6 +2105,9 @@ static int step(void)
     if (pick(4) == 0) {
         return pager_step(); /* the servers, the helpers (0033) */
     }
+    if (pick(4) == 0) {
+        return builder_step(); /* a child being built (Phase 7 step 7) */
+    }
     unsigned i = ready_task();
     if (i == NT) {
         if (live_task() != NT) {
@@ -1897,23 +2148,7 @@ static int step(void)
     }
     case 0:
     case 1: { /* map anonymous memory */
-        int clash = 0;
-        for (uint64_t b = a; b < a + n; b++) {
-            clash |= at[i].pg[b].region != 0;
-        }
-        int e = mm_map_anon(&m, t, WLO + a, n, perms);
-        int want = perms == (MM_W | MM_X) ? MM_E_RANGE : clash ? MM_E_STATE : MM_OK;
-        if (e != want && !(want == MM_OK && e == MM_E_NOMEM)) {
-            WRONG("map_anon(task %u, 0x%llx, %llu, %u): %d, expected %d", i, (unsigned long long)(WLO + a),
-                  (unsigned long long)n, perms, e, want);
-        }
-        if (e == MM_OK) {
-            uint32_t id = ++next_region;
-            for (uint64_t b = a; b < a + n; b++) {
-                at[i].pg[b] = (struct apage){.region = id, .perms = (uint8_t)perms};
-            }
-        }
-        return 1;
+        return anon_step(i, a, n, perms);
     }
     case 2:
     case 3:
@@ -1997,6 +2232,13 @@ static int step(void)
             cov.tclones_refused++; /* its tree's task ceiling */
             return 1;
         }
+        if (pick(5) < 2u) { /* MM_REQ_TASK_NEW: empty, to be built */
+            mm_child_begin(&m, t, at[c].mt, 1);
+            at[c].build = B_OPEN;
+            at[c].badge = mm_builder_badge(&m, at[c].mt);
+            cov.bnew++;
+            return 1;
+        }
         int e = mm_clone(&m, t, at[c].mt);
         if (e == MM_E_NOMEM) {
             /* Its region pages past the tree's limits: undone, as mm's
@@ -2014,6 +2256,7 @@ static int step(void)
         if (e != MM_OK) {
             WRONG("clone(task %u into %u): %d", i, c, e);
         }
+        mm_child_begin(&m, t, at[c].mt, 0);
         cov.clones++;
         unsigned sh = 0, di = 0, pr = 0, co = 0;
         for (uint64_t b = 0; b < WN; b++) {
@@ -2182,7 +2425,7 @@ static int run(uint64_t seed, unsigned steps)
     }
     char msg[200];
     for (unsigned s = 0; s < steps; s++) {
-        if (!step() || !process_answers() || !covered() || !files_agree()) {
+        if (!step() || !process_answers() || !covered() || !files_agree() || !builders_agree()) {
             return 0;
         }
         if (mm_check(&m, msg, sizeof msg) != 0) {
@@ -2217,7 +2460,9 @@ JT_TEST(mm_refines_the_abstract_machine)
                     : v != NULL && *v != '\0'   ? strtoull(v, NULL, 0)
                                                  : 48;
     for (uint64_t seed = first; seed <= last; seed++) {
-        if (!run(seed, 1400)) { /* 600 before regions took a fifth of the steps; 750 before files; 1200 before forks of files */
+        /* (600 before regions took a fifth of the steps; 750 before files;
+         * 1200 before forks of files; 1400 before empty children were built) */
+        if (!run(seed, 2400)) {
             fprintf(stderr, "  mm refinement: seed %llu: %s\n", (unsigned long long)seed, why);
             JT_CHECK(0);
             return;
@@ -2258,6 +2503,14 @@ JT_TEST(mm_refines_the_abstract_machine)
             cov.kshared, cov.kdirty, cov.kprivate, cov.kcopied, cov.kkept, cov.kcancelled, cov.korphans,
             cov.kwrites, cov.kpwrites, cov.kflushes, cov.kdrops, cov.dropped, cov.ksyncs, cov.kevicts, cov.kends,
             cov.late, cov.late_steps, cov.rofiles, cov.nones);
+    fprintf(stderr,
+            "  coverage mm builders: %lu made; %lu pages sent (%lu in a region there), %lu refused, %lu with no "
+            "room, %lu map_anon, %lu map_file, %lu reads; %lu built, %lu refused while a map waits, %lu for the "
+            "entry or stack; %lu kept, %lu refused unbuilt, %lu cancelled (%lu with a map waiting), %lu gone with "
+            "the parent; %lu pending children gone before their parent, mm not told\n",
+            cov.bnew, cov.bpages, cov.bpages_in, cov.brefused, cov.bfull, cov.banon, cov.bfiles, cov.bread,
+            cov.bbuilt, cov.bwaits, cov.bbad, cov.bkept, cov.bunkept, cov.bcancelled, cov.bcancelled_wait, cov.borphans,
+            cov.orphans_gone);
     /* Floors: each path is taken often enough to mean something. */
     JT_CHECK(cov.reads_written > 2000 && cov.writes > 2000 && cov.cow_copies > 200);
     JT_CHECK(cov.clones > 100 && cov.shares > 100 && cov.unmaps > 200 && cov.protects > 100);
@@ -2286,4 +2539,8 @@ JT_TEST(mm_refines_the_abstract_machine)
     JT_CHECK(cov.kwrites > 150 && cov.kpwrites > 150 && cov.kflushes > 150 && cov.kdrops > 80 && cov.dropped > 20);
     JT_CHECK(cov.ksyncs > 25 && cov.kevicts > 70 && cov.kends > 50);
     JT_CHECK(cov.late > 60 && cov.late_steps > 200 && cov.rofiles > 120 && cov.nones > 8);
+    /* Empty children (Phase 7 step 7): built, kept, cancelled and orphaned. */
+    JT_CHECK(cov.bnew > 200 && cov.bpages > 300 && cov.bpages_in > 12 && cov.brefused > 120 && cov.bfull > 40);
+    JT_CHECK(cov.banon > 180 && cov.bfiles > 130 && cov.bread > 300 && cov.bbuilt > 80 && cov.bwaits > 8 && cov.bbad > 100);
+    JT_CHECK(cov.bkept > 30 && cov.bunkept > 100 && cov.bcancelled > 100 && cov.bcancelled_wait > 4 && cov.borphans > 60);
 }

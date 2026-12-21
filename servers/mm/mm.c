@@ -21,6 +21,13 @@
  * that child with it: nobody else would ever start or destroy it (0023's
  * amendment of 2026-10-29, "orphans").
  *
+ * An empty child (MM_REQ_TASK_NEW; Phase 7 step 7) is pending the same
+ * way. Its memory is filled by whoever holds its builder, a capability to
+ * mm's endpoint badged for that child and nothing else (mm_proto.h,
+ * MM_BUILDER_BADGE); mmlib says what a badge may act on, so a holder
+ * reaches no other task's memory, and nothing at all once the build is
+ * over. MM_REQ_PAGE's contents come in this thread's IPC buffer.
+ *
  * A task gone: when its slots are swept, the last capability with its badge
  * goes and the kernel queues the badge on mm's endpoint (no-senders, bound
  * by the root). Being passive, mm can't be woken to collect it; it collects
@@ -68,15 +75,13 @@ static uint64_t table_run[MM_MAX_TASKS];  /* the run lent to the task with that 
 static uint64_t grow_next = MM_S_GROW;
 static uint32_t grow_back[GROW_SLOTS];
 static uint32_t nback;
-static uint64_t gen[MM_MAX_TASKS];        /* each index's generation: its id's (MM_ID) */
+static int build_out;                     /* MM_S_BUILD holds a builder a reply carries */
+static uint8_t mbuf[J_PAGE] __attribute__((aligned(4096))); /* this thread's IPC buffer: MM_REQ_PAGE's 4 KiB */
 /* Each task's pending acceptance of a share (MM_REQ_SHARE_ACCEPT): from
  * the task with id `from`, n pages at va; n == 0: none. */
 static struct {
     uint64_t from, va, n;
 } accept[MM_MAX_TASKS];
-/* A child not yet confirmed (MM_REQ_CLONE_DONE): its parent's id; 0 when
- * confirmed, or not a clone (an id is never 0: a generation starts at 1). */
-static uint64_t pending[MM_MAX_TASKS];
 
 /* ---- files and helpers (0033; Phase 6 step 6) ---- */
 
@@ -361,6 +366,45 @@ static void ts_report(void)
 #define STAMP(i) ((void)0)
 #endif
 
+/* ---- JOIST_FORK_TIMING (a measurement build, Phase 7 step 7; the plan's
+ * step 7, item 10): where a clone's time goes here, stamped (TSC), a line a
+ * clone printed at MM_REQ_TIMING (the root's). glibc and procstub keep
+ * theirs under the same flag (glibc/sysdeps/joist/joist-forktime.h). ---- */
+#ifdef JOIST_FORK_TIMING
+static inline uint64_t fork_tsc(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi));
+    return (uint64_t)hi << 32 | lo;
+}
+enum { MF_IN, MF_RECORD, MF_TASK, MF_TABLES, MF_BADGE, MF_COPIED, MF_DONE_IN, MF_DONE_OUT, MF_STAMPS };
+#define MF_N 256u
+static uint64_t mf[MF_N][MF_STAMPS];
+static unsigned nmf; /* clones begun */
+/* One of the clone going on (or, a CLONE_DONE's, the last). */
+#define MF(i)                                                              \
+    do {                                                                   \
+        if (nmf != 0 && nmf <= MF_N) {                                     \
+            mf[nmf - 1u][i] = fork_tsc();                                  \
+        }                                                                  \
+    } while (0)
+#define MF_NEW() ((void)nmf++)
+static void mf_report(void)
+{
+    for (unsigned k = 0; k < nmf && k < MF_N; k++) {
+        j_puts("forktime mm");
+        for (unsigned i = 0; i < MF_STAMPS; i++) {
+            j_puts(" ");
+            j_putu(mf[k][i]);
+        }
+        j_puts("\n");
+    }
+}
+#else
+#define MF(i) ((void)0)
+#define MF_NEW() ((void)0)
+#endif
+
 /* ---- saved replies (0033): the tokens ---- */
 
 static uint32_t tok_get(void)
@@ -391,7 +435,8 @@ static void tok_save(uint32_t t)
 }
 
 /* mmlib's answer to a reply that waited. MM_ANS_GONE: its task went; the
- * saved reply is consumed all the same (E_PEER), so the object is free. */
+ * saved reply is consumed all the same (E_PEER), so the object is free; a
+ * builder's holder, which is there still, reads MM_E_STATE. */
 static void p_answer(void *ctx, uint32_t token, unsigned kind, uint64_t value)
 {
     (void)ctx;
@@ -746,7 +791,8 @@ static uint64_t helpers_start(void)
             return MM_E_NOMEM;
         }
     }
-    if (j_obj_create(J_NOTIFICATION, MM_S_DEADN) != J_OK || j_recv_slots(MM_S_RX, J_SLOT_NONE, 1) != J_OK) {
+    if (j_ipc_buffer(mbuf) != J_OK || j_obj_create(J_NOTIFICATION, MM_S_DEADN) != J_OK ||
+        j_recv_slots(MM_S_RX, J_SLOT_NONE, 1) != J_OK) {
         return MM_E_NOMEM;
     }
     mm_set_pops(&M, &pops);
@@ -832,24 +878,17 @@ static uint64_t table_run_new(void)
 static void collect(void);
 
 /* Records for a new task, whose capability is (or is to be) in `slot`: a
- * fresh generation for its index, no acceptance pending, and not a
- * pending child. Adopted (parent MM_MAX_TASKS), a tree of its own;
+ * fresh generation for its index and not a pending child (mmlib's), and no
+ * acceptance pending. Adopted (parent MM_MAX_TASKS), a tree of its own;
  * otherwise in its parent's tree (0028). */
 static int task_new(uint64_t slot, uint32_t parent, uint32_t *t)
 {
     int e = parent < MM_MAX_TASKS ? mm_task_add_child(&M, (uint32_t)slot, parent, t)
                                   : mm_task_add(&M, (uint32_t)slot, t);
     if (e == MM_OK) {
-        gen[*t]++;
         accept[*t].n = 0;
-        pending[*t] = 0;
     }
     return e;
-}
-
-static uint64_t id_of(uint32_t t)
-{
-    return MM_ID(t, gen[t]);
 }
 
 /* Lend task t, in slot, a run of table pages. This also checks slot holds
@@ -973,13 +1012,24 @@ static void unmake(uint32_t t)
     }
 }
 
+/* Task t's builder in MM_S_BUILD, for a reply to carry: 0 if it can't be
+ * minted (the kernel's badge accounts are full). */
+static int builder_mint(uint32_t t)
+{
+    build_out = j_cap_mint(MM_S_EP, MM_S_BUILD, J_R_SEND | J_R_GRANT, mm_builder_badge(&M, t)) == J_OK;
+    return build_out;
+}
+
 /* MM_REQ_CLONE (0023): an empty task made from mm's own quota, as the
  * loader makes one (tables lent, its badge given, its fault handler set),
- * then the parent's memory cloned into it. The child's index and id in *t
- * and *id. */
-static uint64_t clone(uint32_t parent, uint32_t *t, uint64_t *id)
+ * then the parent's memory cloned into it; MM_REQ_TASK_NEW (empty): its
+ * builder made instead. The child's index and id in *t and *id. */
+static uint64_t clone(uint32_t parent, int empty, uint32_t *t, uint64_t *id)
 {
+    MF_NEW();
+    MF(MF_IN);
     int e = task_new(0, parent, t);
+    MF(MF_RECORD);
     if (e != MM_OK) {
         return (uint64_t)e;
     }
@@ -989,39 +1039,84 @@ static uint64_t clone(uint32_t parent, uint32_t *t, uint64_t *id)
         mm_task_gone(&M, *t);
         return MM_E_NOMEM; /* mm's quota, or the kernel's tables */
     }
+    MF(MF_TASK);
     uint64_t r = lend_tables(*t, slot);
+    MF(MF_TABLES);
     if (r == MM_OK) {
         r = give_badge(*t, slot);
     }
-    if (r == MM_OK && mm_clone(&M, parent, *t) != MM_OK) {
+    MF(MF_BADGE);
+    if (r == MM_OK && !empty && mm_clone(&M, parent, *t) != MM_OK) {
         r = MM_E_KERNEL; /* the child's tables too few for the parent's pages */
     }
+    if (r == MM_OK && empty && !builder_mint(*t)) {
+        r = MM_E_NOMEM;
+    }
+    MF(MF_COPIED);
     if (r != MM_OK) {
         unmake(*t);
         return r;
     }
-    pending[*t] = id_of(parent);
-    *id = id_of(*t);
+    mm_child_begin(&M, parent, *t, empty);
+    *id = mm_id(&M, *t);
     return MM_OK;
 }
 
 /* MM_REQ_CLONE_DONE: task t's pending child, named by its id, confirmed
- * (an ordinary task from now on) or cancelled (destroyed now). */
-static uint64_t clone_done(uint32_t t, uint64_t cid, uint64_t how)
+ * (an ordinary task from now on; one made empty, only once it is built) or
+ * cancelled (destroyed now). */
+static uint64_t clone_done(uint32_t t, const struct j_msg *in, struct j_msg *out)
 {
-    uint32_t c = MM_ID_TASK(cid);
-    if (how != MM_CLONE_KEEP && how != MM_CLONE_CANCEL) {
-        return MM_E_RANGE;
-    }
-    if (c >= MM_MAX_TASKS || !M.task[c].live || gen[c] != MM_ID_GEN(cid) ||
-        pending[c] != id_of(t)) {
-        return MM_E_STATE; /* not this task's child, gone, or confirmed already */
-    }
-    pending[c] = 0;
-    if (how == MM_CLONE_CANCEL) {
+    uint32_t c = 0;
+    int e = mm_child_done(&M, t, in->r[1], in->r[2], &c, &out->r[1], &out->r[2]);
+    if (e == MM_OK && in->r[2] == MM_CLONE_CANCEL) {
         unmake(c);
     }
-    return MM_OK;
+    return (uint64_t)e;
+}
+
+/* A request on a builder: the child it names filled, until it is BUILT. */
+static int builder_msg(uint64_t b, const struct j_msg *in, struct j_msg *out)
+{
+    uint32_t t;
+    if (!ready || mm_builder_of(&M, b, &t) != MM_OK) {
+        out->r[0] = MM_E_STATE; /* built, kept, cancelled, or the child gone */
+        return 1;
+    }
+    switch (in->r[0]) {
+    case MM_REQ_MAP_FILE:
+        return map_file(t, in, out);
+    case MM_REQ_MAP_ANON:
+        out->r[0] = in->r[3] > (MM_W | MM_X | MM_NONE)
+                        ? MM_E_RANGE
+                        : (uint64_t)mm_map_anon(&M, t, in->r[1], in->r[2], (unsigned)in->r[3]);
+        return 1;
+    case MM_REQ_PAGE:
+        out->r[0] = J_WORDS(in->caps) != J_MSG_WORDS || J_LOST(in->caps) || in->r[2] > (MM_W | MM_X | MM_NONE)
+                        ? MM_E_RANGE
+                        : (uint64_t)mm_build_page(&M, t, in->r[1], (unsigned)in->r[2], mbuf);
+        return 1;
+    case MM_REQ_BUILT:
+        out->r[0] = (uint64_t)mm_built(&M, t, in->r[1], in->r[2]);
+        return 1;
+    default:
+        out->r[0] = MM_E_RANGE;
+        return 1;
+    }
+}
+
+/* The root's builder (MM_REQ_BUILDER) for the task with that badge, adopted
+ * and empty. */
+static uint64_t root_builder(uint64_t badge)
+{
+    if (!ready || badge == 0 || badge > MM_MAX_TASKS) {
+        return MM_E_RANGE;
+    }
+    uint32_t t = (uint32_t)(badge - 1u);
+    if (!builder_mint(t)) {
+        return MM_E_NOMEM; /* nothing opened: the root may ask again */
+    }
+    return (uint64_t)mm_builder_open(&M, t); /* (refused, the next message deletes it) */
 }
 
 /* MM_REQ_SHARE: only into a task, named by its id, that has accepted
@@ -1030,10 +1125,10 @@ static uint64_t clone_done(uint32_t t, uint64_t cid, uint64_t how)
 static uint64_t share(uint32_t t, uint64_t va, uint64_t n, uint64_t oid)
 {
     uint32_t o = MM_ID_TASK(oid);
-    if (o >= MM_MAX_TASKS || !M.task[o].live || gen[o] != MM_ID_GEN(oid)) {
+    if (o >= MM_MAX_TASKS || !M.task[o].live || mm_id(&M, o) != oid) {
         return MM_E_STATE; /* gone, or a later task with its index */
     }
-    if (accept[o].n == 0 || accept[o].from != id_of(t) || accept[o].n != n) {
+    if (accept[o].n == 0 || accept[o].from != mm_id(&M, t) || accept[o].n != n) {
         return MM_E_STATE; /* not agreed to */
     }
     accept[o].n = 0;
@@ -1072,14 +1167,11 @@ static void collect(void)
             continue; /* not a task's (the root's never goes) */
         }
         uint32_t t = (uint32_t)(b - 1u);
-        uint64_t id = id_of(t);
+        uint64_t id = mm_id(&M, t);
         (void)j_cap_delete(M.task[t].slot);
         mm_task_gone(&M, t);
-        for (uint32_t c = 0; c < MM_MAX_TASKS; c++) {
-            if (M.task[c].live && pending[c] == id) {
-                pending[c] = 0;
-                destroy(M.task[c].slot);
-            }
+        for (uint32_t c; (c = mm_orphan(&M, id)) < MM_MAX_TASKS;) {
+            destroy(M.task[c].slot);
         }
     }
 }
@@ -1106,6 +1198,9 @@ static int handle(const struct j_msg *in, struct j_msg *out)
     if (MM_IS_FILE_BADGE(b)) {
         return pager_msg(b, in, out);
     }
+    if (MM_IS_BUILDER_BADGE(b)) {
+        return builder_msg(b, in, out);
+    }
     if (b == MM_ROOT_BADGE) {
         switch (r0) {
         case MM_REQ_INIT:
@@ -1117,12 +1212,29 @@ static int handle(const struct j_msg *in, struct j_msg *out)
         case MM_REQ_STATUS:
             out->r[0] = status(out);
             return 1;
-#ifdef MM_TIMING
+#if defined(MM_TIMING) || defined(JOIST_FORK_TIMING)
         case MM_REQ_TIMING:
+#ifdef MM_TIMING
             ts_report();
+#endif
+#ifdef JOIST_FORK_TIMING
+            mf_report();
+#endif
             out->r[0] = MM_OK;
             return 1;
 #endif
+        case MM_REQ_BUILDER:
+            out->r[0] = root_builder(in->r[1]);
+            if (out->r[0] == MM_OK) {
+                out->caps = J_CAPS1(MM_S_BUILD, J_R_SEND | J_R_GRANT);
+            }
+            return 1;
+        case MM_REQ_BUILDER_DONE:
+            out->r[0] = !ready || in->r[1] == 0 || in->r[1] > MM_MAX_TASKS
+                            ? MM_E_RANGE
+                            : (uint64_t)mm_builder_done(&M, (uint32_t)(in->r[1] - 1u), in->r[2], &out->r[1],
+                                                        &out->r[2]);
+            return 1;
         case MM_REQ_FILE_STATUS:
             out->r[0] = MM_OK;
             out->r[1] = M.evicted;
@@ -1235,9 +1347,17 @@ static int handle(const struct j_msg *in, struct j_msg *out)
         return 1;
     case MM_REQ_CLONE: {
         uint32_t c;
-        out->r[0] = clone(t, &c, &out->r[1]);
+        out->r[0] = clone(t, 0, &c, &out->r[1]);
         if (out->r[0] == MM_OK) {
             out->caps = J_CAPS1(MM_S_CHILD + c, J_R_CONTROL | J_R_GRANT);
+        }
+        return 1;
+    }
+    case MM_REQ_TASK_NEW: {
+        uint32_t c;
+        out->r[0] = clone(t, 1, &c, &out->r[1]);
+        if (out->r[0] == MM_OK) {
+            out->caps = J_CAPS2(MM_S_CHILD + c, J_R_CONTROL | J_R_GRANT, MM_S_BUILD, J_R_SEND | J_R_GRANT);
         }
         return 1;
     }
@@ -1246,7 +1366,7 @@ static int handle(const struct j_msg *in, struct j_msg *out)
         return 1;
     case MM_REQ_ID:
         out->r[0] = MM_OK;
-        out->r[1] = id_of(t);
+        out->r[1] = mm_id(&M, t);
         return 1;
     case MM_REQ_SHARE_ACCEPT:
         accept[t].from = in->r[1];
@@ -1255,7 +1375,9 @@ static int handle(const struct j_msg *in, struct j_msg *out)
         out->r[0] = MM_OK;
         return 1;
     case MM_REQ_CLONE_DONE:
-        out->r[0] = clone_done(t, in->r[1], in->r[2]);
+        MF(MF_DONE_IN);
+        out->r[0] = clone_done(t, in, out);
+        MF(MF_DONE_OUT);
         return 1;
     case MM_REQ_REGION_NEW:
         out->r[0] = in->r[2] >> 8 > (MM_W | MM_X) || in->r[3] > UINT32_MAX
@@ -1306,6 +1428,10 @@ void _start(void)
     for (;;) {
         struct j_msg out = {0};
         if (e == J_OK) {
+            if (build_out) {
+                (void)j_cap_delete(MM_S_BUILD); /* the last reply's builder: its holder's alone now */
+                build_out = 0;
+            }
             collect();
             int now = handle(&m, &out);
             rx_clear(&m);

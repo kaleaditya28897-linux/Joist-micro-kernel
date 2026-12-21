@@ -788,6 +788,16 @@ joist_err joist_cspace_destroy(struct joist_kernel *k, joist_cspace cs);
  * (quota or pool), JOIST_E_DEAD. Bounded by JOIST_MAX_LEAVES. */
 joist_err joist_cspace_grow(struct joist_kernel *k, joist_cspace cs, uint32_t index);
 
+/* As joist_cspace_grow, for the task that task_slot of cs names (decision
+ * 0036; JOIST_SLOT_NONE: for cs itself). The leaf is added to that task's
+ * table and charged to that task's quota, as if it had asked itself; cs
+ * pays nothing. Results: JOIST_E_RANGE/JOIST_E_DEAD (cs), then for the task
+ * capability JOIST_E_RANGE, JOIST_E_EMPTY, JOIST_E_TYPE, JOIST_E_RIGHTS (no
+ * CONTROL), JOIST_E_GONE (the task is dying or destroyed), then
+ * joist_cspace_grow's, for that task. */
+joist_err joist_cspace_grow_task(struct joist_kernel *k, joist_cspace cs, uint32_t index,
+                                 joist_slot task_slot);
+
 /* Remove leaf `index` from cs's table, refunding its unit. It must be empty
  * (JOIST_E_STATE otherwise): a leaf is never removed with capabilities in it.
  * JOIST_E_RANGE (index 0, past the root, or not there), JOIST_E_DEAD. O(leaf). */

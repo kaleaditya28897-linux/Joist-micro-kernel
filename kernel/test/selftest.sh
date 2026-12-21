@@ -38,7 +38,7 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     [ "$full" = "$n" ] || log=$b/serial-$full.log
     gmods="mm glibctest glibcargs glibcstdin"; gwin_k="-DRUN_POOL_PAGES=2048u"; gwin_u="-DGT_POOL_PAGES=2048u -DGT_MM_TABLES=8u"
     gmm="-DMM_MAX_TASKS=16u -DMM_TASK_PAGES=1024u -DMM_PAGES=2048u"
-    big="-DJOIST_MAX_OBJECTS=8192u -DJOIST_MAX_CSPACES=64u -DJOIST_MAX_THREADS=128u -DJOIST_MAX_LEAVES=256u -DJOIST_MAX_REGIONS=128u -DROOT_BUDGET=16384u"
+    big="-DJOIST_MAX_OBJECTS=8192u -DJOIST_MAX_CSPACES=64u -DJOIST_MAX_THREADS=128u -DJOIST_MAX_LEAVES=256u -DJOIST_MAX_REGIONS=128u -DJOIST_MAX_BADGE_ACCTS=1024u -DROOT_BUDGET=16384u"
     case $n in
     # Phase 3 step 4: the root task loads pong and ping from boot modules.
     pingpong) kextra=""; root=root; mods="pong ping" ;;
@@ -76,8 +76,10 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     # (faultinj-SEED).
     faultinj-[0-9]*) kextra=""; root=faultinj; mods="fiworker"; uextra="-DFAULTINJ_SEED=${n#faultinj-}"
         ubuild=build/faultinj-${n#faultinj-} ;;
-    # Phase 4 step 6: the memory manager (servers/mm) and its clients.
-    mmroot) kextra=""; root=mmroot; mods="mm mmclient" ;;
+    # Phase 4 step 6: the memory manager (servers/mm) and its clients. (The
+    # root keeps every program image it loads: 16 MiB since Phase 7 step 7's
+    # built children, as the runs with files below.)
+    mmroot) kextra="-DRUN_POOL_PAGES=1024u"; root=mmroot; mods="mm mmclient" ;;
     # Phase 7 step 6: a fork of file mappings (mmroot with pagerd, its third
     # module, and mmclient's file roles; the pool as pageroot's, for them).
     mmroot-files) kextra="-DRUN_POOL_PAGES=1024u"; root=mmroot; mods="mm mmclient pagerd"; tmo=600; uextra="-DMMC_FILES"; ubuild=build/mmroot-files ;;
@@ -132,8 +134,11 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     # pagertest.elf), attached by glibcroot (GT_PAGER) as hello is (its
     # side of the protocols HELLO.helloroot.o), its client a second glibc
     # program; the glibc runs' pool and mm. pagertr-bench: the client
-    # measures instead (the design's item 7).
-    pagertr|pagertr-bench) kextra="$gwin_k"; root=glibcroot; mods="mm glibctest pagertest"
+    # measures instead (the design's item 7). The root splits a frame for
+    # each page of two glibc programs: its quota, 4096 by default, grows by
+    # what MM_CHILD_QUOTA 128 (32 before Phase 7 step 7) takes of it for
+    # mm's 16 tasks, 16 * 96.
+    pagertr|pagertr-bench) kextra="$gwin_k -DROOT_BUDGET=5632u"; root=glibcroot; mods="mm glibctest pagertest"
         uextra="-DGT_PAGER $gwin_u"; ubuild=build/pagertr; mmflags="$gmm"; tmo=600
         [ "$n" = pagertr-bench ] && { uextra="$uextra -DGT_PAGER_BENCH"; ubuild=build/pagertr-bench; }
         [ -n "${PAGERTR:-}" ] && [ -n "${HELLO:-}" ] && [ -n "${GLIBCTEST:-}" ] ||
@@ -211,12 +216,12 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     # 48 task records in mm (the most its slots allow) and the program's tree
     # 36 of them (GT_TREE_TASKS; mm's default is half: "forkfill" sets 12,
     # where "fork with mm out of tasks" stops), a child's
-    # quota of 128 (MM_CHILD_QUOTA, 32 by default: its leaves, 16 futex
+    # quota of 128 (MM_CHILD_QUOTA: its leaves, 16 futex
     # buckets, its threads' notifications, its signal and fault threads and
     # their contexts, its own children's threads and contexts), the root's
     # loader's log of pages (LD_LOG) for mm's 48 table runs, the
     # kernel's threads 256 (a child has three) and its badge accounts 1024
-    # (64 by default, over all tasks: a glibc child mints its receive
+    # (the default since step 7, over all tasks: a glibc child mints its receive
     # rights' send capabilities again, and the seventh live child found
     # the table full). GT_MM_IMAGE: the program's
     # pages moved into mm before it starts, so that a clone copies them
@@ -477,21 +482,28 @@ run chk-kvm-smp2-revokeroot 1 "revoke: all ok" "root task exited with code 0"
 # passed fault for ever doesn't stop mm serving a fork's demand-zero and
 # copy-on-write faults and a basic client ("hung handler"). On 1, 2 and 4
 # CPUs, emulated and on the real CPU, and on the checking kernel.
+# Phase 7 step 7 ("build"): a child made empty (MM_REQ_TASK_NEW) and built
+# from pages through its builder, every refusal checked, kept and run with a
+# leaf grown in its table by its parent (0036); others cancelled, killed and
+# orphaned, no builder outliving its child; the root's own builder.
 run mmroot 1 "mm: started, passive ok" "mm: basic ok" "mm: read-only write ok" "mm: outside ok" "mm: guard page ok" \
     "mm: passed ok" "mm: hung handler ok" \
     "mm: fork ok" "mm: share ok" "mm: clones undone ok" "mm: orphans ok" "mm: quota ok" "mm: region ok" \
-    "mm: trees ok" "mm: all ok" "root task exited with code 0"
+    "mm: build ok" "mm: trees ok" "mm: all ok" "root task exited with code 0"
 for t in smp2-mmroot smp4-mmroot kvm-smp1-mmroot kvm-smp2-mmroot kvm-smp4-mmroot chk-kvm-smp2-mmroot; do
-    run $t 1 "mm: passed ok" "mm: hung handler ok" "mm: all ok" "root task exited with code 0"
+    run $t 1 "mm: passed ok" "mm: hung handler ok" "mm: build ok" "mm: all ok" "root task exited with code 0"
 done
 # Phase 7 step 6, item 2: a fork of file mappings. Parent and child write
 # MAP_SHARED pages and each sees the other's, MAP_PRIVATE ones and neither
 # does; the child's msync, the pager's flush, an eviction and a truncation
 # reach both; a clone cancelled; the child's end, and the parent's, with the
 # other's mappings going on. (0035: a task's identity through the ABI.)
-run mmroot-files 1 "mm: started, passive ok" "mm: fork of file mappings ok" "mm: basic ok" "mm: all ok" "root task exited with code 0"
+# Step 7 ("build from files"): a child built with its text and its data
+# mapped from a pager's files, run; one cancelled while a request on its
+# builder waits for a hung pager.
+run mmroot-files 1 "mm: started, passive ok" "mm: fork of file mappings ok" "mm: build from files ok" "mm: basic ok" "mm: all ok" "root task exited with code 0"
 for t in smp2-mmroot-files smp4-mmroot-files kvm-smp1-mmroot-files kvm-smp2-mmroot-files kvm-smp4-mmroot-files chk-kvm-smp2-mmroot-files; do
-    run $t 1 "mm: fork of file mappings ok" "mm: all ok" "root task exited with code 0"
+    run $t 1 "mm: fork of file mappings ok" "mm: build from files ok" "mm: all ok" "root task exited with code 0"
 done
 # Phase 6 step 6 (0033; user/pageroot, user/pagerd): mm's file pages on
 # the real kernel, its helpers calling synthetic pagers. Private and shared

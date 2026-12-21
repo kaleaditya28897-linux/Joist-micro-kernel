@@ -22,6 +22,7 @@
 #include <libc-lock.h>
 #include <tls.h>
 #include "joist-stack.h"
+#include "joist-forktime.h"
 #include "joist-sys.h"
 #include "joist-thread.h"
 #include "joist-ports.h"
@@ -227,6 +228,22 @@ __asm__ (".text\n"
    run on this one.  */
 #define JOIST_WAIT_YIELDS 8u
 
+/* (joist-forktime.h: a turn counted, and how long it was.)  */
+#ifdef JOIST_FORK_TIMING
+# define WAIT_TIME_FROM() uint64_t wait_from = joist_fork_tsc ()
+# define WAIT_TIME_TO(count, ticks) \
+  do									      \
+    if (__joist_fork_times != 0)					      \
+      {									      \
+	__joist_fork_times[count]++;					      \
+	__joist_fork_times[ticks] += joist_fork_tsc () - wait_from;	      \
+      }									      \
+  while (0)
+#else
+# define WAIT_TIME_FROM() ((void) 0)
+# define WAIT_TIME_TO(count, ticks) ((void) 0)
+#endif
+
 void
 __joist_wait_turn (unsigned int *turns)
 {
@@ -236,11 +253,15 @@ __joist_wait_turn (unsigned int *turns)
   if (*turns < JOIST_WAIT_YIELDS || self->recv == 0)
     {
       ++*turns;
+      WAIT_TIME_FROM ();
       (void) __sched_yield ();
+      WAIT_TIME_TO (FT_YIELDS, FT_YIELD_TICKS);
       return;
     }
   /* A millisecond on the thread's own notification, on a bit nobody
      signals (joist-thread.h): its time running out ends it, or an abort
      (a signal for the thread: the caller looks again either way).  */
+  WAIT_TIME_FROM ();
   (void) __joist_thread_wait (self, JOIST_BIT_SLEEP, 1000000u);
+  WAIT_TIME_TO (FT_SLEEPS, FT_SLEEP_TICKS);
 }

@@ -2031,6 +2031,9 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     /* Its threads gone without exit: the task may still be there (mm holds
      * a capability to it), so it is destroyed here, as exit would have (a
      * task a passed fault ended is gone already: E_GONE, ignored). */
+#ifdef JOIST_FORK_TIMING
+    (void)ask(MM_REQ_TIMING, 0); /* each clone's stamps, printed (mm.c) */
+#endif
     (void)j_task_destroy(k.task);
     (void)j_cap_delete(k.thread);
     (void)j_cap_delete(k.sc);

@@ -94,3 +94,8 @@ abi-state-word-missing @@ sys/abi.c @@             regs.r[JOIST_RS_WORD] = state
 abi-state-word-not-stopped @@ sys/abi.c @@     return (uint64_t)th->state | (th->stopped ? JOIST_RS_STOPPED : 0u); @@     return (uint64_t)th->state;
 abi-state-word-in-record @@ sys/abi.c @@             regs.r[JOIST_RS_WORD] = state_word(&k->th[rt]); @@             k->th[rt].regs.r[JOIST_RS_WORD] = state_word(&k->th[rt]); regs.r[JOIST_RS_WORD] = state_word(&k->th[rt]);
 abi-write-takes-state-word @@ sys/abi.c @@                 regs.r[JOIST_RS_WORD] = k->th[wt].regs.r[JOIST_RS_WORD]; @@                 (void)0;
+# Phase 7 step 7 (decision 0036): cspace_grow's second argument.
+abi-grow-task-ignored @@ sys/abi.c @@ a1 == 0                                  ? JOIST_SLOT_NONE @@ a1 + 1u != 0                             ? JOIST_SLOT_NONE
+abi-grow-task-not-minus-one @@ sys/abi.c @@ : a1 - 1u < (uint64_t)JOIST_CSPACE_SLOTS ? (joist_slot)(a1 - 1u) @@ : a1 - 1u < (uint64_t)JOIST_CSPACE_SLOTS ? (joist_slot)a1
+abi-grow-task-truncated @@ sys/abi.c @@ : a1 - 1u < (uint64_t)JOIST_CSPACE_SLOTS ? (joist_slot)(a1 - 1u) @@ : (uint32_t)(a1 - 1u) < (uint64_t)JOIST_CSPACE_SLOTS ? (joist_slot)(a1 - 1u)
+abi-grow-task-past-is-own @@ sys/abi.c @@                                          : JOIST_CSPACE_SLOTS); @@                                          : JOIST_SLOT_NONE);

@@ -8,6 +8,7 @@
  * regions is a COW share, read-only in all of them until written; any
  * number in shared regions is a true share, never COW. */
 #include "mmlib.h"
+#include "mm_proto.h"
 
 #if __STDC_HOSTED__
 #include <stdio.h>
@@ -484,6 +485,7 @@ static int task_in(struct mm *m, uint32_t slot, uint32_t r, uint32_t *t)
             m->task[i].slot = slot;
             m->task[i].tree = r;
             m->tree[r].tasks++;
+            m->gen[i]++;
             *t = i;
             return MM_OK;
         }
@@ -558,7 +560,7 @@ void mm_task_gone(struct mm *m, uint32_t t)
         struct mm_work *w = &m->work[i];
         if ((w->kind == MM_WK_FAULT || w->kind == MM_WK_MAP || w->kind == MM_WK_SYNC) && w->task == t &&
             !w->gone) {
-            answer(m, w->token, MM_ANS_GONE, 0);
+            answer(m, w->token, MM_ANS_GONE, MM_E_STATE); /* (a builder's holder is there to read it) */
             if (w->busy) {
                 w->gone = 1;
             } else {
@@ -588,6 +590,7 @@ void mm_task_gone(struct mm *m, uint32_t t)
     }
     m->tree[r].tables -= (uint64_t)tk->ngrow * MM_TABLE_GROW;
     memset(tk, 0, sizeof *tk);
+    m->child[t] = (struct mm_child){0};
     m->tree[r].tasks--;
     if (m->tree[r].tasks == 0) {
         /* Its tree's last task: the cached pages charged to it are mm's
@@ -2166,6 +2169,221 @@ int mm_map_file(struct mm *m, uint32_t t, uint64_t va, uint64_t n, uint64_t fpag
     return MM_PENDING;
 }
 
+/* ---- children not yet confirmed, and builders (Phase 7 step 7) ---- */
+
+_Static_assert(MM_MAX_TASKS <= 256u, "a builder's badge names a task's index in 8 bits");
+
+uint64_t mm_id(const struct mm *m, uint32_t t)
+{
+    return MM_ID(t, m->gen[t]);
+}
+
+void mm_child_begin(struct mm *m, uint32_t parent, uint32_t c, int empty)
+{
+    m->child[c] = (struct mm_child){.parent = mm_id(m, parent),
+                                    .build = empty ? MM_BUILD_OPEN : MM_BUILD_NONE};
+}
+
+/* Child c's build over: nothing opens it again. */
+static void build_end(struct mm *m, uint32_t c)
+{
+    if (m->child[c].build != MM_BUILD_NONE) {
+        m->child[c].build = MM_BUILD_DONE;
+    }
+}
+
+/* CLONE_DONE's and BUILDER_DONE's checks, and the build's end. */
+static int build_done(struct mm *m, uint32_t c, uint64_t how, uint64_t *entry, uint64_t *sp)
+{
+    struct mm_child *ch = &m->child[c];
+    if (how == MM_CLONE_KEEP && ch->build == MM_BUILD_OPEN) {
+        return MM_E_STATE; /* not built yet */
+    }
+    *entry = how == MM_CLONE_KEEP ? ch->entry : 0;
+    *sp = how == MM_CLONE_KEEP ? ch->sp : 0;
+    build_end(m, c);
+    return MM_OK;
+}
+
+int mm_child_done(struct mm *m, uint32_t t, uint64_t cid, uint64_t how, uint32_t *c, uint64_t *entry,
+                  uint64_t *sp)
+{
+    uint32_t i = MM_ID_TASK(cid);
+    if (how != MM_CLONE_KEEP && how != MM_CLONE_CANCEL) {
+        return MM_E_RANGE;
+    }
+    if (!task_ok(m, t) || !task_ok(m, i) || m->gen[i] != MM_ID_GEN(cid) ||
+        m->child[i].parent != mm_id(m, t)) {
+        return MM_E_STATE; /* not this task's child, gone, or confirmed already */
+    }
+    int e = build_done(m, i, how, entry, sp);
+    if (e == MM_OK) {
+        m->child[i].parent = 0;
+        *c = i;
+    }
+    return e;
+}
+
+uint32_t mm_orphan(struct mm *m, uint64_t parent)
+{
+    for (uint32_t c = 0; c < MM_MAX_TASKS; c++) {
+        if (m->task[c].live && m->child[c].parent == parent) {
+            m->child[c].parent = 0;
+            build_end(m, c); /* before its own end is heard of */
+            return c;
+        }
+    }
+    return MM_MAX_TASKS;
+}
+
+int mm_builder_open(struct mm *m, uint32_t t)
+{
+    if (!task_ok(m, t) || m->child[t].parent != 0 || m->child[t].build != MM_BUILD_NONE ||
+        m->task[t].nmap != 0) {
+        return MM_E_STATE;
+    }
+    for (unsigned i = 0; i < MM_REGIONS; i++) {
+        if (m->task[t].reg[i].n != 0) {
+            return MM_E_STATE; /* not empty */
+        }
+    }
+    for (uint32_t i = 0; i < MM_KREGIONS; i++) {
+        if (m->kreg[i].live && !m->kreg[i].lost && m->kreg[i].task == t) {
+            return MM_E_STATE;
+        }
+    }
+    m->child[t].build = MM_BUILD_OPEN;
+    return MM_OK;
+}
+
+int mm_builder_done(struct mm *m, uint32_t t, uint64_t how, uint64_t *entry, uint64_t *sp)
+{
+    if (how != MM_CLONE_KEEP && how != MM_CLONE_CANCEL) {
+        return MM_E_RANGE;
+    }
+    if (!task_ok(m, t) || m->child[t].parent != 0 ||
+        (m->child[t].build != MM_BUILD_OPEN && m->child[t].build != MM_BUILD_BUILT)) {
+        return MM_E_STATE;
+    }
+    int e = build_done(m, t, how, entry, sp);
+    if (e != MM_OK || how == MM_CLONE_KEEP) {
+        return e;
+    }
+    /* The task stays, so a mapping still waiting for its pager would be made
+     * after the build's end: refused now. */
+    for (uint32_t i = 0; i < MM_WORK; i++) {
+        struct mm_work *w = &m->work[i];
+        if (w->kind == MM_WK_MAP && w->task == t && !w->gone) {
+            answer(m, w->token, MM_ANS_RESULT, MM_E_STATE);
+            if (w->busy) {
+                w->gone = 1;
+            } else {
+                work_free(m, i);
+            }
+        }
+    }
+    files_tidy(m);
+    return MM_OK;
+}
+
+uint64_t mm_builder_badge(const struct mm *m, uint32_t t)
+{
+    return MM_BUILDER_BADGE(t, m->gen[t]);
+}
+
+int mm_builder_of(const struct mm *m, uint64_t badge, uint32_t *t)
+{
+    uint32_t i = MM_BUILDER_TASK(badge);
+    if (!MM_IS_BUILDER_BADGE(badge) || !task_ok(m, i) || m->gen[i] != MM_BUILDER_GEN(badge) ||
+        m->child[i].build != MM_BUILD_OPEN) {
+        return MM_E_STATE;
+    }
+    *t = i;
+    return MM_OK;
+}
+
+/* A page with the bytes at src, mapped at va of task t with perms: all of
+ * it or nothing. */
+static int page_put(struct mm *m, uint32_t t, uint64_t va, unsigned perms, const void *src)
+{
+    struct mm_task *tk = &m->task[t];
+    int64_t p = page_new(m, tk->tree);
+    if (p < 0) {
+        return MM_E_NOMEM;
+    }
+    if (map_add(tk, va, (uint32_t)p) != MM_OK) {
+        page_unref(m, (uint32_t)p);
+        return MM_E_NOMEM;
+    }
+    memcpy(bytes(m, (uint32_t)p), src, PAGE_BYTES);
+    const struct mm_page *g = &m->pg[p];
+    int e = task_map(m, t, m->frame[g->frame].slot, g->off, 1, va, perms);
+    if (e != 0) {
+        struct run one = {.t = t, .p = (uint32_t)p, .va = va, .n = 1, .perms = perms};
+        run_undo(m, &one);
+        return kerr(e);
+    }
+    return MM_OK;
+}
+
+int mm_build_page(struct mm *m, uint32_t t, uint64_t va, unsigned perms, const void *src)
+{
+    if (!task_ok(m, t)) {
+        return MM_E_STATE;
+    }
+    if (bad_range(va, 1) || bad_perms(perms) || perms == MM_NONE) {
+        return MM_E_RANGE;
+    }
+    struct mm_task *tk = &m->task[t];
+    int ri = region_of(tk, va);
+    int made = ri < 0;
+    if (made) {
+        int e = mm_map_anon(m, t, va, 1, perms);
+        if (e != MM_OK) {
+            return e;
+        }
+        ri = region_of(tk, va);
+    } else if (tk->reg[ri].file != 0 || tk->reg[ri].perms != perms || map_at(tk, va) >= 0) {
+        return MM_E_STATE; /* not anonymous memory like it, or a page there (a shared
+                            * region has every one of its pages) */
+    }
+    /* Room made as for a fault (mm_fault_at, fault_tables). */
+    evict_for(m, tk->tree, 1); /* a page's */
+    m->tables_short = 0;
+    int e = page_put(m, t, va, perms, src);
+    if (e != MM_OK && m->tables_short != 0) {
+        evict_n(m, tk->tree + 1u, m->tables_short); /* the page's tables */
+        e = page_put(m, t, va, perms, src);
+    }
+    if (e != MM_OK && made) {
+        tk->reg[ri] = (struct mm_region){0};
+    }
+    mm_evict(m);
+    return e;
+}
+
+int mm_built(struct mm *m, uint32_t t, uint64_t entry, uint64_t sp)
+{
+    if (!task_ok(m, t) || m->child[t].build != MM_BUILD_OPEN) {
+        return MM_E_STATE;
+    }
+    for (uint32_t i = 0; i < MM_WORK; i++) {
+        if (m->work[i].kind == MM_WK_MAP && m->work[i].task == t && !m->work[i].gone) {
+            return MM_E_STATE; /* a mapping still waits for its pager */
+        }
+    }
+    const struct mm_task *tk = &m->task[t];
+    int x = region_of(tk, entry / PAGE_BYTES);
+    int s = sp == 0 ? -1 : region_of(tk, (sp - 1u) / PAGE_BYTES);
+    if (x < 0 || (tk->reg[x].perms & MM_X) == 0 || s < 0 || (tk->reg[s].perms & MM_W) == 0) {
+        return MM_E_RANGE;
+    }
+    m->child[t].build = MM_BUILD_BUILT;
+    m->child[t].entry = entry;
+    m->child[t].sp = sp;
+    return MM_OK;
+}
+
 /* Whether file f has a page in [page, page + n) dirty or on its way to the
  * file (in a helper's hands, or being flushed). */
 static int range_dirty(const struct mm *m, uint32_t f, uint64_t page, uint64_t n)
@@ -2999,6 +3217,21 @@ unsigned mm_check(const struct mm *m, char *msg, unsigned msglen)
                  a->foff > UINT64_MAX - a->n)) {
                 FAULT("mm: task %u region %u maps file %u, not a file mm has", t, i, a->file);
             }
+        }
+    }
+    /* Children and builders: only a live task is one; a build finished has
+     * its entry and stack pointer, one that isn't has neither. */
+    for (uint32_t t = 0; t < MM_MAX_TASKS; t++) {
+        const struct mm_child *c = &m->child[t];
+        if (!m->task[t].live && (c->parent != 0 || c->build != MM_BUILD_NONE)) {
+            FAULT("mm: free task record %u is a child or has a builder", t);
+        }
+        if (c->build > MM_BUILD_DONE || (c->build <= MM_BUILD_OPEN && (c->entry != 0 || c->sp != 0)) ||
+            (c->build == MM_BUILD_BUILT && c->sp == 0)) {
+            FAULT("mm: task %u's build (%u) and its entry don't agree", t, c->build);
+        }
+        if (m->task[t].live && m->gen[t] == 0) {
+            FAULT("mm: task %u has no generation", t);
         }
     }
     /* Region capabilities (0030): each page of an extent is that region's

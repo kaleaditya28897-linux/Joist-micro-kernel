@@ -1248,3 +1248,38 @@ JT_TEST(abi_yield)
     JT_CHECK(clean());
 }
 
+
+/* cspace_grow's second argument (decision 0036): the task's slot plus one;
+ * 0 the caller's own table, as before there was one. */
+JT_TEST(abi_cspace_grow_task)
+{
+    setup();
+    joist_thread a;
+    joist_cspace kid;
+    JT_REQUIRE(joist_thread_create(&k, root, &a) == JOIST_OK);
+    JT_REQUIRE(sys(a, ABI_TASK_CREATE, 8, 5, 0, 0) == ABI_DONE && k.th[a].regs.r[ABI_RAX] == JOIST_OK);
+    kid = k.obj[joist__slot_c(&k, root, 5)->obj - 1u].target - 1u;
+    JT_REQUIRE(kid < JOIST_MAX_CSPACES && kid != root);
+#define GROWS(s) (k.cs[s].leaf[1] != 0)
+    /* Refused, nobody's table grown: a slot past the table (one past it, and
+     * every high half cut off), which must not be read as "none"; an empty
+     * slot; a leaf index of 64 bits. */
+    static const uint64_t bad[] = {(uint64_t)JOIST_CSPACE_SLOTS + 1u, 1ull << 32, (1ull << 32) + 6u, UINT32_MAX,
+                                   UINT64_MAX};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        JT_CHECK(sys(a, ABI_CSPACE_GROW, 1, bad[i], 0, 0) == ABI_DONE && k.th[a].regs.r[ABI_RAX] == JOIST_E_RANGE);
+    }
+    JT_CHECK(sys(a, ABI_CSPACE_GROW, 1, 5, 0, 0) == ABI_DONE && k.th[a].regs.r[ABI_RAX] == JOIST_E_EMPTY);
+    JT_CHECK(sys(a, ABI_CSPACE_GROW, (1ull << 32) + 1u, 6, 0, 0) == ABI_DONE &&
+             k.th[a].regs.r[ABI_RAX] == JOIST_E_RANGE);
+    JT_CHECK(!GROWS(root) && !GROWS(kid));
+    /* Slot 5's task: its table, at its cost. */
+    uint32_t mine = k.cs[root].quota, its = k.cs[kid].quota;
+    JT_CHECK(sys(a, ABI_CSPACE_GROW, 1, 6, 0, 0) == ABI_DONE && k.th[a].regs.r[ABI_RAX] == JOIST_OK);
+    JT_CHECK(!GROWS(root) && GROWS(kid) && k.cs[root].quota == mine && k.cs[kid].quota < its);
+    /* 0: the caller's own. */
+    JT_CHECK(sys(a, ABI_CSPACE_GROW, 1, 0, 0, 0) == ABI_DONE && k.th[a].regs.r[ABI_RAX] == JOIST_OK);
+    JT_CHECK(GROWS(root) && k.cs[root].quota < mine);
+#undef GROWS
+    JT_CHECK(clean());
+}

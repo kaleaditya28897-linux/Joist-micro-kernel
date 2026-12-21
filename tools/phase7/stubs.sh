@@ -29,6 +29,8 @@
 #   HURDLIBS   tools/phase5/hurd-libs.sh's output
 #   STUBFS_CFLAGS (environment): more flags for stubfs
 #   STUBFS_SRC (environment): stubfs's sources from there, not user/stubfs
+#   PROCSTUB_CFLAGS (environment): more flags for procstub
+#              (-DJOIST_FORK_TIMING: glibc/sysdeps/joist/joist-forktime.h)
 #   PROCSTUB_SRC (environment): procstub's the same way
 #              (tools/phase7/mutants.sh: a mutant's copy)
 set -eu
@@ -132,7 +134,7 @@ stub() { # NAME "DEFS..." [OUTNAME "SOURCES..." "FLAGS..." "LIBS..."]
 stub stubfs "fs io" stubfs "stubfs.c fstree.c" "${STUBFS_CFLAGS:-}" "$HL/libpager.a"
 stub stubfs "fs io" stubfs-extra "stubfs.c fstree.c" "-DSTUBFS_EXTRA ${STUBFS_CFLAGS:-}" "$HL/libpager.a"
 # procstub (Phase 7 step 5: its table is proctab.c, which the host tests).
-stub procstub "process" procstub "procstub.c proctab.c"
+stub procstub "process" procstub "procstub.c proctab.c" "${PROCSTUB_CFLAGS:-}"
 
 # The root's side: stubreg's server, with glibc's types, as console.defs'
 # (tools/phase5/glibc-test.sh), freestanding.

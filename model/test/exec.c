@@ -69,7 +69,8 @@ const char *const jx_op_name[JX_OPS] = {[JX_SPACE_CREATE] = "space_create",
                                         [JX_REGION] = "region",
                                         [JX_SET_PAGER] = "task_set_pager",
                                         [JX_CAP_READ] = "cap_read",
-                                        [JX_SET_TLS] = "thread_set_tls"};
+                                        [JX_SET_TLS] = "thread_set_tls",
+                                        [JX_GROW_TASK] = "grow_task"};
 
 /* Relative frequency of each operation, out of their sum. */
 static const uint8_t weight[JX_OPS] = {
@@ -87,7 +88,8 @@ static const uint8_t weight[JX_OPS] = {
     [JX_MAP_QUERY] = 3,
     [JX_CONTINUE] = 4,     [JX_GIVE] = 4,
     [JX_OBJ_KILL] = 2,     [JX_COPY_BATCH] = 4,    [JX_TICK] = 6,        [JX_SC_FALLBACK] = 3,
-    [JX_REGION] = 6,       [JX_SET_PAGER] = 3,     [JX_CAP_READ] = 4,    [JX_SET_TLS] = 4};
+    [JX_REGION] = 6,       [JX_SET_PAGER] = 3,     [JX_CAP_READ] = 4,    [JX_SET_TLS] = 4,
+    [JX_GROW_TASK] = 3};
 
 static uint64_t boot_budget;
 
@@ -214,6 +216,16 @@ static uint32_t pick_dst(const struct joist_kernel *k, struct jx_source *src, ui
 }
 
 /* A running thread (holding a reply capability, if want_reply) 7 times in 8. */
+/* The leaves space i has beyond its built-in one. */
+static uint32_t space_leaves(const struct joist_kernel *k, uint32_t i)
+{
+    uint32_t n = 0;
+    for (uint32_t l = 1; l < JOIST_CNODE_ROOT; l++) {
+        n += (uint32_t)(k->cs[i].leaf[l] != 0);
+    }
+    return n;
+}
+
 static uint32_t pick_thread(const struct joist_kernel *k, struct jx_source *src, int want_reply)
 {
     return pick_where(src, JOIST_MAX_THREADS, 8, thread_ok, k, &want_reply);
@@ -1462,6 +1474,38 @@ static joist_err apply(struct joist_kernel *k, struct jx_source *src, unsigned o
         uint32_t l = JOIST_CNODE_ROOT > 1u && ch(src, 4) != 0 ? 1u + ch(src, JOIST_CNODE_ROOT - 1u)
                                                                 : ch(src, JOIST_CNODE_ROOT + 1u);
         return op == JX_GROW ? joist_cspace_grow(k, cs, l) : joist_cspace_shrink(k, cs, l);
+    }
+    case JX_GROW_TASK: {
+        /* As JX_GROW, for a task this space holds (0036): only the task's
+         * table and quota may change, and by one leaf. */
+        uint32_t l = JOIST_CNODE_ROOT > 1u && ch(src, 4) != 0 ? 1u + ch(src, JOIST_CNODE_ROOT - 1u)
+                                                                : ch(src, JOIST_CNODE_ROOT + 1u);
+        uint32_t ts = pick_slot(k, src, cs, ch(src, 8) == 0 ? JOIST_OBJ_NONE : JOIST_OBJ_TASK);
+        const struct joist_cap *tc = cs < JOIST_MAX_CSPACES ? joist__slot_c(k, cs, ts) : NULL;
+        uint32_t target = tc != NULL && tc->obj != 0 && tc->type == JOIST_OBJ_TASK
+                              ? k->obj[tc->obj - 1u].target
+                              : 0;
+        int control = target != 0 && (tc->rights & JOIST_R_CONTROL) != 0;
+        uint32_t quota[JOIST_MAX_CSPACES];
+        uint32_t leaves[JOIST_MAX_CSPACES];
+        for (uint32_t i = 0; i < JOIST_MAX_CSPACES; i++) {
+            quota[i] = k->cs[i].quota;
+            leaves[i] = space_leaves(k, i);
+        }
+        joist_err e = joist_cspace_grow_task(k, cs, l, ts);
+        if (e == JOIST_OK && !control) {
+            (void)snprintf(why, whylen, "0036: a leaf added without CONTROL over a task");
+            *bad = 1;
+        }
+        for (uint32_t i = 0; i < JOIST_MAX_CSPACES; i++) {
+            uint32_t one = e == JOIST_OK && target == i + 1u ? 1u : 0u;
+            if (k->cs[i].quota + one != quota[i] || space_leaves(k, i) != leaves[i] + one) {
+                (void)snprintf(why, whylen, "0036: growing space %u's table changed space %u's",
+                               target - 1u, i);
+                *bad = 1;
+            }
+        }
+        return e;
     }
     default:
         joist_tick(k, 1u + ch(src, 6));

@@ -347,6 +347,18 @@ struct mm_kregion {
     struct mm_kextent ext[MM_REGION_EXTENTS];
 };
 
+/* A task mm made that its parent hasn't confirmed (MM_REQ_CLONE_DONE), and
+ * one built from empty by a builder's holder (MM_REQ_TASK_NEW,
+ * MM_REQ_BUILDER). A build that ended never opens again for that task. */
+enum { MM_BUILD_NONE = 0, MM_BUILD_OPEN, MM_BUILD_BUILT, MM_BUILD_DONE };
+struct mm_child {
+    uint64_t parent; /* pending: its parent's id; 0: confirmed, or no child (an id is
+                      * never 0: a generation starts at 1) */
+    uint8_t build;   /* MM_BUILD_* */
+    uint64_t entry;  /* from BUILT on */
+    uint64_t sp;
+};
+
 struct mm_frame {
     uint32_t slot;   /* mm's frame capability */
     uint64_t npages;
@@ -362,6 +374,8 @@ struct mm {
     uint32_t nfree;
     struct mm_task task[MM_MAX_TASKS];
     struct mm_tree tree[MM_MAX_TASKS];
+    uint64_t gen[MM_MAX_TASKS]; /* each index's generation: its id's (mm_id) */
+    struct mm_child child[MM_MAX_TASKS];
     uint64_t lost; /* pages of lost regions: out of the pool for good */
     struct mm_kregion kreg[MM_KREGIONS];
     uint32_t kreg_slot; /* mm's slot for kreg[0]'s capability: the server sets it */
@@ -411,6 +425,41 @@ int mm_task_add_child(struct mm *m, uint32_t slot, uint32_t parent, uint32_t *t)
 int mm_set_limit(struct mm *m, uint32_t t, uint64_t reserve, uint64_t ceil, uint32_t ceil_tasks);
 /* The task is gone (its badge's no-senders): its pages' references go. */
 void mm_task_gone(struct mm *m, uint32_t t);
+
+/* ---- children not yet confirmed, and builders ---- */
+
+/* Task t's id (mm_proto.h's MM_ID): its index and that index's generation,
+ * bumped each time a record there is taken. */
+uint64_t mm_id(const struct mm *m, uint32_t t);
+/* Child c, made by mm_task_add_child and its badge given, pending for
+ * parent from now on; `empty`: its builder open (TASK_NEW), else a clone. */
+void mm_child_begin(struct mm *m, uint32_t parent, uint32_t c, int empty);
+/* MM_REQ_CLONE_DONE from task t: its pending child named by id cid, its
+ * index in *c, no longer pending, and no builder acts on it again. how 0:
+ * kept, the entry and stack pointer of one built in *entry and *sp (0 for a
+ * clone); MM_E_STATE, changing nothing, while its builder is open. how 1:
+ * cancelled, the caller destroys it. MM_E_STATE if it is not t's pending
+ * child; MM_E_RANGE for another how. */
+int mm_child_done(struct mm *m, uint32_t t, uint64_t cid, uint64_t how, uint32_t *c, uint64_t *entry,
+                  uint64_t *sp);
+/* A child still pending for the task with that id, which is gone: no longer
+ * pending, its builder dead, the caller destroys it. MM_MAX_TASKS: none. */
+uint32_t mm_orphan(struct mm *m, uint64_t parent);
+/* The root's: a builder for task t, adopted, with nothing in its memory and
+ * never built before (else MM_E_STATE); and that build's end, as
+ * mm_child_done's, but t stays (how 1: what its builder still waits for is
+ * refused). */
+int mm_builder_open(struct mm *m, uint32_t t);
+int mm_builder_done(struct mm *m, uint32_t t, uint64_t how, uint64_t *entry, uint64_t *sp);
+/* The badge of task t's builder; and the task a builder's badge may act on
+ * now, or MM_E_STATE. */
+uint64_t mm_builder_badge(const struct mm *m, uint32_t t);
+int mm_builder_of(const struct mm *m, uint64_t badge, uint32_t *t);
+/* MM_REQ_PAGE: page va of task t made with the 4 KiB at src (mm_proto.h says
+ * where). MM_REQ_BUILT: t's build finished. Both for a task mm_builder_of
+ * gave. */
+int mm_build_page(struct mm *m, uint32_t t, uint64_t va, unsigned perms, const void *src);
+int mm_built(struct mm *m, uint32_t t, uint64_t entry, uint64_t sp);
 
 /* Requests (0023). */
 int mm_map_anon(struct mm *m, uint32_t t, uint64_t va, uint64_t n, unsigned perms);

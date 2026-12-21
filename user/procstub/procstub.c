@@ -144,6 +144,47 @@ static struct {
 static uint64_t out_buf[JOIST_MIG_BUF_WORDS];
 static struct joist_mig_msg out_msg = {.buf = out_buf};
 
+/* JOIST_FORK_TIMING (a measurement build, Phase 7 step 7; the plan's step
+ * 7, item 10): where a fork's time goes here, stamped (TSC), a line a child
+ * printed at proc_mod_stopchild (forkbench's last call). glibc and mm keep
+ * theirs under the same flag (glibc/sysdeps/joist/joist-forktime.h). */
+#ifdef JOIST_FORK_TIMING
+static inline uint64_t fork_tsc(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi));
+    return (uint64_t)hi << 32 | lo;
+}
+enum {
+    PF_CHILD_IN, PF_CHILD_SAID, PF_CHILD_OUT, PF_PROC_IN, PF_PROC_OUT, PF_PID_IN, PF_PID_OUT, PF_PORT_IN, PF_PORT_OUT,
+    PF_IDS_IN, PF_IDS_OUT, PF_MARK_IN, PF_MARK_SAY, PF_MARK_OUT, PF_GONE_IN, PF_GONE_SAY, PF_GONE_SAID, PF_ANSWERED,
+    PF_WAIT_IN, PF_CHILD_SAY, PF_STAMPS
+};
+#define PF_N 256u
+static uint64_t pf[PF_N][PF_STAMPS];
+static unsigned npf; /* children so far; a stamp is the last one's */
+#define PF(i)                                                              \
+    do {                                                                   \
+        if (npf != 0 && npf <= PF_N) {                                     \
+            pf[npf - 1u][i] = fork_tsc();                                  \
+        }                                                                  \
+    } while (0)
+#define PF_NEW() ((void)npf++)
+static void pf_report(void)
+{
+    for (unsigned k = 0; k < npf && k < PF_N; k++) {
+        printf("forktime procstub");
+        for (unsigned i = 0; i < PF_STAMPS; i++) {
+            printf(" %llu", (unsigned long long)pf[k][i]);
+        }
+        printf("\n");
+    }
+}
+#else
+#define PF(i) ((void)0)
+#define PF_NEW() ((void)0)
+#endif
+
 /* A capability's type, rights and identity; 0, or -1 (none there). */
 static int cap_of(mach_port_t name, uint32_t *type, uint32_t *rights, uint64_t *ident)
 {
@@ -365,6 +406,7 @@ static void proc_clean(void *v)
     struct procstub_proc *p = v;
     struct procstub_proc *drop[PROCSTUB_PROCS + 1];
     unsigned ndrop = 0;
+    PF(PF_GONE_IN);
     pthread_mutex_lock(&lock);
     int i = p->index;
     if (i >= 0 && (unsigned)i < PROCSTUB_PROCS && procs[i] == p) {
@@ -380,9 +422,12 @@ static void proc_clean(void *v)
                 ndrop += drop[ndrop] != NULL;
             }
         }
+        PF(PF_GONE_SAY);
         printf("procstub: pid %d gone%s\n", (int)pid, table.p[i].used ? ", a zombie" : "");
+        PF(PF_GONE_SAID);
         session_gc();
         waits_check();
+        PF(PF_ANSWERED);
         pthread_cond_signal(&notice_cv);
     }
     pthread_mutex_unlock(&lock);
@@ -424,13 +469,17 @@ void procstub_end(procstub_proc_t p)
 
 kern_return_t S_proc_getpids(procstub_proc_t p, pid_t *pid, pid_t *ppid, int *orphaned)
 {
+    PF(PF_IDS_IN);
     ENTER(p);
-    LEAVE(pt_getpids(&table, p->index, pid, ppid, orphaned));
+    int err = pt_getpids(&table, p->index, pid, ppid, orphaned);
+    PF(PF_IDS_OUT);
+    LEAVE(err);
 }
 
 kern_return_t S_proc_setmsgport(procstub_proc_t p, mach_port_t reply, mach_msg_type_name_t reply_poly,
                                 mach_port_t newmsgport, mach_port_t *oldmsgport, mach_msg_type_name_t *old_poly)
 {
+    PF(PF_PORT_IN);
     ENTER(p);
     /* The new one may be null (none) or a send right: kept as it came;
      * the old one goes back to its owner. */
@@ -444,6 +493,7 @@ kern_return_t S_proc_setmsgport(procstub_proc_t p, mach_port_t reply, mach_msg_t
         (void)pt_set_msgport(&table, p->index);
         msgport_answers(p->index, 0);
     }
+    PF(PF_PORT_OUT);
     LEAVE(0);
 }
 
@@ -532,11 +582,14 @@ kern_return_t S_proc_mark_cont(procstub_proc_t p)
 
 kern_return_t S_proc_mark_exit(procstub_proc_t p, int status, int sigcode)
 {
+    PF(PF_MARK_IN);
     ENTER(p);
     int err = pt_mark_exit(&table, p->index, status, sigcode);
+    PF(PF_MARK_SAY);
     if (!err) {
         printf("procstub: pid %d marked its exit, status %d\n", (int)table.p[p->index].pid, status);
     }
+    PF(PF_MARK_OUT);
     LEAVE(err);
 }
 
@@ -628,6 +681,8 @@ static uint64_t proof_of(mach_port_t task)
 
 kern_return_t S_proc_child(procstub_proc_t p, mach_port_t child)
 {
+    PF_NEW();
+    PF(PF_CHILD_IN);
     ENTER(p);
     uint64_t ident = proof_of(child);
     if (ident == 0) {
@@ -649,12 +704,16 @@ kern_return_t S_proc_child(procstub_proc_t p, mach_port_t child)
     ref_held[c] = 1; /* until proc_task2proc hands its port out */
     msgports[c] = MACH_PORT_NULL;
     tasks[c] = child; /* kept */
+    PF(PF_CHILD_SAY);
     printf("procstub: pid %d forked pid %d\n", (int)table.p[p->index].pid, (int)table.p[c].pid);
+    PF(PF_CHILD_SAID);
+    PF(PF_CHILD_OUT);
     LEAVE(0);
 }
 
 kern_return_t S_proc_task2proc(procstub_proc_t p, mach_port_t task, mach_port_t *proc, mach_msg_type_name_t *procPoly)
 {
+    PF(PF_PROC_IN);
     ENTER(p);
     uint64_t ident = proof_of(task);
     tasks_known();
@@ -675,11 +734,13 @@ kern_return_t S_proc_task2proc(procstub_proc_t p, mach_port_t task, mach_port_t 
         ref_held[q] = 0;
     }
     mach_port_deallocate(mach_task_self(), task);
+    PF(PF_PROC_OUT);
     LEAVE(0);
 }
 
 kern_return_t S_proc_task2pid(procstub_proc_t p, mach_port_t task, pid_t *pid)
 {
+    PF(PF_PID_IN);
     ENTER(p);
     uint64_t ident = proof_of(task);
     tasks_known();
@@ -687,6 +748,7 @@ kern_return_t S_proc_task2pid(procstub_proc_t p, mach_port_t task, pid_t *pid)
         if (table.p[k].used && !table.p[k].zombie && table.p[k].task == ident) {
             *pid = table.p[k].pid;
             mach_port_deallocate(mach_task_self(), task);
+            PF(PF_PID_OUT);
             LEAVE(0);
         }
     }
@@ -709,6 +771,9 @@ kern_return_t S_proc_pid2task(procstub_proc_t p, pid_t pid, mach_port_t *task)
 
 kern_return_t S_proc_mod_stopchild(procstub_proc_t p, int doit)
 {
+#ifdef JOIST_FORK_TIMING
+    pf_report();
+#endif
     ENTER(p);
     LEAVE(pt_mod_stopchild(&table, p->index, doit));
 }
@@ -716,6 +781,7 @@ kern_return_t S_proc_mod_stopchild(procstub_proc_t p, int doit)
 kern_return_t S_proc_wait(procstub_proc_t p, mach_port_t reply, mach_msg_type_name_t reply_poly, pid_t pid,
                           int options, int *status, int *sigcode, rusage_t *rusage, pid_t *pid_status)
 {
+    PF(PF_WAIT_IN);
     ENTER(p);
     int q = -1, st = 0, sc = 0;
     int32_t got = 0;

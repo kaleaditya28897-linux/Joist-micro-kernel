@@ -9,6 +9,7 @@
 #include "mm_proto.h"
 #include "mmlib.h"
 #include "../lib/work.h"
+#include "../lib/build.h"
 
 void _start(void);
 
@@ -167,20 +168,31 @@ static struct kid_ref {
     uint64_t task, id;
 } quota_kid;
 
-#define QUOTA_SLOT 64u /* endpoints made to spend the quota, from here to the leaf's end;
-                       * the slot before, for the thread the quota can't pay for */
+#define QUOTA_SLOT 64u /* objects made to spend the quota, from here on (the slot before: for
+                       * the thread the quota can't pay for) */
+#define QUOTA_LEAF 128u /* the kernel's JOIST_CNODE_LEAF: slots a leaf */
 
-/* MMC_C_QUOTA, in a child mm made: endpoints made until its quota is spent
- * (as many as MM_CHILD_QUOTA, nothing else being paid for); then a CLONE,
+/* MMC_C_QUOTA, in a child mm made: endpoints made until its quota is spent,
+ * and a leaf for them at each leaf's end (as many objects in all as
+ * MM_CHILD_QUOTA, nothing else being paid for); then a CLONE,
  * whose child's thread the quota can't pay for, cancelled, and mm must
- * have destroyed that child; then the endpoints deleted. */
+ * have destroyed that child; then the endpoints and leaves deleted. */
 static uint64_t quota_spent(void)
 {
-    uint64_t n = 0;
-    while (QUOTA_SLOT + n < 128u && j_obj_create(J_ENDPOINT, QUOTA_SLOT + n) == J_OK) {
-        n++;
+    uint64_t s = QUOTA_SLOT;
+    uint64_t leaves = 1;
+    for (;; s++) {
+        if (s == leaves * QUOTA_LEAF) {
+            if (j_cspace_grow(leaves) != J_OK) {
+                break;
+            }
+            leaves++;
+        }
+        if (j_obj_create(J_ENDPOINT, s) != J_OK) {
+            break;
+        }
     }
-    uint64_t res = n;
+    uint64_t res = s - QUOTA_SLOT + leaves - 1u;
     if (clone_only() != MM_OK) {
         res = 1001;
     } else if (j_thread_spawn(quota_kid.task, QUOTA_SLOT - 1u, (uint64_t)(uintptr_t)_start,
@@ -192,8 +204,11 @@ static uint64_t quota_spent(void)
         res = 1004; /* mm didn't destroy it */
     }
     (void)j_cap_delete(quota_kid.task);
-    for (uint64_t i = 0; i < n; i++) {
-        (void)j_cap_delete(QUOTA_SLOT + i);
+    while (s > QUOTA_SLOT) {
+        (void)j_cap_delete(--s);
+    }
+    while (leaves > 1u) {
+        (void)j_cspace_shrink(--leaves);
     }
     return res;
 }
@@ -259,6 +274,16 @@ static void child(struct work *w)
             break;
         case MMC_C_PROTECT:
             res = req(MM_REQ_PROTECT, a0, a1, a2);
+            break;
+#endif
+        case MMC_C_BREQ:
+            (void)j_ipc_buffer(bt_buf);
+            res = bt_req(MMC_BUILDER_SLOT, a0, a1, a2, 0, a0 == MM_REQ_PAGE ? J_WORDS_SET(J_MSG_WORDS) : 0);
+            break;
+#ifdef MMC_FILES
+        case MMC_C_BFILE:
+            res = bt_req(MMC_BUILDER_SLOT, MM_REQ_MAP_FILE, a0, MM_MAP_FILE_ARG(1, MM_X), 0,
+                         J_CAPS1(FF_BIG_SLOT, J_R_SEND));
             break;
 #endif
         default:
@@ -655,6 +680,142 @@ static uint64_t orphan_test(struct work *w)
         return 14; /* b confirmed its sibling: only the parent may */
     }
     pause_for_root(w, 3); /* three tasks, still 8 pages */
+    return 0;
+}
+
+/* ---- an empty child and its builder (Phase 7 step 7) ---- */
+
+/* MM_REQ_TASK_NEW: the child's task and builder in MMC_NEW_SLOT and
+ * MMC_BUILDER_SLOT, its id in *id: mm's result, or 0x200 if a capability
+ * didn't come as it should. */
+static uint64_t task_new(uint64_t *id)
+{
+    if (j_recv_slots(MMC_NEW_SLOT, MMC_BUILDER_SLOT, 2) != J_OK) {
+        return 0x201;
+    }
+    struct j_msg m = {.r = {MM_REQ_TASK_NEW, 0, 0, 0}};
+    if (j_call(MM_SLOT, &m, J_FOREVER) != J_OK) {
+        return 0x202;
+    }
+    *id = m.r[1];
+    if (m.r[0] != MM_OK) {
+        return J_CAPS_COUNT(m.caps) != 0 ? 0x203 : m.r[0];
+    }
+    return J_CAPS_COUNT(m.caps) != 2 || J_CAPS_SLOT(m.caps, 0) != MMC_NEW_SLOT ||
+                   J_CAPS_SLOT(m.caps, 1) != MMC_BUILDER_SLOT
+               ? 0x204
+               : MM_OK;
+}
+
+/* MM_REQ_CLONE_DONE; what KEEP returned in *entry and *sp. */
+static uint64_t clone_done(uint64_t id, uint64_t how, uint64_t *entry, uint64_t *sp)
+{
+    struct j_msg m = {.r = {MM_REQ_CLONE_DONE, id, how, 0}};
+    uint64_t e = j_call(MM_SLOT, &m, J_FOREVER);
+    *entry = m.r[1];
+    *sp = m.r[2];
+    return e != J_OK ? 0x100u + e : m.r[0];
+}
+
+/* The child in MMC_NEW_SLOT gone, and mm told. */
+static uint64_t new_gone(void)
+{
+    (void)j_task_destroy(MMC_NEW_SLOT);
+    int more = 1;
+    for (unsigned i = 0; more && i < 1000u; i++) {
+        (void)j_continue(0, &more);
+    }
+    (void)j_cap_delete(MMC_NEW_SLOT);
+    uint64_t id;
+    return req2(MM_REQ_ID, 0, 0, 0, &id);
+}
+
+#define BT_TAG 0x6275696c64ull
+
+/* MMC_BUILD (work.h): 0, or the step that failed. */
+static uint64_t build_test(struct work *w)
+{
+    uint64_t id, entry, sp, r;
+    /* Pages asked for and never touched: an IPC buffer the kernel can't read. */
+    if (req(MM_REQ_MAP_ANON, MMC_VA / J_PAGE, 1, MM_W) != MM_OK) {
+        return 1;
+    }
+    /* Built from pages, refusals between, kept, run. */
+    if ((r = task_new(&id)) != MM_OK) {
+        return 1000u + r;
+    }
+    if (clone_done(id, MM_CLONE_KEEP, &entry, &sp) != MM_E_STATE) {
+        return 2; /* not built: not kept */
+    }
+    if ((r = bt_build(MMC_BUILDER_SLOT, BT_TAG, 0)) != 0) {
+        return 10u + r;
+    }
+    if ((r = bt_refusals(MMC_BUILDER_SLOT, (void *)(uintptr_t)MMC_VA)) != 0) {
+        return 2000u + r;
+    }
+    if (clone_done(id, MM_CLONE_KEEP, &entry, &sp) != MM_E_STATE) {
+        return 3;
+    }
+    /* On the task's own capability to mm, what is only a builder's. */
+    if (bt_page(MM_SLOT, MMC_VA / J_PAGE + 8u, MM_W) != MM_E_STATE || req(MM_REQ_BUILT, BT_ENTRY, BT_SP, 0) != MM_E_STATE) {
+        return 4;
+    }
+    if (bt_req(MMC_BUILDER_SLOT, MM_REQ_BUILT, BT_ENTRY, BT_SP, 0, 0) != MM_OK || !bt_dead(MMC_BUILDER_SLOT)) {
+        return 5;
+    }
+    if (clone_done(id, MM_CLONE_KEEP, &entry, &sp) != MM_OK || entry != BT_ENTRY || sp != BT_SP ||
+        !bt_dead(MMC_BUILDER_SLOT) || clone_done(id, MM_CLONE_KEEP, &entry, &sp) != MM_E_STATE) {
+        return 6;
+    }
+    if ((r = bt_run(MMC_NEW_SLOT, MMC_BT_SLOT, BT_ENTRY, BT_SP, BT_TAG)) != 0) {
+        return 20u + r;
+    }
+    if (j_cap_derive(MMC_BUILDER_SLOT, MMC_OLD_SLOT, J_R_SEND) != J_OK || j_cap_delete(MMC_BUILDER_SLOT) != J_OK ||
+        new_gone() != MM_OK) {
+        return 7;
+    }
+    /* Cancelled part built; the next has its index, and the old builder
+     * acts on neither. */
+    uint64_t id2, id3;
+    if (task_new(&id2) != MM_OK || MM_ID_TASK(id2) != MM_ID_TASK(id) || !bt_dead(MMC_OLD_SLOT) ||
+        bt_build(MMC_BUILDER_SLOT, BT_TAG, 0) != 0) {
+        return 30;
+    }
+    if (clone_done(id2, MM_CLONE_CANCEL, &entry, &sp) != MM_OK || entry != 0 || sp != 0 ||
+        j_task_destroy(MMC_NEW_SLOT) != J_E_GONE || !bt_dead(MMC_BUILDER_SLOT) || j_cap_delete(MMC_NEW_SLOT) != J_OK ||
+        j_cap_delete(MMC_OLD_SLOT) != J_OK || j_cap_derive(MMC_BUILDER_SLOT, MMC_OLD_SLOT, J_R_SEND) != J_OK ||
+        j_cap_delete(MMC_BUILDER_SLOT) != J_OK) {
+        return 31;
+    }
+    if (task_new(&id3) != MM_OK || MM_ID_TASK(id3) != MM_ID_TASK(id2) || !bt_dead(MMC_OLD_SLOT) ||
+        bt_page(MMC_BUILDER_SLOT, BT_DATA, MM_W) != MM_OK) {
+        return 32;
+    }
+    /* Killed by this task while pending: its builder goes with it. */
+    if (new_gone() != MM_OK || !bt_dead(MMC_BUILDER_SLOT) || clone_done(id3, MM_CLONE_CANCEL, &entry, &sp) != MM_E_STATE ||
+        j_cap_delete(MMC_BUILDER_SLOT) != J_OK) {
+        return 33;
+    }
+    /* One receive slot: the builder is lost, the child cancelled by its id. */
+    if (j_recv_slots(MMC_NEW_SLOT, J_SLOT_NONE, 1) != J_OK) {
+        return 34;
+    }
+    struct j_msg m = {.r = {MM_REQ_TASK_NEW, 0, 0, 0}};
+    if (j_call(MM_SLOT, &m, J_FOREVER) != J_OK || m.r[0] != MM_OK ||
+        clone_done(m.r[1], MM_CLONE_CANCEL, &entry, &sp) != MM_OK) {
+        return 35;
+    }
+    (void)j_cap_delete(MMC_NEW_SLOT);
+    /* A child forked, holding the builder of one still pending when this
+     * task goes (the root's to look at). */
+    if (fork_kid(MMC_CHILD) != 0 || task_new(&id) != MM_OK || bt_page(MMC_BUILDER_SLOT, BT_DATA, MM_W) != MM_OK ||
+        j_cap_give(kids[0].task, MMC_BUILDER_SLOT, MMC_BUILDER_SLOT, J_R_SEND) != J_OK) {
+        return 36;
+    }
+    if (cmd(&kids[0], MMC_C_BREQ, MM_REQ_PAGE, BT_DATA + 1u, MM_W) != MM_OK) {
+        return 38; /* whoever holds it may build */
+    }
+    pause_for_root(w, 1);
     return 0;
 }
 
@@ -1751,6 +1912,102 @@ static uint64_t ffork(struct work *w)
     return 0;
 }
 
+/* MMC_FBUILD (work.h). File 1 is written by this task: its first page the
+ * built task's text. File 0's page 3 is its data. */
+static uint64_t fbuild(struct work *w)
+{
+    uint64_t id, entry, sp, r;
+    if (fw_map_cap(FW_CAP_SLOT, FF_SVA, 1, 0, MM_W | MM_SHARED) != MM_OK) {
+        return 1;
+    }
+    bt_text();
+    for (unsigned i = 0; i < WORDS; i++) {
+        *fw_at(FF_SVA, 0, i) = bt_buf[i];
+    }
+    if (req(MM_REQ_SYNC, FF_SVA / J_PAGE, 1, 0) != MM_OK) {
+        return 2;
+    }
+    if ((r = task_new(&id)) != MM_OK) {
+        return 1000u + r;
+    }
+    uint64_t tag = ff_file(0, 3, 0);
+#define B_FILE(va, perms, fpage, slot) \
+    bt_req(MMC_BUILDER_SLOT, MM_REQ_MAP_FILE, (va), MM_MAP_FILE_ARG(1, (perms)), (fpage), J_CAPS1((slot), J_R_SEND))
+    if (B_FILE(BT_TEXT, MM_W | MM_X, 0, FW_CAP_SLOT) != MM_E_RANGE ||
+        B_FILE(BT_TEXT, MM_W | MM_SHARED, 0, FW_CAP_SLOT + 1u) != MM_E_RANGE || /* (no MM_PAGER_W) */
+        B_FILE(BT_TEXT, MM_X, 0, FW_CAP_SLOT) != MM_OK || B_FILE(BT_DATA, MM_W, 3, FW_CAP_SLOT + 1u) != MM_OK ||
+        B_FILE(BT_DATA, 0, 3, FW_CAP_SLOT) != MM_E_STATE) {
+        return 3;
+    }
+    if ((r = bt_build(MMC_BUILDER_SLOT, tag, 1)) != 0) {
+        return 10u + r;
+    }
+    if (bt_page(MMC_BUILDER_SLOT, BT_DATA, MM_W) != MM_E_STATE) {
+        return 4; /* a file's region */
+    }
+    if (bt_req(MMC_BUILDER_SLOT, MM_REQ_BUILT, BT_ENTRY, BT_SP, 0, 0) != MM_OK || !bt_dead(MMC_BUILDER_SLOT) ||
+        B_FILE(BT_DATA + 1u, 0, 0, FW_CAP_SLOT) != MM_E_STATE ||
+        clone_done(id, MM_CLONE_KEEP, &entry, &sp) != MM_OK) {
+        return 5;
+    }
+    if ((r = bt_run(MMC_NEW_SLOT, MMC_BT_SLOT, entry, sp, tag)) != 0) {
+        return 20u + r;
+    }
+    /* Its write to its data was its own. */
+    struct j_msg m = {.r = {PGD_REQ_PEEK, 3, 0, 0}};
+    if (j_call(FW_CAP_SLOT + 1u, &m, J_FOREVER) != J_OK || m.r[1] != tag) {
+        return 6;
+    }
+    (void)j_cap_delete(MMC_BUILDER_SLOT);
+    if (new_gone() != MM_OK) {
+        return 7;
+    }
+    /* One more, its builder given to a child of this task's, which maps a
+     * file mm hasn't met, its pager hung (the root's doing): no BUILT while
+     * it waits (a bad entry would be MM_E_RANGE), then cancelled. */
+    if (fork_kid(MMC_CHILD) != 0 || task_new(&id) != MM_OK ||
+        j_cap_give(kids[0].task, MMC_BUILDER_SLOT, MMC_BUILDER_SLOT, J_R_SEND) != J_OK ||
+        j_cap_give(kids[0].task, FF_BIG_SLOT, FF_BIG_SLOT, J_R_SEND | J_R_GRANT) != J_OK) {
+        return 30;
+    }
+    pause_for_root(w, 1);
+    struct kid *k = &kids[0];
+    MMC_W(k->w, MMC_A0) = BT_TEXT;
+    MMC_W(k->w, MMC_CMD) = MMC_C_BFILE;
+    MMC_W(k->w, MMC_SEQ) = ++k->seq;
+    uint64_t e = MM_E_RANGE;
+    for (unsigned i = 0; i < 2000000u && e == MM_E_RANGE; i++) {
+        (void)j_yield();
+        e = bt_req(MMC_BUILDER_SLOT, MM_REQ_BUILT, 0, 0, 0, 0);
+    }
+    if (e != MM_E_STATE || MMC_W(k->w, MMC_ACK) == k->seq) {
+        return 31;
+    }
+    if (clone_done(id, MM_CLONE_KEEP, &entry, &sp) != MM_E_STATE || clone_done(id, MM_CLONE_CANCEL, &entry, &sp) != MM_OK ||
+        j_task_destroy(MMC_NEW_SLOT) != J_E_GONE) {
+        return 32;
+    }
+    while (MMC_W(k->w, MMC_ACK) != k->seq) { /* (for ever: the root's time runs out) */
+        (void)j_yield();
+    }
+    if (MMC_W(k->w, MMC_RES) != MM_E_STATE || !bt_dead(MMC_BUILDER_SLOT)) {
+        return 33;
+    }
+    /* A new child at its index gets nothing of it. */
+    uint64_t id2;
+    (void)j_cap_delete(MMC_NEW_SLOT);
+    (void)j_cap_delete(MMC_BUILDER_SLOT);
+    if (task_new(&id2) != MM_OK || MM_ID_TASK(id2) != MM_ID_TASK(id) ||
+        cmd(k, MMC_C_BREQ, MM_REQ_PAGE, BT_DATA, MM_W) != MM_E_STATE ||
+        bt_page(MMC_BUILDER_SLOT, BT_TEXT, MM_X) != MM_OK) {
+        return 34;
+    }
+    if (clone_done(id2, MM_CLONE_CANCEL, &entry, &sp) != MM_OK || end_kid(k) != 0) {
+        return 35;
+    }
+    return 0;
+}
+
 #endif /* MMC_FILES */
 
 void _start(void)
@@ -1820,6 +2077,9 @@ void _start(void)
     case MMC_PASSED:
         w->arg = passed(w);
         break;
+    case MMC_BUILD:
+        w->arg = build_test(w);
+        break;
     case MMC_CHILD:
         child(w);
         break;
@@ -1846,6 +2106,9 @@ void _start(void)
         break;
     case MMC_FFORK:
         w->arg = ffork(w);
+        break;
+    case MMC_FBUILD:
+        w->arg = fbuild(w);
         break;
 #endif
     default:

@@ -30,17 +30,19 @@
    names table's, the reservations', the IPC buffers', the windows', the
    contexts', a futex bucket's, the idle stacks'), else those inside one
    are resumed alone, to leave it, and it is tried again.  mm's MM_REQ_CLONE makes the child, pending, with a
-   copy of the memory and the regions (0011, 0023, 0030).  The child's one
-   thread first grows its capability space's leaves (cspace_grow is a
-   task's own call: a stub, __joist_fork_grow); then the parent copies the
-   names __jn_fork_plan lists (cap_copy_batch, 32 at a time, the slot the
-   same) and gives the child its task (name 1), its thread (the caller's
-   thread's name) and its scheduling context; the threads stopped are
-   resumed.  procstub is told (proc_child, with a capability to the child
-   that is only proof: GRANT), gives the child's process port
-   (proc_task2proc), which goes to the child's INIT_PORT_PROC name; the
-   pid (proc_task2pid).  MM_REQ_CLONE_DONE keeps the child, and its
-   thread runs: at __joist_fork_resume, with the callee-saved registers,
+   copy of the memory and the regions (0011, 0023, 0030).  The parent adds
+   the capability leaves its own table has to the child's (cspace_grow,
+   0036: the child's quota pays) and makes the child's one thread, its
+   registers set at once; it has no scheduling context bound, so it can't
+   run.  Then the parent copies the names __jn_fork_plan lists
+   (cap_copy_batch, 32 at a time, the slot the same) and gives the child
+   its task (name 1), its thread (the caller's thread's name) and its
+   scheduling context; the threads stopped are resumed.  procstub is told
+   (proc_child, with a capability to the child that is only proof: GRANT),
+   gives the child's process port (proc_task2proc), which goes to the
+   child's INIT_PORT_PROC name; the pid (proc_task2pid).
+   MM_REQ_CLONE_DONE keeps the child, its context is bound to its thread,
+   and that runs: at __joist_fork_resume, with the callee-saved registers,
    the stack pointer, MXCSR and the x87 control word the caller saved
    (__joist_fork_save, as setjmp), so that it returns from _Fork with 0,
    on the copy of the caller's stack.  Any failure before CLONE_DONE:
@@ -78,6 +80,7 @@
 #include "joist-thread.h"
 #include "joist-state.h"
 #include "joist-stack.h"
+#include "joist-forktime.h"
 
 #undef __fork
 
@@ -114,7 +117,6 @@ extern pthread_mutex_t __pthread_free_threads_lock;
 #define JOIST_SYS_THREAD_RESUME	35
 #define JOIST_SYS_SC_CREATE	50
 #define JOIST_SYS_SC_BIND	51
-#define JOIST_SYS_YIELD		54
 #define JOIST_OBJ_TASK		3
 #define JOIST_COPY_BATCH	32u
 #define JOIST_SLOT_NONE16	0xffffu
@@ -143,12 +145,6 @@ _Static_assert (__builtin_offsetof (struct fork_regs, mxcsr) == 64
 extern int __joist_fork_save (struct fork_regs *r)
   __attribute__ ((returns_twice)) attribute_hidden;
 extern void __joist_fork_resume (void) attribute_hidden;
-extern void __joist_fork_grow (void) attribute_hidden;
-
-/* The grow stub's word when it is done, in RBX (the parent reads it):
-   FORK_GROWN, or FORK_GROWN | FORK_GROW_ERR | the kernel's error.  */
-#define FORK_GROWN	0x666f726b00000000ull	/* "fork" */
-#define FORK_GROW_ERR	0x100ull
 
 __asm__ (".text\n"
 	 ".type __joist_fork_save, @function\n"
@@ -188,47 +184,7 @@ __asm__ (".text\n"
 	 "	movq 48(%rdi), %rsp\n"
 	 "	movl $1, %eax\n"
 	 "	jmpq *56(%rdi)\n"
-	 ".size __joist_fork_resume, .-__joist_fork_resume\n"
-	 /* The child's thread's first run, before the parent copies the
-	    capabilities: RBX the leaves to grow (bit i: leaf i; 0 is built
-	    in), on registers alone (no stack); cspace_grow (26) for each,
-	    then RBX the word above, and yield (54) until the parent stops
-	    the thread.  The kernel keeps RBX, RBP, RDI and RSI.  */
-	 ".type __joist_fork_grow, @function\n"
-	 ".hidden __joist_fork_grow\n"
-	 ".globl __joist_fork_grow\n"
-	 "__joist_fork_grow:\n"
-	 "	movl $1, %ebp\n"
-	 "1:	cmpl $64, %ebp\n"
-	 "	jae 3f\n"
-	 "	btq %rbp, %rbx\n"
-	 "	jnc 2f\n"
-	 "	movl $26, %eax\n"
-	 "	movl %ebp, %edi\n"
-	 "	xorl %esi, %esi\n"
-	 "	xorl %edx, %edx\n"
-	 "	xorl %r10d, %r10d\n"
-	 "	xorl %r8d, %r8d\n"
-	 "	xorl %r9d, %r9d\n"
-	 "	syscall\n"
-	 "	testq %rax, %rax\n"
-	 "	jnz 4f\n"
-	 "2:	incl %ebp\n"
-	 "	jmp 1b\n"
-	 "3:	movabsq $0x666f726b00000000, %rbx\n"
-	 "	jmp 5f\n"
-	 "4:	movabsq $0x666f726b00000100, %rbx\n"
-	 "	orq %rax, %rbx\n"
-	 "5:	movl $54, %eax\n"
-	 "	xorl %edi, %edi\n"
-	 "	xorl %esi, %esi\n"
-	 "	xorl %edx, %edx\n"
-	 "	xorl %r10d, %r10d\n"
-	 "	xorl %r8d, %r8d\n"
-	 "	xorl %r9d, %r9d\n"
-	 "	syscall\n"
-	 "	jmp 5b\n"
-	 ".size __joist_fork_grow, .-__joist_fork_grow\n");
+	 ".size __joist_fork_resume, .-__joist_fork_resume\n");
 
 /* ---- the parent ---- */
 
@@ -543,6 +499,10 @@ fork_fail (unsigned int line, int why)
 extern void (*__joist_fork_test_hook) (void);
 void (*__joist_fork_test_hook) (void);
 
+#ifdef JOIST_FORK_TIMING
+volatile uint64_t *__joist_fork_times;	/* joist-forktime.h */
+#endif
+
 /* Clone the calling process, creating an exact copy.
    Return -1 for errors, 0 to the new process,
    and the process ID of the new process to the old process.  */
@@ -560,6 +520,7 @@ _Fork (void)
       || _hurd_ports[INIT_PORT_PROC].port == MACH_PORT_NULL)
     return __hurd_fail (ENOSYS);
 
+  FORK_TIME (FT_ENTER);
   ss = _hurd_self_sigstate ();
 
 retry:
@@ -597,6 +558,7 @@ retry:
      indirect malloc dependency as well (via the getdelim
      function).  */
   _hurd_malloc_fork_prepare ();
+  FORK_TIME (FT_LOCKED);
 
   /* Joist: the names the child's objects take here (pinned before the
      clone, so the child's table has them, forgotten there but its
@@ -669,6 +631,7 @@ retry:
 	  __spin_lock (&ss->lock);
 	}
       __spin_unlock (&ss->lock);
+      FORK_TIME (FT_STOPPED);
 
       /* The plan, from the table as the clone copies it (nothing changes
 	 it until the copy's end: the other threads are stopped, and this
@@ -691,6 +654,7 @@ retry:
       copy[me / 64u] &= ~(1ull << (me % 64u));
     }
 
+  FORK_TIME (FT_PLANNED);
   if (!err && __joist_fork_save (&fr) != 0)
     /* The child's thread, in the child.  */
     return fork_child (ss);
@@ -705,6 +669,7 @@ retry:
       int e = mm_call (msg);
       (void) __joist_sys (JOIST_SYS_RECV_SLOTS, JOIST_SLOT_NONE16,
 			  JOIST_SLOT_NONE16, 0, 0, NULL);
+      FORK_TIME (FT_CLONED);
       uint32_t type, rights;
       uint64_t badge, ident;
       if (e == 0 && __joist_names_read (n_task, &type, &rights, &badge, &ident)
@@ -726,54 +691,35 @@ retry:
 
   if (!err)
     {
-      /* The child's thread, at the grow stub, on a context of its own
-	 (the parent's: it makes it); then stopped, once it has grown the
-	 leaves.  */
+      /* The child's leaves, those this task's table has (its quota pays
+	 for them: 0036).  */
+      for (uint32_t l = 1; l < 64 && !err; l++)
+	if ((leaves >> l & 1)
+	    && __joist_sys (JOIST_SYS_CSPACE_GROW, l, n_task + 1, 0, 0, NULL)
+	       != JOIST_OK)
+	  err = fork_fail (__LINE__, 0);
+      FORK_TIME (FT_GROWN);
+      /* Its thread, at the resume stub, and a context (the parent's: it
+	 makes it), not bound yet: the thread can't run.  */
       struct joist_regs j;
-      unsigned int turns = 0;
-      if (__joist_sys (JOIST_SYS_THREAD_SPAWN, n_task, n_thr,
-		       (uintptr_t) &__joist_fork_grow, 0, NULL) != JOIST_OK
-	  || joist_regs_read (n_thr, &j) != KERN_SUCCESS)
-	err = fork_fail (__LINE__, 0);
-      else
-	{
-	  j.r[JR_RBX] = leaves;
-	  if (__joist_sys (JOIST_SYS_THREAD_WRITE_REGS, n_thr, (uintptr_t) &j,
-			   0, 0, NULL) != JOIST_OK
-	      || __joist_sys (JOIST_SYS_SC_CREATE, n_sc, JOIST_THREAD_PRIO,
-			      JOIST_THREAD_PERIOD, JOIST_THREAD_PERIOD, NULL)
-		 != JOIST_OK
-	      || __joist_sys (JOIST_SYS_SC_BIND, n_sc, n_thr, 0, 0, NULL)
-		 != JOIST_OK)
-	    err = fork_fail (__LINE__, 0);
-	}
-      while (!err)
-	{
-	  if (joist_regs_read (n_thr, &j) != KERN_SUCCESS
-	      || JOIST_RS_STATE (j.r[JR_STATE]) == JOIST_RS_SUSPENDED)
-	    err = fork_fail (__LINE__, 0);	/* gone, or a fault (nobody handles it) */
-	  else if ((j.r[JR_RBX] & ~0xffffffffull) == FORK_GROWN)
-	    break;
-	  else
-	    __joist_wait_turn (&turns);
-	}
-      if (!err && (j.r[JR_RBX] & FORK_GROW_ERR))
-	err = fork_fail (__LINE__, 0);	/* the child's quota: a leaf */
       if (!err
-	  && (__joist_sys (JOIST_SYS_THREAD_SUSPEND, n_thr, 0, 0, 0, NULL)
+	  && (__joist_sys (JOIST_SYS_THREAD_SPAWN, n_task, n_thr,
+			   (uintptr_t) &__joist_fork_resume, fr.rsp, NULL)
 	      != JOIST_OK
 	      || joist_regs_read (n_thr, &j) != KERN_SUCCESS))
 	err = fork_fail (__LINE__, 0);
       if (!err)
 	{
-	  j.pc = (uintptr_t) &__joist_fork_resume;
-	  j.sp = fr.rsp;
 	  j.r[JR_RDI] = (uintptr_t) &fr;
 	  j.tls = (uintptr_t) THREAD_SELF;
 	  if (__joist_sys (JOIST_SYS_THREAD_WRITE_REGS, n_thr, (uintptr_t) &j,
-			   0, 0, NULL) != JOIST_OK)
+			   0, 0, NULL) != JOIST_OK
+	      || __joist_sys (JOIST_SYS_SC_CREATE, n_sc, JOIST_THREAD_PRIO,
+			      JOIST_THREAD_PERIOD, JOIST_THREAD_PERIOD, NULL)
+		 != JOIST_OK)
 	    err = fork_fail (__LINE__, 0);
 	}
+      FORK_TIME (FT_SPAWNED);
     }
 
   if (!err)
@@ -809,11 +755,13 @@ retry:
 	err = fork_fail (__LINE__, 0);
     }
 
+  FORK_TIME (FT_COPIED);
   /* The copy is done: the others run again (the Hurd resumes them at the
      end; nothing after needs them stopped).  */
   resume_stopped (&stopped);
   resumed = 1;
   __libc_rwlock_unlock (GL (dl_pthread_threads_lock));
+  FORK_TIME (FT_RESUMED);
 
   if (!err)
     {
@@ -824,15 +772,19 @@ retry:
       /* Register the child with the proc server.  The Hurd's does it
 	 last, its proc knowing every task already; procstub knows a task
 	 from proc_child on (0034), so before task2proc.  */
+      FORK_TIME (FT_PROOF);
       if (!err)
 	err = __proc_child (proc, proof);
+      FORK_TIME (FT_CHILD);
       if (!err)
 	{
 	  known = 1;
 	  err = __proc_task2proc (proc, proof, &newproc);
 	}
+      FORK_TIME (FT_TASK2PROC);
       if (!err)
 	err = __proc_task2pid (proc, proof, &newpid);
+      FORK_TIME (FT_TASK2PID);
       /* The child's process port at the name of the parent's (the
 	 cell's, which the child's copy of the cells keeps; the plan left
 	 it out).  */
@@ -848,12 +800,16 @@ retry:
 			  0 };
       if (mm_call (msg) != 0)
 	err = fork_fail (__LINE__, 0);
+      FORK_TIME (FT_KEPT);
     }
   if (!err)
     {
+      FORK_TIME (FT_RUN);
       /* This must be the absolutely last thing we do; we can't assume that
-	 the child will remain alive for even a moment once we do this.  */
-      (void) __joist_sys (JOIST_SYS_THREAD_RESUME, n_thr, 0, 0, 0, NULL);
+	 the child will remain alive for even a moment once we do this.  Its
+	 context bound, its thread runs.  (Refused only if the child is gone
+	 already: killed, which its parent's wait sees.)  */
+      (void) __joist_sys (JOIST_SYS_SC_BIND, n_sc, n_thr, 0, 0, NULL);
       pid = newpid;
     }
   else if (cloned)
@@ -916,6 +872,7 @@ retry:
   }
 
   _hurd_critical_section_unlock (ss);
+  FORK_TIME (FT_LEAVE);
 
   if (err == EINTR)
     /* Got a signal while inside an RPC of the critical section, retry again */
@@ -1011,6 +968,7 @@ fork_child (struct hurd_sigstate *ss)
   error_t err;
   struct hurd_sigstate *oldstates;
   struct joist_thread *self = __joist_thread_self ();
+  FORK_TIME (FT_C_START);
 
   /* Joist: the thread's record is the child's: its thread and context
      at the names the parent gave, nothing else of the parent's (each
@@ -1038,10 +996,12 @@ fork_child (struct hurd_sigstate *ss)
   __joist_ports_unlock ();
   if (r != JN_OK)
     child_lost (1, __jn_fork_lost);
+  FORK_TIME (FT_C_NAMES);
   r = __joist_sync_fork_child (self);
   if (r != 0)
     child_lost (2, (uint64_t) (unsigned int) r);
   child_threads (_pthread_self ());
+  FORK_TIME (FT_C_THREADS);
   /* No starter: the exit status goes to procstub alone.  */
   __joist_bootstrap = MACH_PORT_NULL;
 
@@ -1115,6 +1075,7 @@ fork_child (struct hurd_sigstate *ss)
 
   /* Run things that want to run in the child task to set up.  */
   RUN_HOOK (_hurd_fork_child_hook, ());
+  FORK_TIME (FT_C_HOOKS);
 
   /* Joist: the signal thread and the fault thread made again (the
      Hurd's resumes the copied signal thread, and _hurdsig_fault_init
@@ -1122,6 +1083,7 @@ fork_child (struct hurd_sigstate *ss)
      kill of the child waits for it there until now (procstub).  */
   __joist_sig_fork_child ();
   child_threads_free ();
+  FORK_TIME (FT_C_SIGNAL);
   err = 0;
   if (_hurd_msgport != MACH_PORT_NULL)
     {
@@ -1131,6 +1093,7 @@ fork_child (struct hurd_sigstate *ss)
 	__mach_port_deallocate (__mach_task_self (), old);
     }
 
+  FORK_TIME (FT_C_MSGPORT);
   /* Fetch our new process IDs from the proc server.  No need to
      refetch our pgrp; it is always inherited from the parent (so
      _hurd_pgrp is already correct), and the proc server will send us a
@@ -1138,6 +1101,7 @@ fork_child (struct hurd_sigstate *ss)
   if (!err)
     err = __USEPORT (PROC, __proc_getpids (port, &_hurd_pid, &_hurd_ppid,
 					   &_hurd_orphaned));
+  FORK_TIME (FT_C_PIDS);
 
   /* Free the old sigstate structures.  */
   while (oldstates != NULL)
@@ -1161,5 +1125,6 @@ fork_child (struct hurd_sigstate *ss)
   }
 
   _hurd_critical_section_unlock (ss);
+  FORK_TIME (FT_C_LEAVE);
   return 0;
 }

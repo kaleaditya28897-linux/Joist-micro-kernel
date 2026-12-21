@@ -11,7 +11,7 @@
  * interleavings the per-area tests can't (IPC across tasks being destroyed,
  * no-senders firing during a cascade, thread objects killed mid-call).
  *
- *   JOIST_PROP_SEEDS=N   number of seeds to run (default 200)
+ *   JOIST_PROP_SEEDS=N   number of seeds to run (default 320)
  *   JOIST_PROP_STEPS=N   steps per seed (default 2000)
  *   JOIST_PROP_SEED=S    run only seed S (replay a reported failure) */
 #include "exec.h"
@@ -70,7 +70,11 @@ JT_TEST(props_all_invariants_hold)
     if (one != NULL && *one != '\0') {
         JT_CHECK(run_seed(strtoull(one, NULL, 0), steps));
     } else {
-        unsigned long seeds = env_ulong("JOIST_PROP_SEEDS", 200);
+        /* (200 until 2026-12-19: cspace_grow for another task (0036) made the
+         * sequences others, and 200 ended two stopped threads' waits with
+         * E_GONE where the floor below wants three; 320 ends four, and 9 in
+         * the small build.) */
+        unsigned long seeds = env_ulong("JOIST_PROP_SEEDS", 320);
         for (unsigned long s = 1; s <= seeds; s++) {
             if (!run_seed(s, steps)) {
                 JT_CHECK(0 && "property failed; replay with JOIST_PROP_SEED");

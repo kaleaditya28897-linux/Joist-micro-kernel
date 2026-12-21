@@ -101,10 +101,16 @@ enum {
                      * page (PG_READ) and without (PGD_REQ_PEEK); each FB_STATS words from
                      * FW_RES + FB_STATS * kind (FB_*) */
     /* Run by mmroot, with pagerd (Phase 7 step 6): */
-    MMC_FFORK       /* a fork of file mappings, MAP_SHARED and MAP_PRIVATE (FF_*): a clone
+    MMC_FFORK,      /* a fork of file mappings, MAP_SHARED and MAP_PRIVATE (FF_*): a clone
                      * cancelled; a child that writes, msyncs and ends; the pager's flush
                      * and truncation and an eviction (the root's marks) while both map the
                      * file; then a second child, left running when this task goes */
+    MMC_BUILD,      /* (mmroot, no pager) a child made empty (MM_REQ_TASK_NEW) and built from
+                     * pages through its builder, every refusal checked, then kept and run;
+                     * others cancelled and killed; and one left pending, its builder held by
+                     * a child this task forked, which outlives it (Phase 7 step 7) */
+    MMC_FBUILD      /* (mmroot, pagerd) a child built with its text and data from files; and
+                     * one cancelled while its builder's holder waits for a hung pager */
 };
 /* MMC_FFORK's mappings: FF_N pages each, from the file's start. */
 #define FF_N 16u
@@ -262,8 +268,19 @@ enum {
     /* With MMC_FILES only. */
     MMC_C_STORE,    /* the word at address a0 set to a1 */
     MMC_C_SYNC,     /* -> MM_REQ_SYNC's result: a1 pages from va page a0 */
-    MMC_C_PROTECT   /* -> MM_REQ_PROTECT's result: a1 pages from va page a0, perms a2 */
+    MMC_C_PROTECT,  /* -> MM_REQ_PROTECT's result: a1 pages from va page a0, perms a2 */
+    /* Always (Phase 7 step 7). */
+    MMC_C_BREQ,     /* -> the result of request a0 (a1, a2) on the builder in MMC_BUILDER_SLOT */
+    MMC_C_BFILE     /* -> MM_REQ_MAP_FILE's on it: one page, read and executed, at page a0 from
+                     * page 0 of the file in FF_BIG_SLOT (a pager hung: it waits) */
 };
+/* The build tests' slots (MMC_BUILD, MMC_FBUILD), in the first leaf past the
+ * others': the new task and its builder, where the reply's capabilities
+ * land, an earlier builder kept, and six for build.h's bt_run. */
+#define MMC_NEW_SLOT 80u
+#define MMC_BUILDER_SLOT 81u
+#define MMC_OLD_SLOT 82u
+#define MMC_BT_SLOT 84u
 
 struct work {
     volatile uint64_t role;

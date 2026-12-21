@@ -418,13 +418,14 @@ joist_err joist_request_deadname(struct joist_kernel *k, joist_cspace cs, joist_
 unsigned joist__check_notify(const struct joist_kernel *k, char *msg, unsigned msglen, int msg_free)
 {
     unsigned bad = 0;
-    /* Under the lock, one checker at a time: too large for a kernel stack. */
+    /* Under the lock, one checker at a time: too large for a kernel stack
+     * (fired_seen too since the kernel has 1024 accounts). */
     static uint32_t recv_seen[JOIST_MAX_OBJECTS];
     static uint32_t acct_seen[JOIST_MAX_BADGE_ACCTS]; /* senders each account counts */
     for (uint32_t j = 0; j < JOIST_MAX_BADGE_ACCTS; j++) {
         acct_seen[j] = 0;
     }
-    uint32_t fired_seen[JOIST_MAX_BADGE_ACCTS];
+    static uint32_t fired_seen[JOIST_MAX_BADGE_ACCTS];
     memset(recv_seen, 0, sizeof recv_seen);
     memset(fired_seen, 0, sizeof fired_seen);
 

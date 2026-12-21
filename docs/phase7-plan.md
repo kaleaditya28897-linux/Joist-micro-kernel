@@ -2042,3 +2042,108 @@ its commit.
 Ranks: Reliability (the old program whole until one point; servers that
 hold no more than they need) over Reuse (two of glibc's files copied);
 POSIX; Performance (`posix_spawn` copies nothing).
+
+### Step 7, items 2, 3, 9 and 10: `cspace_grow` for another task, `mm`'s empty child and its builder, the larger defaults, and `fork` profiled (2026-12-19)
+
+Built by one P53 hand-off (p7-exec1). The kernel changed only as decision
+0036 says, and in one size.
+
+- **Item 2, `cspace_grow` for another task (0036), model first.** The
+  core's `joist_cspace_grow_task` takes a slot; its capability is checked as
+  `cap_give`'s is (a task, CONTROL, not dead or dying), and from there on the
+  call is that task's: its table, its quota. In the system call the second
+  argument is the task's slot **plus one**, so 0 goes on meaning "my own
+  table"; a value past the table is `E_RANGE`, never "none". Five unit
+  tests, the property and the model-comparison executors, six mutations, a
+  host test of the encoding with four more, the ABI fuzzer. CBMC, the one
+  operation: 0 of 13 232 checks failed, 618 s, 6.4 GB. The TLA+
+  specification says nothing of leaves and is unchanged.
+- **`_Fork` on it.** The grow stub, the wait for it and the child's extra
+  stop are gone: the parent grows the child's leaves, makes its thread at
+  the resume stub with its registers set, and binds its context last.
+- **Item 3, `mm`.** `MM_REQ_TASK_NEW`, and on a builder `MM_REQ_MAP_FILE`,
+  `MM_REQ_MAP_ANON`, `MM_REQ_PAGE` and `MM_REQ_BUILT`;
+  `MM_REQ_CLONE_DONE` refuses to keep an unbuilt child and returns the
+  entry and stack pointer of a built one; for the root `MM_REQ_BUILDER` and
+  `MM_REQ_BUILDER_DONE`, for a task it adopted empty. The state (a child's
+  parent, its build, each index's generation) moved from `mm.c` into
+  `mmlib`, where the model's tests reach it.
+  - A builder's badge has a range of its own (kind 2 in the top byte), the
+    task's index and that index's generation. It is good only while the
+    build is open: `BUILT`, keep, cancel, or the end of the child or of its
+    parent close it for good.
+  - A holder can make four requests, each acting on the badge's task alone;
+    every other one, a fault's message included, is `MM_E_RANGE`, and on a
+    builder no longer good everything is `MM_E_STATE`.
+  - `PAGE` without all 512 words, or whose words the kernel couldn't read,
+    is `MM_E_RANGE`. A sender with no IPC buffer registered fails at its own
+    call (`E_RANGE` from the kernel); nothing is sent.
+  - `BUILT` is refused while a file mapping still waits for its pager. If
+    the child is cancelled meanwhile, the waiting call is answered
+    `MM_E_STATE` and the late answer maps nothing.
+- **Item 9.** `JOIST_MAX_BADGE_ACCTS` 1024 in the kernel's `KSIZES` (the
+  model and CBMC keep theirs); `MM_CHILD_QUOTA` 128, and the root's donation
+  to `mm` with it. The kernel's data grows by 38 656 bytes; its page-table
+  pool doesn't change. Minting a new badge and deleting it: 680 cycles with
+  64 entries (944 nearly full), 1 538 with 1024 and the table empty, 3 854
+  half full, 5 892 nearly full (2.3 us).
+- **Item 10, `fork` profiled** (stamps in glibc, `mm` and `procstub` behind
+  `JOIST_FORK_TIMING`, off by default). Step 6's 7.9 ms was an empty
+  parent's at both sizes: the compiler had dropped forkbench's `memset`
+  (mended). Medians over 10 boots, KVM, in us, after items 2 and 3:
+
+  | | 1 MiB, 1 CPU | 1 MiB, 4 CPUs | 64 MiB, 1 CPU | 64 MiB, 4 CPUs |
+  | --- | ---: | ---: | ---: | ---: |
+  | the parent: its threads stopped, the names to copy chosen | 21 | 40 | 22 | 26 |
+  | `mm`: the memory copied (its regions, the maps) | 1280 | 1434 | 2040 | 2277 |
+  | `mm`: the rest of `CLONE` (a record, the task, tables) | 178 | 153 | 188 | 157 |
+  | the child's leaves, its thread, the capabilities, the threads resumed | 15 | 40 | 15 | 40 |
+  | `procstub` prints "forked" | 1581 | 1660 | 1600 | 1696 |
+  | `procstub`'s calls otherwise, `CLONE_DONE` | 36 | 82 | 38 | 85 |
+  | the child's start: names, its thread's objects, hooks | 171 | 225 | 176 | 238 |
+  | the child's signal and fault threads | 100 | 490 | 938 | 1389 |
+  | its message port, pids, return, `_exit` | 12 | 63 | 15 | 56 |
+  | `procstub` prints "marked its exit" | 2177 | 2274 | 2223 | 2319 |
+  | the task destroyed, until `procstub` hears of it | 126 | 238 | 133 | 272 |
+  | `procstub` prints "gone" | 1666 | 1713 | 1683 | 1758 |
+  | its message taken, `waitpid` answered | 104 | 119 | 105 | 129 |
+  | not explained (the medians' difference) | -94 | -3 | 12 | -7 |
+  | **whole** | 7374 | 8526 | 9188 | 10435 |
+
+  - **The three lines `procstub` writes to the serial console are 5.4 ms of
+    it** (74% for the small parent, 60% for the large one), a byte at a time
+    with everybody waiting.
+  - Most of `mm`'s clone for a small parent is one loop: `run_take`, which takes a
+    kernel region's pages, walks the whole free list of `mm`'s pool each
+    time.
+  - Measured with both removed, in scratch copies: **0.96 ms** and 1.88 (1
+    MiB), 2.90 and 3.80 (64 MiB). Neither is built: questions to the owner.
+  - `__joist_wait_turn` never slept in a fork, before or after; there was
+    no wait to mend.
+- **Where the build differs from the design.** `PAGE` may also fill a page
+  of an anonymous region that is there (same permissions, no page yet), so a
+  stack's start-up block goes into the stack's one region. `BUILT` checks
+  its values: an entry in executable memory, a stack pointer in (or at the
+  end of) writable memory. The root's build ends with a request of its own,
+  `MM_REQ_BUILDER_DONE`, since its task isn't anybody's child; cancelled, the
+  task is the root's to destroy, and a task has one builder in its life.
+- **Images that had to follow**: `pagertr`'s `ROOT_BUDGET` 5632 (4096 before:
+  `mm`'s share of it grew by 16 * 96, and `kernel check` failed on it until then);
+  `selftest.sh`'s `big` sizes and the two
+  kernels `glibc-tests-run.sh` builds (1024 accounts); `mmroot`'s memory 16
+  MiB (it keeps every image it loads); `mmclient`'s quota test, which now
+  grows leaves to spend 128.
+- **Verified** (2026-12-20): `kernel check` exit 0, 165 selftests, the IPC bench in its gate;
+  the model's check, refinement (10 000 seeds) and 557 mutations; the
+  kernel's 83, `glibc/test`'s 62 and `procstub`'s 50; `_Fork.c`'s ten mutants;
+  `fork` 30 of 30, `forkfill`, `signals` and `stacks` 6 of 6 each; libports 7 of 7 on 1, 2
+  and 4 CPUs; glibc's signal, posix, rt and htl tests 185 and 235 as before.
+
+- **The owner's answers (2026-12-21)** to the hand-off's four questions:
+  `procstub`'s "forked" and "gone" lines go, and "marked its exit" stays
+  only for the programs the root starts (the second hand-off); `mm`'s
+  `run_take` stops at the last page it takes, with a model test, a mutation
+  and the refinement run (the second hand-off); a hash for the badge
+  accounts waits for Phase 8, when its servers fill the table; `smp4-sched`'s
+  chance failures (about 3% of boots, on main too) are looked into later,
+  its bounds untouched.

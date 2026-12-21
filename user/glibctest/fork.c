@@ -1428,9 +1428,43 @@ static int cmp_u64(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
+/* JOIST_FORK_TIMING (a measurement build; step 7's item 10): the stamps of
+ * glibc/sysdeps/joist/joist-forktime.h, in a page the children share, kept
+ * after each round and printed at the end, a line a round; then mm's and
+ * procstub's, each printed by itself. */
+#ifdef JOIST_FORK_TIMING
+#include "joist-forktime.h"
+enum { ROUNDS = 200 };
+static uint64_t ftimes[ROUNDS][FT_N];
+static volatile uint64_t *ft_page(void)
+{
+    int fd = open("/forktime", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    void *p = fd >= 0 && ftruncate(fd, PG) == 0 ? mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    return p == MAP_FAILED ? NULL : p;
+}
+static void ft_print(void)
+{
+    static char line[FT_N * 22 + 32];
+    for (int i = 0; i < ROUNDS; i++) {
+        int n = snprintf(line, sizeof line, "forktime glibc");
+        for (int k = 0; k < FT_N; k++) {
+            n += snprintf(line + n, sizeof line - (size_t)n, " %llu", (unsigned long long)ftimes[i][k]);
+        }
+        (void)snprintf(line + n, sizeof line - (size_t)n, "\n");
+        gt_say(line);
+    }
+    process_t proc = getproc();
+    (void)proc_mod_stopchild(proc, 1);
+}
+#else
+#define FORK_TIME(i) ((void)0)
+#endif
+
 static int forkbench(unsigned mib)
 {
+#ifndef JOIST_FORK_TIMING
     enum { ROUNDS = 200 };
+#endif
     static uint64_t t[ROUNDS];
     size_t bytes = (size_t)mib * MB;
     unsigned char *m = malloc(bytes);
@@ -1439,16 +1473,40 @@ static int forkbench(unsigned mib)
         return 1;
     }
     memset(m, 0x3c, bytes);
+    /* (Nothing here reads m, so without this the compiler dropped both the
+     * memset and the malloc: until 2026-12-19 "1 MiB" and "64 MiB touched"
+     * were the same empty parent.) */
+    __asm__ volatile("" : : "r"(m) : "memory");
     int ok = 1;
+#ifdef JOIST_FORK_TIMING
+    __joist_fork_times = ft_page();
+    if (__joist_fork_times == NULL) {
+        gt_say("forkbench: FAILED (the stamps' page)\n");
+        return 1;
+    }
+#endif
     for (int i = 0; i < ROUNDS && ok; i++) {
+#ifdef JOIST_FORK_TIMING
+        for (int k = 0; k < FT_N; k++) {
+            __joist_fork_times[k] = 0;
+        }
+#endif
         uint64_t t0 = now_ns();
+        FORK_TIME(FT_START);
         pid_t p = fork();
         if (p == 0) {
             _exit(0);
         }
+        FORK_TIME(FT_FORKED);
         int st = -1;
         ok = p > 0 && reap(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        FORK_TIME(FT_WAITED);
         t[i] = now_ns() - t0;
+#ifdef JOIST_FORK_TIMING
+        for (int k = 0; k < FT_N; k++) {
+            ftimes[i][k] = __joist_fork_times[k];
+        }
+#endif
     }
     if (!ok) {
         gt_say("forkbench: FAILED (a fork or its wait)\n");
@@ -1466,6 +1524,9 @@ static int forkbench(unsigned mib)
                    mib, ROUNDS, (unsigned long long)(t[0] / 1000u), (unsigned long long)(t[ROUNDS / 2] / 1000u),
                    (unsigned long long)(sum / ROUNDS / 1000u), (unsigned long long)(t[ROUNDS - 1] / 1000u));
     gt_say(line);
+#ifdef JOIST_FORK_TIMING
+    ft_print();
+#endif
     gt_say("forkbench: all ok\n");
     free(m);
     return 0;

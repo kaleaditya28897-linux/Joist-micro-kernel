@@ -74,6 +74,7 @@ enum {
     JX_SET_PAGER,   /* decision 0027 */
     JX_CAP_READ,    /* decisions 0033, 0035: an object's identity */
     JX_SET_TLS,     /* 0010's amendment of 2026-12-02: thread_set_tls */
+    JX_GROW_TASK,   /* decision 0036: cspace_grow for another task */
     JX_OPS
 };
 

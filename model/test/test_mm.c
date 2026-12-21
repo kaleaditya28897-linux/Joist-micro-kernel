@@ -11,6 +11,7 @@
 #include "harness.h"
 #include "internal.h"
 #include "joist/core.h"
+#include "mm_proto.h"
 #include "mmlib.h"
 
 #include <string.h>
@@ -3095,4 +3096,417 @@ JT_TEST(mm_file_a_page_mapped_from_the_cache_outlives_the_faults_eviction)
     JT_CHECK(m.evicted == 1);
     JT_CHECK(cached(0, 0) >= 0 && pte(0x500) != 0 && seen(0x500)[0] == pattern(0, 0, 0)); /* still there */
     JT_CHECK(cached(0, 1) < 0 && clean()); /* the next oldest went instead */
+}
+
+/* The region of task x holding page va, or -1. */
+static int region_at(uint32_t x, uint64_t va)
+{
+    for (unsigned i = 0; i < MM_REGIONS; i++) {
+        const struct mm_region *r = &m.task[x].reg[i];
+        if (r->n != 0 && va >= r->va && va - r->va < r->n) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* ---- an empty child and its builder (Phase 7 step 7; mm_proto.h) ---- */
+
+/* What a page a builder sends holds. */
+static uint8_t sent[JOIST_PAGE_SIZE];
+
+static void fill_sent(unsigned x)
+{
+    for (unsigned i = 0; i < JOIST_PAGE_SIZE; i++) {
+        sent[i] = (uint8_t)(x * 37u + i * 3u + (i >> 8) + 1u);
+    }
+}
+
+/* C as TASK_NEW leaves it: T's pending child, empty, its builder open. */
+static uint64_t new_child(void)
+{
+    more_tasks();
+    mm_child_begin(&m, t, c, 1);
+    return mm_builder_badge(&m, c);
+}
+
+/* Whether badge b may act, and then on C. */
+static int good(uint64_t b)
+{
+    uint32_t who = 99;
+    return mm_builder_of(&m, b, &who) == MM_OK && who == c;
+}
+
+/* C's end, as the server ends a task mm made. */
+static void end_c(void)
+{
+    if (joist_task_destroy(&k, root, TC) != JOIST_OK || k_finish(NULL) != 1 ||
+        joist_cap_delete(&k, root, TC) != JOIST_OK) {
+        jt_fail(__FILE__, __LINE__, "the child could not be destroyed", 0);
+    }
+    mm_task_gone(&m, c);
+}
+
+JT_TEST(mm_builder_badges_are_apart_from_every_other)
+{
+    setup();
+    uint64_t b = new_child();
+    JT_CHECK(good(b) && MM_IS_BUILDER_BADGE(b) && MM_BUILDER_TASK(b) == c && MM_BUILDER_GEN(b) == m.gen[c]);
+    /* Not a task's, the root's, a helper's, the watcher's or a file's; and
+     * none of those is a builder, whatever its file and generation. */
+    JT_CHECK(b > MM_MAX_TASKS && b != MM_ROOT_BADGE && !MM_IS_HELPER_BADGE(b) && !MM_IS_FILE_BADGE(b) &&
+             b != MM_WATCHER_BADGE);
+    JT_CHECK(!good(c + 1u) && !good(MM_ROOT_BADGE) && !good(MM_HELPER_BADGE(0)) && !good(MM_WATCHER_BADGE) &&
+             !good(MM_FILE_BADGE(c, m.gen[c])) && !good(0));
+    /* Another task's index, one past the table, another generation. */
+    JT_CHECK(!good(MM_BUILDER_BADGE(t, m.gen[t])) && !good(MM_BUILDER_BADGE(d, m.gen[d])) &&
+             !good(MM_BUILDER_BADGE(MM_MAX_TASKS, 1)) && !good(MM_BUILDER_BADGE(255u, 1)) &&
+             !good(MM_BUILDER_BADGE(c, m.gen[c] + 1u)) && !good(MM_BUILDER_BADGE(c, m.gen[c] - 1u)));
+    uint32_t who;
+    JT_CHECK(mm_builder_of(&m, MM_BUILDER_BADGE(t, m.gen[t]), &who) == MM_E_STATE);
+    JT_CHECK(clean());
+}
+
+JT_TEST(mm_build_page_holds_what_was_sent)
+{
+    setup();
+    (void)new_child();
+    /* Outside every region, a region of its own: here read and executed. */
+    fill_sent(1);
+    JT_REQUIRE(mm_build_page(&m, c, 0x400, MM_X, sent) == MM_OK);
+    JT_CHECK(seen_in(C, 0x400) != NULL && memcmp(seen_in(C, 0x400), sent, sizeof sent) == 0);
+    JT_CHECK((pte_in(C, 0x400) & (JOIST_PTE_W | JOIST_PTE_X)) == JOIST_PTE_X);
+    JT_CHECK(m.task[c].reg[0].va == 0x400 && m.task[c].reg[0].n == 1 && m.task[c].reg[0].perms == MM_X);
+    /* In an anonymous region like it: the page there, the rest zeroes. */
+    JT_REQUIRE(mm_map_anon(&m, c, 0x800, 8, MM_W) == MM_OK);
+    fill_sent(2);
+    JT_REQUIRE(mm_build_page(&m, c, 0x803, MM_W, sent) == MM_OK);
+    JT_CHECK(seen_in(C, 0x803) != NULL && memcmp(seen_in(C, 0x803), sent, sizeof sent) == 0 &&
+             (pte_in(C, 0x803) & JOIST_PTE_W) != 0 && pte_in(C, 0x802) == 0);
+    JT_CHECK(mm_fault(&m, c, 0x802, MM_ACCESS_READ) == 1 && seen_in(C, 0x802) != NULL && seen_in(C, 0x802)[7] == 0);
+    JT_CHECK(memcmp(seen_in(C, 0x803), sent, sizeof sent) == 0);
+    /* Its own memory: the sender's later bytes don't reach it, and it is
+     * the child's alone, charged to the tree. */
+    fill_sent(3);
+    JT_CHECK(memcmp(seen_in(C, 0x803), sent, sizeof sent) != 0 && pte(0x803) == 0 && pte(0x400) == 0);
+    JT_CHECK(m.tree[m.task[t].tree].pages == 3u && m.nfree == POOL_PAGES - 3u);
+    JT_CHECK(m.task[t].nmap == 0 && m.task[d].nmap == 0 && clean());
+    end_c();
+    JT_CHECK(m.tree[m.task[t].tree].pages == 0 && m.nfree == POOL_PAGES && clean());
+}
+
+/* C's memory, as mm records it: to see a refusal change nothing. */
+static struct mm_task before;
+static uint32_t free_before;
+
+static void note(void)
+{
+    before = m.task[c];
+    free_before = m.nfree;
+}
+
+static int same(void)
+{
+    return memcmp(before.reg, m.task[c].reg, sizeof before.reg) == 0 && before.nmap == m.task[c].nmap &&
+           before.ngrow == m.task[c].ngrow && free_before == m.nfree && clean();
+}
+
+JT_TEST(mm_build_page_refusals_change_nothing)
+{
+    file_world();
+    (void)new_child();
+    fill_sent(4);
+    JT_REQUIRE(mm_map_anon(&m, c, 0x800, 8, MM_W) == MM_OK && mm_build_page(&m, c, 0x801, MM_W, sent) == MM_OK);
+    JT_REQUIRE(mapf(c, 0x900, 4, 0, MM_W, 0) == MM_OK);
+    JT_REQUIRE(mm_map_anon(&m, t, 0x400, 1, MM_W) == MM_OK && mm_share(&m, t, 0x400, 1, c, 0xa00) == MM_OK);
+    JT_REQUIRE(mm_map_anon(&m, c, 0xb00, 2, MM_NONE) == MM_OK);
+    note();
+    /* As a task's own request: never writable and executable, no unknown
+     * permission, no address past the end. */
+    JT_CHECK(mm_build_page(&m, c, 0x700, MM_W | MM_X, sent) == MM_E_RANGE && same());
+    JT_CHECK(mm_build_page(&m, c, 0x700, MM_NONE, sent) == MM_E_RANGE && same());
+    JT_CHECK(mm_build_page(&m, c, 0x700, MM_SHARED, sent) == MM_E_RANGE && same());
+    JT_CHECK(mm_build_page(&m, c, UINT64_MAX, MM_W, sent) == MM_E_RANGE && same());
+    JT_CHECK(mm_build_page(&m, c, 1ull << 40, MM_W, sent) == MM_E_RANGE && same()); /* the kernel's refusal */
+    /* A page there already, other permissions, a file's region, one shared, a guard. */
+    JT_CHECK(mm_build_page(&m, c, 0x801, MM_W, sent) == MM_E_STATE && same());
+    JT_CHECK(mm_build_page(&m, c, 0x802, MM_X, sent) == MM_E_STATE && same());
+    JT_CHECK(mm_build_page(&m, c, 0x802, 0, sent) == MM_E_STATE && same());
+    JT_CHECK(mm_build_page(&m, c, 0x900, MM_W, sent) == MM_E_STATE && same());
+    JT_CHECK(mm_build_page(&m, c, 0xa00, MM_W, sent) == MM_E_STATE && same());
+    JT_CHECK(mm_build_page(&m, c, 0xb00, MM_W, sent) == MM_E_STATE && same());
+    JT_CHECK(mm_build_page(&m, MM_MAX_TASKS, 0x700, MM_W, sent) == MM_E_STATE && same());
+    /* The kernel's map fails: with the region made for it, and in one there. */
+    map_fail = maps + 1u;
+    JT_CHECK(mm_build_page(&m, c, 0x700, MM_W, sent) == MM_E_NOMEM && same() && pte_in(C, 0x700) == 0);
+    map_fail = maps + 1u;
+    JT_CHECK(mm_build_page(&m, c, 0x802, MM_W, sent) == MM_E_NOMEM && same() && pte_in(C, 0x802) == 0);
+    map_fail = 0;
+    /* The tree at its ceiling of pages (what T has counts): no page. */
+    JT_REQUIRE(mm_set_limit(&m, t, 0, m.tree[m.task[t].tree].pages, MM_MAX_TASKS) == MM_OK);
+    JT_CHECK(mm_build_page(&m, c, 0x700, MM_W, sent) == MM_E_NOMEM && same());
+    JT_REQUIRE(mm_set_limit(&m, t, 0, POOL_PAGES, MM_MAX_TASKS) == MM_OK);
+    JT_CHECK(mm_build_page(&m, c, 0x700, MM_W, sent) == MM_OK && clean());
+}
+
+JT_TEST(mm_build_page_evicts_its_trees_own_cache)
+{
+    file_world();
+    (void)new_child();
+    JT_REQUIRE(mapf(t, 0x400, 6, 0, 0, 0) == MM_OK);
+    uint64_t code;
+    for (uint64_t p = 0; p < 6; p++) {
+        JT_REQUIRE(fault_f(t, 0x400 + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    }
+    m.fresh = 0;
+    fill_sent(5);
+    JT_REQUIRE(mm_set_limit(&m, t, 0, m.tree[m.task[t].tree].pages, MM_MAX_TASKS) == MM_OK);
+    uint64_t was = m.evicted;
+    JT_CHECK(mm_build_page(&m, c, 0x700, MM_W, sent) == MM_OK && m.evicted == was + 1u && clean());
+}
+
+/* E's tables spent, its tree's ceiling full of its own clean cached pages:
+ * the run the page's map needs takes their room (fault_tables' rule). */
+JT_TEST(mm_build_page_grows_its_tables)
+{
+    file_world();
+    grow_world(2);
+    JT_REQUIRE(mm_unmap(&m, e, 0x400, 48u * JOIST_PT_ENTRIES) == MM_OK);
+    JT_REQUIRE(mm_builder_open(&m, e) == MM_OK);
+    fill_sent(6);
+    JT_REQUIRE(mm_build_page(&m, e, 0x400, MM_W, sent) == MM_OK && m.task[e].ngrow == 0);
+    JT_CHECK(mm_build_page(&m, e, 0x400 + JOIST_PT_ENTRIES, MM_W, sent) == MM_OK && m.task[e].ngrow == 1);
+    JT_CHECK(m.tree[m.task[e].tree].tables == MM_TABLE_GROW && clean());
+    /* No room in the ceiling for a run, nothing to evict: refused, nothing left. */
+    for (unsigned i = 2; i <= 8; i++) {
+        JT_REQUIRE(mm_build_page(&m, e, 0x400 + (uint64_t)i * JOIST_PT_ENTRIES, MM_W, sent) == MM_OK);
+    }
+    const struct mm_tree *g = &m.tree[m.task[e].tree];
+    uint32_t nmap = m.task[e].nmap, nfree = m.nfree;
+    JT_REQUIRE(mm_set_limit(&m, e, 0, g->pages + g->tables + MM_TABLE_GROW - 1u, MM_MAX_TASKS) == MM_OK);
+    uint64_t far = 0x400 + 9u * JOIST_PT_ENTRIES;
+    JT_CHECK(mm_build_page(&m, e, far, MM_W, sent) == MM_E_NOMEM && m.task[e].nmap == nmap && m.nfree == nfree);
+    JT_CHECK(region_at(e, far) < 0 && clean());
+    /* Its own cached pages in the way: they go, and the page comes. */
+    JT_REQUIRE(mm_set_limit(&m, e, 0, 2u * POOL_PAGES, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(mapf(e, 0x500, 6, 0, 0, 0) == MM_OK);
+    uint64_t code;
+    for (uint64_t p = 0; p < 6; p++) {
+        JT_REQUIRE(fault_f(e, 0x500 + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    }
+    m.fresh = 0;
+    JT_REQUIRE(mm_set_limit(&m, e, 0, g->pages + g->tables + MM_TABLE_GROW - 2u, MM_MAX_TASKS) == MM_OK);
+    JT_CHECK(mm_build_page(&m, e, far, MM_W, sent) == MM_OK && m.task[e].ngrow == 2 && clean());
+}
+
+JT_TEST(mm_built_once_with_an_entry_and_a_stack)
+{
+    setup();
+    uint64_t b = new_child();
+    fill_sent(7);
+    JT_REQUIRE(mm_build_page(&m, c, 0x400, MM_X, sent) == MM_OK && mm_map_anon(&m, c, 0x500, 4, MM_W) == MM_OK);
+    uint64_t en = 0x400010, sp = 0x504000;
+    /* The entry not executable, or nowhere; the stack not writable, or nowhere. */
+    JT_CHECK(mm_built(&m, c, 0x500000, sp) == MM_E_RANGE && mm_built(&m, c, 0x401000, sp) == MM_E_RANGE);
+    JT_CHECK(mm_built(&m, c, en, 0x401000) == MM_E_RANGE && mm_built(&m, c, en, 0x500000) == MM_E_RANGE);
+    JT_CHECK(mm_built(&m, c, en, 0) == MM_E_RANGE && mm_built(&m, c, en, 0x504001) == MM_E_RANGE);
+    JT_CHECK(mm_built(&m, c, UINT64_MAX, sp) == MM_E_RANGE && mm_built(&m, c, en, UINT64_MAX) == MM_E_RANGE);
+    JT_CHECK(good(b) && mm_built(&m, t, en, sp) == MM_E_STATE); /* T was never building */
+    JT_CHECK(mm_built(&m, c, en, sp) == MM_OK);
+    /* The builder is dead at once; the child still pending. */
+    JT_CHECK(!good(b) && mm_built(&m, c, en, sp) == MM_E_STATE && m.child[c].parent == mm_id(&m, t) && clean());
+    uint32_t who = 99;
+    uint64_t en2 = 0, sp2 = 0;
+    JT_CHECK(mm_child_done(&m, t, mm_id(&m, c), MM_CLONE_KEEP, &who, &en2, &sp2) == MM_OK && who == c &&
+             en2 == en && sp2 == sp);
+    JT_CHECK(!good(b) && m.child[c].parent == 0 && clean());
+    JT_CHECK(mm_child_done(&m, t, mm_id(&m, c), MM_CLONE_KEEP, &who, &en2, &sp2) == MM_E_STATE);
+    JT_CHECK(mm_builder_open(&m, c) == MM_E_STATE); /* never again, for this task */
+}
+
+JT_TEST(mm_unbuilt_child_not_kept_and_cancel_ends_its_builder)
+{
+    setup();
+    uint64_t b = new_child();
+    uint64_t id = mm_id(&m, c), en = 5, sp = 5;
+    uint32_t who = 99;
+    JT_CHECK(mm_child_done(&m, t, id, MM_CLONE_KEEP, &who, &en, &sp) == MM_E_STATE && good(b) &&
+             m.child[c].parent == mm_id(&m, t)); /* pending still, and building */
+    /* Not another task's to keep or cancel, nor by another id, nor another way. */
+    JT_CHECK(mm_child_done(&m, d, id, MM_CLONE_CANCEL, &who, &en, &sp) == MM_E_STATE);
+    JT_CHECK(mm_child_done(&m, c, id, MM_CLONE_CANCEL, &who, &en, &sp) == MM_E_STATE);
+    JT_CHECK(mm_child_done(&m, t, id + (1u << 16), MM_CLONE_CANCEL, &who, &en, &sp) == MM_E_STATE);
+    JT_CHECK(mm_child_done(&m, t, MM_ID(MM_MAX_TASKS, 1), MM_CLONE_CANCEL, &who, &en, &sp) == MM_E_STATE);
+    JT_CHECK(mm_child_done(&m, t, id, 2, &who, &en, &sp) == MM_E_RANGE && who == 99 && good(b));
+    JT_CHECK(mm_child_done(&m, t, id, MM_CLONE_CANCEL, &who, &en, &sp) == MM_OK && who == c && en == 0 && sp == 0);
+    JT_CHECK(!good(b) && m.child[c].parent == 0 && clean()); /* dead before the child is destroyed */
+    end_c();
+    JT_CHECK(!good(b) && clean());
+    /* A later child at the same index: the old badge is not its builder. */
+    JT_REQUIRE(joist_task_create(&k, root, 20, TC) == JOIST_OK && mm_task_add_child(&m, TC, t, &who) == MM_OK &&
+               who == c);
+    mm_child_begin(&m, t, c, 1);
+    JT_CHECK(!good(b) && good(mm_builder_badge(&m, c)) && mm_builder_badge(&m, c) != b && mm_id(&m, c) != id);
+    JT_CHECK(clean());
+}
+
+/* A clone is as it was: pending, no builder, kept with neither entry nor
+ * stack pointer. */
+JT_TEST(mm_clone_has_no_builder)
+{
+    setup();
+    more_tasks();
+    mm_child_begin(&m, t, c, 0);
+    uint32_t who = 99;
+    uint64_t en = 5, sp = 5;
+    JT_CHECK(!good(mm_builder_badge(&m, c)) && mm_built(&m, c, 0, 1) == MM_E_STATE);
+    JT_CHECK(mm_builder_open(&m, c) == MM_E_STATE); /* a pending child is its parent's */
+    JT_CHECK(mm_child_done(&m, t, mm_id(&m, c), MM_CLONE_KEEP, &who, &en, &sp) == MM_OK && en == 0 && sp == 0);
+    JT_CHECK(!good(mm_builder_badge(&m, c)) && clean());
+}
+
+JT_TEST(mm_orphans_lose_their_builders)
+{
+    setup();
+    uint64_t b = new_child();
+    uint64_t tid = mm_id(&m, t);
+    JT_CHECK(mm_orphan(&m, mm_id(&m, d)) == MM_MAX_TASKS && good(b));
+    JT_REQUIRE(joist_task_destroy(&k, root, TK) == JOIST_OK);
+    mm_task_gone(&m, t);
+    JT_CHECK(mm_orphan(&m, tid) == c && !good(b)); /* dead though C's end isn't heard of yet */
+    JT_CHECK(mm_orphan(&m, tid) == MM_MAX_TASKS && clean());
+    end_c();
+    JT_CHECK(!good(b) && m.nfree == POOL_PAGES && clean());
+}
+
+JT_TEST(mm_empty_child_counts_in_its_tree_from_the_start)
+{
+    setup();
+    JT_REQUIRE(mm_set_limit(&m, t, 0, 2, 2) == MM_OK);
+    (void)new_child();
+    const struct mm_tree *g = &m.tree[m.task[t].tree];
+    uint32_t who = 99;
+    JT_CHECK(g->tasks == 2 && mm_task_add_child(&m, TE, t, &who) == MM_E_NOMEM && who == 99);
+    /* The tree's pages, whoever's: a third is refused, the builder's or T's. */
+    fill_sent(8);
+    JT_REQUIRE(mm_map_anon(&m, t, 0x400, 4, MM_W) == MM_OK && mm_fault(&m, t, 0x400, MM_ACCESS_WRITE) == 1);
+    JT_CHECK(mm_build_page(&m, c, 0x400, MM_W, sent) == MM_OK && g->pages == 2);
+    JT_CHECK(mm_build_page(&m, c, 0x401, MM_W, sent) == MM_E_NOMEM && g->pages == 2);
+    JT_CHECK(mm_fault(&m, t, 0x401, MM_ACCESS_WRITE) == 0 && clean());
+    end_c();
+    JT_CHECK(g->tasks == 1 && g->pages == 1 && clean());
+}
+
+/* MAP_FILE through a builder, its file new: the answer waits for the
+ * pager's PG_HELLO. */
+static uint32_t builder_maps(uint32_t task)
+{
+    uint64_t ident;
+    uint32_t s = file_cap(0, &ident), tok = next_token++;
+    if (mm_map_file(&m, task, 0x600, 2, 0, MM_X, 0, s, ident, 1, tok) != MM_PENDING) {
+        jt_fail(__FILE__, __LINE__, "the mapping didn't wait", 0);
+    }
+    return tok;
+}
+
+static int no_file(void)
+{
+    for (uint32_t f = 0; f < MM_FILES; f++) {
+        if (m.file[f].live) {
+            return 0;
+        }
+    }
+    return m.nwork == 0;
+}
+
+JT_TEST(mm_built_waits_for_its_mappings)
+{
+    file_world();
+    uint64_t b = new_child(), v = 0;
+    JT_REQUIRE(mm_map_anon(&m, c, 0x500, 4, MM_W) == MM_OK);
+    fill_sent(9);
+    JT_REQUIRE(mm_build_page(&m, c, 0x400, MM_X, sent) == MM_OK);
+    uint32_t tok = builder_maps(c);
+    JT_CHECK(mm_built(&m, c, 0x400000, 0x504000) == MM_E_STATE && good(b));
+    drain();
+    JT_CHECK(answer_of(tok, &v) == MM_ANS_RESULT && v == MM_OK);
+    JT_CHECK(mm_built(&m, c, 0x600000, 0x504000) == MM_OK && clean()); /* its entry in the file */
+}
+
+JT_TEST(mm_child_cancelled_while_its_builder_waits_for_a_pager)
+{
+    for (int inhand = 0; inhand < 2; inhand++) {
+        file_world();
+        (void)new_child();
+        uint32_t tok = builder_maps(c), who;
+        struct mm_job j;
+        struct mm_jobres r;
+        uint64_t en, sp, v = 0;
+        JT_REQUIRE(!inhand || mm_helper_take(&m, 0, &j) == 1);
+        JT_REQUIRE(mm_child_done(&m, t, mm_id(&m, c), MM_CLONE_CANCEL, &who, &en, &sp) == MM_OK);
+        end_c();
+        /* Its holder is alive and must not read MM_OK (0). */
+        JT_CHECK(answer_of(tok, &v) == MM_ANS_GONE && v == MM_E_STATE && nans == 1 && clean());
+        /* A later task at its index is not given the mapping. */
+        JT_REQUIRE(joist_task_create(&k, root, 20, TC) == JOIST_OK &&
+                   mm_task_add_child(&m, TC, t, &who) == MM_OK && who == c);
+        if (inhand) {
+            sim_call(&j, &r);
+            mm_helper_done(&m, 0, &r);
+        }
+        drain();
+        JT_CHECK(region_at(c, 0x600) < 0 && nans == 1 && m.nwork == 0 && clean());
+        JT_CHECK(inhand || no_file());
+    }
+}
+
+JT_TEST(mm_roots_builder_for_an_empty_adopted_task)
+{
+    setup();
+    more_tasks();
+    uint32_t who = 99;
+    uint64_t en = 5, sp = 5;
+    JT_CHECK(mm_builder_done(&m, d, MM_CLONE_CANCEL, &en, &sp) == MM_E_STATE); /* never opened */
+    /* Not for a task with something in it, or none. */
+    JT_REQUIRE(mm_map_anon(&m, t, 0x400, 1, MM_W) == MM_OK);
+    JT_CHECK(mm_builder_open(&m, t) == MM_E_STATE && mm_builder_open(&m, MM_MAX_TASKS) == MM_E_STATE);
+    JT_REQUIRE(mm_unmap(&m, t, 0x400, 1) == MM_OK && mm_region_new(&m, t, 0x400, 1, MM_W, 5) == MM_OK);
+    JT_CHECK(mm_builder_open(&m, t) == MM_E_STATE);
+    JT_CHECK(mm_builder_open(&m, d) == MM_OK && mm_builder_open(&m, d) == MM_E_STATE);
+    uint64_t b = mm_builder_badge(&m, d);
+    JT_CHECK(mm_builder_of(&m, b, &who) == MM_OK && who == d);
+    JT_CHECK(mm_builder_done(&m, d, MM_CLONE_KEEP, &en, &sp) == MM_E_STATE && mm_builder_done(&m, d, 2, &en, &sp) == MM_E_RANGE);
+    fill_sent(10);
+    JT_REQUIRE(mm_build_page(&m, d, 0x400, MM_X, sent) == MM_OK && mm_build_page(&m, d, 0x401, MM_W, sent) == MM_OK);
+    JT_REQUIRE(mm_built(&m, d, 0x400004, 0x402000) == MM_OK);
+    JT_CHECK(mm_builder_of(&m, b, &who) == MM_E_STATE && m.task[d].live);
+    JT_CHECK(mm_builder_done(&m, d, MM_CLONE_KEEP, &en, &sp) == MM_OK && en == 0x400004 && sp == 0x402000);
+    JT_CHECK(mm_builder_done(&m, d, MM_CLONE_KEEP, &en, &sp) == MM_E_STATE && mm_builder_open(&m, d) == MM_E_STATE);
+    /* A child's build is its parent's to end, not the root's. */
+    mm_child_begin(&m, t, c, 1);
+    JT_CHECK(mm_builder_done(&m, c, MM_CLONE_CANCEL, &en, &sp) == MM_E_STATE && good(mm_builder_badge(&m, c)) && clean());
+}
+
+JT_TEST(mm_roots_builder_cancelled_while_it_waits_for_a_pager)
+{
+    for (int inhand = 0; inhand < 2; inhand++) {
+        file_world();
+        more_tasks();
+        JT_REQUIRE(mm_builder_open(&m, d) == MM_OK);
+        uint64_t b = mm_builder_badge(&m, d), en, sp, v = 0;
+        uint32_t tok = builder_maps(d), who;
+        struct mm_job j;
+        struct mm_jobres r;
+        JT_REQUIRE(!inhand || mm_helper_take(&m, 0, &j) == 1);
+        JT_CHECK(mm_builder_done(&m, d, MM_CLONE_CANCEL, &en, &sp) == MM_OK);
+        JT_CHECK(mm_builder_of(&m, b, &who) == MM_E_STATE && m.task[d].live);
+        JT_CHECK(answer_of(tok, &v) == MM_ANS_RESULT && v == MM_E_STATE && nans == 1 && clean());
+        if (inhand) {
+            sim_call(&j, &r);
+            mm_helper_done(&m, 0, &r);
+        }
+        drain();
+        JT_CHECK(region_at(d, 0x600) < 0 && nans == 1 && m.nwork == 0 && clean());
+        JT_CHECK(inhand || no_file());
+    }
 }

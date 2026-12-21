@@ -486,7 +486,7 @@ mmf-writeback-keeps-mappers-writable @@ ../servers/mm/mmlib.c @@     remap_marke
 mmf-evict-from-one-task @@ ../servers/mm/mmlib.c @@             m->scan_maps++; @@             m->scan_maps++; if (t > 0) { tk->map[j++] = tk->map[i]; continue; }
 mmf-dead-dirty-kept-at-unmap @@ ../servers/mm/mmlib.c @@     if (m->file[g->file - 1u].dead && g->dirty && g->state == MM_PS_CACHED) { @@     if (g->file == 0) {
 mmf-flushed-page-served @@ ../servers/mm/mmlib.c @@         if (g->state != MM_PS_CACHED && g->state != MM_PS_WRITING) { @@         if (g->state == MM_PS_LOADING) {
-mmf-gone-not-answered @@ ../servers/mm/mmlib.c @@             answer(m, w->token, MM_ANS_GONE, 0); @@             (void)0;
+mmf-gone-not-answered @@ ../servers/mm/mmlib.c @@             answer(m, w->token, MM_ANS_GONE, MM_E_STATE); /* (a builder's holder is there to read it) */ @@             (void)0;
 mmf-gone-map-answered-again @@ ../servers/mm/mmlib.c @@             work_free(m, wi); /* answered into nothing when its task went: no region made */ @@             (void)work_step(m, wi, MM_HELPERS, NULL);
 mmf-msync-without-writing @@ ../servers/mm/mmlib.c @@     return queue_add(m, &w) < 0 ? MM_E_NOMEM : MM_PENDING; @@     return (void)w, MM_OK;
 mmf-size-not-kept @@ ../servers/mm/mmlib.c @@     m->file[f].size = bytes; @@     (void)bytes;
@@ -586,3 +586,39 @@ mmft-short-not-counted @@ ../servers/mm/mmlib.c @@ m->tables_short = g->pages + 
 mmkg-region-map-not-grown @@ ../servers/mm/mmlib.c @@ if (e == MM_KE_NOMEM && grow_tables(m, m->kreg[j].task)) { @@ if (0) {
 mmkg-region-map-grows-another @@ ../servers/mm/mmlib.c @@ if (e == MM_KE_NOMEM && grow_tables(m, m->kreg[j].task)) { @@ if (e == MM_KE_NOMEM && grow_tables(m, (m->kreg[j].task + 1u) % MM_MAX_TASKS)) {
 mmkg-region-map-not-retried @@ ../servers/mm/mmlib.c @@ if (e == MM_KE_NOMEM && grow_tables(m, m->kreg[j].task)) { @@ if (e == MM_KE_NOMEM && grow_tables(m, m->kreg[j].task) && 0) {
+# cspace_grow for another task (decision 0036)
+grow-task-no-control @@ ../kernel/core/cspace.c @@ e = joist__control_cap(k, cs, task_slot, JOIST_OBJ_TASK, &obj); @@ e = joist__control_cap(k, cs, task_slot, JOIST_OBJ_TASK, &obj); if (e == JOIST_E_RIGHTS) { obj = joist__slot_c(k, cs, task_slot)->obj - 1u; e = JOIST_OK; }
+grow-task-caller-pays @@ ../kernel/core/cspace.c @@ cs = k->obj[obj].target - 1u; @@ k->cs[cs].quota--; cs = k->obj[obj].target - 1u; k->cs[cs].quota++;
+grow-task-own-table @@ ../kernel/core/cspace.c @@ cs = k->obj[obj].target - 1u; @@ (void)obj;
+grow-task-dead-target @@ ../kernel/core/cspace.c @@ e = joist__control_cap(k, cs, task_slot, JOIST_OBJ_TASK, &obj); @@ e = joist__control_cap(k, cs, task_slot, JOIST_OBJ_TASK, &obj); if (e == JOIST_E_GONE) { obj = joist__slot_c(k, cs, task_slot)->obj - 1u; e = k->obj[obj].target != 0 ? JOIST_OK : JOIST_E_GONE; }
+grow-task-callers-quota-checked @@ ../kernel/core/cspace.c @@ if (e == JOIST_OK && task_slot != JOIST_SLOT_NONE) { @@ if (e == JOIST_OK && task_slot != JOIST_SLOT_NONE && s->quota == 0) { return JOIST_E_NOMEM; } if (e == JOIST_OK && task_slot != JOIST_SLOT_NONE) {
+grow-task-argument-ignored @@ ../kernel/core/cspace.c @@ if (e == JOIST_OK && task_slot != JOIST_SLOT_NONE) { @@ if (0) {
+# An empty child and its builder (Phase 7 step 7; mm_proto.h's MM_BUILDER_BADGE).
+mmb-gone-reads-ok @@ ../servers/mm/mmlib.c @@ answer(m, w->token, MM_ANS_GONE, MM_E_STATE); @@ answer(m, w->token, MM_ANS_GONE, MM_OK);
+mmb-generation-not-bumped @@ ../servers/mm/mmlib.c @@             m->gen[i]++; @@             m->gen[i] = 1;
+mmb-child-state-kept @@ ../servers/mm/mmlib.c @@     m->child[t] = (struct mm_child){0}; @@     (void)0;
+mmb-badge-generation-ignored @@ ../servers/mm/mmlib.c @@ m->gen[i] != MM_BUILDER_GEN(badge) || @@ 0 ||
+mmb-badge-kind-ignored @@ ../servers/mm/mmlib.c @@ if (!MM_IS_BUILDER_BADGE(badge) || !task_ok(m, i) @@ if (!task_ok(m, i)
+mmb-unbuilt-kept @@ ../servers/mm/mmlib.c @@     if (how == MM_CLONE_KEEP && ch->build == MM_BUILD_OPEN) { @@     if (0) {
+mmb-any-parents-child @@ ../servers/mm/mmlib.c @@         m->child[i].parent != mm_id(m, t)) { @@         m->child[i].parent == 0) {
+mmb-child-id-generation-ignored @@ ../servers/mm/mmlib.c @@ m->gen[i] != MM_ID_GEN(cid) || @@ 0 ||
+mmb-builder-for-a-full-task @@ ../servers/mm/mmlib.c @@             return MM_E_STATE; /* not empty */ @@             (void)0; /* not empty */
+mmb-roots-builder-for-a-pending-child @@ ../servers/mm/mmlib.c @@ if (!task_ok(m, t) || m->child[t].parent != 0 || m->child[t].build != MM_BUILD_NONE || @@ if (!task_ok(m, t) || m->child[t].build != MM_BUILD_NONE ||
+mmb-page-not-copied @@ ../servers/mm/mmlib.c @@     memcpy(bytes(m, (uint32_t)p), src, PAGE_BYTES); @@     (void)src;
+mmb-page-half-copied @@ ../servers/mm/mmlib.c @@     memcpy(bytes(m, (uint32_t)p), src, PAGE_BYTES); @@     memcpy(bytes(m, (uint32_t)p), src, PAGE_BYTES / 2u);
+mmb-page-writable-and-executable @@ ../servers/mm/mmlib.c @@     if (bad_range(va, 1) || bad_perms(perms) || perms == MM_NONE) { @@     if (bad_range(va, 1)) {
+mmb-page-other-permissions @@ ../servers/mm/mmlib.c @@ tk->reg[ri].perms != perms || map_at(tk, va) >= 0) { @@ map_at(tk, va) >= 0) {
+mmb-page-in-a-files-region @@ ../servers/mm/mmlib.c @@ } else if (tk->reg[ri].file != 0 || tk->reg[ri].perms != perms || @@ } else if (tk->reg[ri].perms != perms ||
+mmb-page-over-a-page @@ ../servers/mm/mmlib.c @@ tk->reg[ri].perms != perms || map_at(tk, va) >= 0) { @@ tk->reg[ri].perms != perms) {
+mmb-page-failed-leaves-the-region @@ ../servers/mm/mmlib.c @@         tk->reg[ri] = (struct mm_region){0}; @@         (void)made;
+mmb-built-with-a-map-waiting @@ ../servers/mm/mmlib.c @@             return MM_E_STATE; /* a mapping still waits for its pager */ @@             (void)0;
+mmb-built-entry-not-executable @@ ../servers/mm/mmlib.c @@     if (x < 0 || (tk->reg[x].perms & MM_X) == 0 || @@     if (x < 0 ||
+mmb-built-stack-not-writable @@ ../servers/mm/mmlib.c @@ s < 0 || (tk->reg[s].perms & MM_W) == 0) { @@ s < 0) {
+mmb-built-entry-lost @@ ../servers/mm/mmlib.c @@     m->child[t].entry = entry; @@     m->child[t].entry = entry & ~0xfffull;
+mmb-badge-good-after-built @@ ../servers/mm/mmlib.c @@         m->child[i].build != MM_BUILD_OPEN) { @@         m->child[i].build == MM_BUILD_NONE) {
+mmb-cancel-keeps-builder @@ ../servers/mm/mmlib.c @@         m->child[c].build = MM_BUILD_DONE; @@         (void)0;
+mmb-orphan-keeps-builder @@ ../servers/mm/mmlib.c @@ build_end(m, c); /* before its own end is heard of */ @@ (void)0;
+mmb-roots-cancel-leaves-the-map @@ ../servers/mm/mmlib.c @@         if (w->kind == MM_WK_MAP && w->task == t && !w->gone) { @@         if (w->kind == MM_WK_NONE && w->task != 0) {
+mmb-page-failed-leaves-the-record @@ ../servers/mm/mmlib.c @@         run_undo(m, &one); @@         (void)one;
+mmb-page-no-eviction @@ ../servers/mm/mmlib.c @@     evict_for(m, tk->tree, 1); /* a page's */ @@     (void)0;
+mmb-page-no-room-for-tables @@ ../servers/mm/mmlib.c @@         evict_n(m, tk->tree + 1u, m->tables_short); /* the page's tables */ @@         (void)0;

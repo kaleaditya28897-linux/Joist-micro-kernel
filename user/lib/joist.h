@@ -130,6 +130,8 @@ struct j_msg {
  * NULL for none. */
 static inline uint64_t j_ipc_buffer(void *page);
 #define J_CAPS1(slot, mask) (1u | (uint64_t)(slot) << 2 | (uint64_t)(mask) << 18)
+#define J_CAPS2(s0, m0, s1, m1) \
+    (2u | (uint64_t)(s0) << 2 | (uint64_t)(m0) << 18 | (uint64_t)(s1) << 22 | (uint64_t)(m1) << 38)
 #define J_CAPS_COUNT(caps)  ((unsigned)((caps) & 3u))
 #define J_CAPS_SLOT(caps, i) ((unsigned)(((caps) >> (2u + 20u * (i))) & 0xffffu))
 
@@ -268,6 +270,16 @@ static inline uint64_t j_obj_kill(uint64_t slot)
 static inline uint64_t j_cspace_grow(uint64_t leaf)
 {
     return j_sys4(J_SYS_CSPACE_GROW, leaf, 0, 0, 0);
+}
+/* The same for the task in slot `task` (which needs J_R_CONTROL; 0036): its
+ * table gets the leaf, its quota pays. On the wire: the slot plus one. */
+static inline uint64_t j_cspace_grow_task(uint64_t leaf, uint64_t task)
+{
+    return j_sys4(J_SYS_CSPACE_GROW, leaf, task + 1u, 0, 0);
+}
+static inline uint64_t j_cspace_shrink(uint64_t leaf)
+{
+    return j_sys4(J_SYS_CSPACE_SHRINK, leaf, 0, 0, 0);
 }
 /* A frame capability's size in pages, or 0 if slot isn't a frame (R10 is
  * then the object's identity: j_cap_ident). */

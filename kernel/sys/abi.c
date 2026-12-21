@@ -209,7 +209,13 @@ int abi_syscall(struct abi_env *env, uint32_t t)
         e = joist_obj_kill(k, cs, slot_arg(a0));
         break;
     case ABI_CSPACE_GROW:
-        e = joist_cspace_grow(k, cs, u32_arg(a0));
+        /* The task's slot plus one (0036): 0 is the caller's own table, as
+         * before there was a second argument; anything past the table is out
+         * of range, never JOIST_SLOT_NONE. */
+        e = joist_cspace_grow_task(k, cs, u32_arg(a0),
+                                   a1 == 0                                  ? JOIST_SLOT_NONE
+                                   : a1 - 1u < (uint64_t)JOIST_CSPACE_SLOTS ? (joist_slot)(a1 - 1u)
+                                                                            : JOIST_CSPACE_SLOTS);
         break;
     case ABI_CSPACE_SHRINK:
         e = joist_cspace_shrink(k, cs, u32_arg(a0));

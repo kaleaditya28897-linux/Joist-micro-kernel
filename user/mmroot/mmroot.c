@@ -21,10 +21,12 @@
  *
  * With a third module, pagerd, and mmclient built with MMC_FILES (the
  * selftest mmroot-files; Phase 7 step 6), it runs the fork of file mappings
- * alone: MMC_FFORK over a synthetic pager's files. */
+ * and a child built from files alone: MMC_FFORK and MMC_FBUILD over a
+ * synthetic pager's files. */
 #define TEST_NAME "mm"
 #include "../lib/testroot.h"
 #include "../lib/mmhost.h"
+#include "../lib/build.h"
 
 void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t nmods,
             uint64_t first_free);
@@ -661,7 +663,145 @@ static void test_trees(void)
     j_puts("mm: trees ok\n");
 }
 
+/* The record of the one child the root has started. */
+static unsigned the_kid(void)
+{
+    unsigned b = NRECS;
+    for (unsigned i = 0; i < NRECS; i++) {
+        if (recs[i].live && recs[i].kid) {
+            check(b == NRECS, "the root started more than one child");
+            b = i;
+        }
+    }
+    check(b != NRECS, "the root didn't start the child");
+    return b;
+}
+
+/* The root's own builder (Phase 7 step 7), for a task it made and handed to
+ * mm with nothing in it: once a task, only an empty one; built, refusing
+ * what a builder refuses, kept, run. cancel: cancelled part built instead,
+ * the task then the root's to destroy. */
+static void root_build(int cancel)
+{
+    uint64_t task = slot_new(), s = slot_new();
+    for (unsigned i = 1; i < 6u; i++) {
+        (void)slot_new(); /* s + 1 ... s + 5 (bt_run's) */
+    }
+    must(j_task_create(DONATION, task), "task_create (empty)");
+    uint64_t at = MM_S_ROOT + nclients++;
+    must(j_cap_give(mm_task, task, at, J_R_ALL), "cap_give (an empty task, to mm)");
+    struct j_msg m = ask(MM_REQ_ADOPT, at);
+    check(m.r[0] == MM_OK, "mm's ADOPT of an empty task failed");
+    uint64_t badge = m.r[1];
+    check(bt_req(mm_root, MM_REQ_BUILDER_DONE, badge, MM_CLONE_KEEP, 0, 0) == MM_E_STATE, "kept, with no builder");
+    m = ask(MM_REQ_BUILDER, badge);
+    check(m.r[0] == MM_OK && J_CAPS_COUNT(m.caps) == 1 && J_CAPS_SLOT(m.caps, 0) == rx0, "mm's BUILDER failed");
+    uint64_t b = slot_new();
+    must(j_cap_derive(rx0, b, J_R_SEND), "cap_derive (a builder)");
+    must(j_cap_delete(rx0), "cap_delete (a builder, received)");
+    m = ask(MM_REQ_BUILDER, badge);
+    check(m.r[0] == MM_E_STATE && J_CAPS_COUNT(m.caps) == 0, "a second builder for one task");
+    check(bt_req(mm_root, MM_REQ_BUILDER, 0, 0, 0, 0) == MM_E_RANGE &&
+              bt_req(mm_root, MM_REQ_BUILDER, MM_MAX_TASKS + 1u, 0, 0, 0) == MM_E_RANGE &&
+              bt_req(mm_root, MM_REQ_BUILDER, MM_MAX_TASKS, 0, 0, 0) == MM_E_STATE,
+          "a builder for no task");
+    uint64_t r = bt_build(b, 0x726f6f74u, 0);
+    if (r == 0) {
+        r = bt_refusals(b, (void *)(uintptr_t)(HOST_VIEW_VA - J_PAGE)); /* (nothing mapped there) */
+    }
+    if (r != 0) {
+        j_puts("mm: the root's builder failed at step ");
+        j_putu(r);
+        j_puts("\n");
+    }
+    check(r == 0, "the root's builder failed");
+    m = (struct j_msg){.r = {MM_REQ_BUILDER_DONE, badge, MM_CLONE_KEEP, 0}};
+    must(j_call(mm_root, &m, J_FOREVER), "call (mm)");
+    check(m.r[0] == MM_E_STATE, "a task not built was kept");
+    if (!cancel) {
+        check(bt_req(b, MM_REQ_BUILT, BT_ENTRY, BT_SP, 0, 0) == MM_OK && bt_dead(b), "BUILT failed");
+    }
+    m = (struct j_msg){.r = {MM_REQ_BUILDER_DONE, badge, cancel ? MM_CLONE_CANCEL : MM_CLONE_KEEP, 0}};
+    must(j_call(mm_root, &m, J_FOREVER), "call (mm)");
+    check(m.r[0] == MM_OK && bt_dead(b) && m.r[1] == (cancel ? 0 : BT_ENTRY) && m.r[2] == (cancel ? 0 : BT_SP),
+          "mm's BUILDER_DONE failed");
+    expect_mm(1, ANY_FREE, "mm's records with the root's built task are wrong");
+    if (!cancel) {
+        r = bt_run(task, s, BT_ENTRY, BT_SP, 0x726f6f74u);
+        if (r != 0) {
+            j_puts("mm: the built task failed at step ");
+            j_putu(r);
+            j_puts("\n");
+        }
+        check(r == 0, "the root's built task didn't run as it should");
+    }
+    must(j_ipc_buffer(0), "ipc_buffer (none)");
+    must(j_task_destroy(task), "task_destroy (built)");
+    must(j_cap_delete(task), "cap_delete (built)");
+    must(j_cap_delete(b), "cap_delete (a builder)");
+    finish_all();
+}
+
+/* Phase 7 step 7: a child made empty and built through its builder
+ * (mmclient's MMC_BUILD says what is checked). At its mark the client has a
+ * child it forked and one pending, part built, whose builder the first
+ * holds too. The client goes: mm destroys the pending one and its builder
+ * with it, and keeps the other, which can't build any more. */
+static void test_build(void)
+{
+    struct worker k = client(MMC_BUILD);
+    at_mark(&k, 1, "the building client failed");
+    expect_mm(3, ANY_FREE, "mm's records with a child being built are wrong");
+    expect_spaces(3, "a child being built has no space, or an earlier one's is left");
+    unsigned b = the_kid();
+    must(j_task_destroy(k.task), "task_destroy (the building client)");
+    sweep();
+    expect_mm(1, ANY_FREE, "the child being built wasn't destroyed with its parent, or more went");
+    expect_spaces(1, "the child being built is left, or more went");
+    struct work *bw = recs[b].w;
+    check(kid_cmd(bw, MMC_C_BREQ, MM_REQ_PAGE, BT_DATA + 2u, MM_W) == MM_E_STATE &&
+              kid_cmd(bw, MMC_C_BREQ, MM_REQ_BUILT, BT_ENTRY, BT_SP) == MM_E_STATE,
+          "a builder outlived its child");
+    (void)kid_cmd(bw, MMC_C_EXIT, 0, 0, 0);
+    finish_all();
+    root_build(0);
+    root_build(1);
+    root_build(0);
+    j_puts("mm: build ok\n");
+}
+
 #ifdef MMC_FILES
+/* Phase 7 step 7: a child built with its text and data from pagerd's files,
+ * and one cancelled while a request on its builder waits for the pager
+ * (mmclient's MMC_FBUILD), which the root hangs at the client's mark. */
+static void test_build_files(void)
+{
+    struct pager g = pager_new(0, 0);
+    next_pager_ep = g.ep;
+    struct worker k = client(MMC_FBUILD);
+    at_mark(&k, 1, "a child built from files failed");
+    expect_mm(4, ANY_FREE, "mm's records with a child being built are wrong"); /* (the pager's too) */
+    MMC_W(g.w, PGD_HANG) = 1;
+    go_on(&k, 1);
+    serve(&k, 99);
+    if (k.w->count != 2 || k.w->arg != 0) {
+        j_puts("mm: failed at step ");
+        j_putu(k.w->arg);
+        j_puts("\n");
+    }
+    check(k.w->count == 2 && k.w->arg == 0, "a child cancelled while its builder waited for a pager failed");
+    must(j_task_destroy(k.task), "task_destroy (the building client)");
+    for (unsigned i = 0; i < NRECS; i++) {
+        rec_free(i);
+    }
+    sweep();
+    pager_kill(&g);
+    sweep();
+    expect_mm_soon(0, POOL_PAGES, "a page wasn't given back with every task and the pager gone", WAIT_ROUNDS, SHORT_NS);
+    expect_spaces(0, "a space is left");
+    j_puts("mm: build from files ok\n");
+}
+
 /* Phase 7 step 6, item 2: a fork of file mappings, MAP_SHARED and
  * MAP_PRIVATE, of pagerd's files (mmclient's MMC_FFORK says what the two
  * tasks write and read). The root plays the pager's part between its marks:
@@ -769,6 +909,8 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     }
     test_fork_files();
     test_fork_files(); /* again: every index, slot and page used a second time */
+    test_build_files();
+    test_build_files();
     test_basic();
     j_puts("mm: all ok\n");
     j_exit(0);
@@ -787,6 +929,7 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     test_orphan();
     test_quota();
     test_region();
+    test_build();
     test_trees();
     /* Again, so that badges and table runs are used a second time. */
     test_basic();

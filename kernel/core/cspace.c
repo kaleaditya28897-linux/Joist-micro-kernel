@@ -209,8 +209,25 @@ struct joist_cap *joist__slot(struct joist_kernel *k, uint32_t cs, joist_slot sl
 
 joist_err joist_cspace_grow(struct joist_kernel *k, joist_cspace cs, uint32_t index)
 {
+    return joist_cspace_grow_task(k, cs, index, JOIST_SLOT_NONE);
+}
+
+joist_err joist_cspace_grow_task(struct joist_kernel *k, joist_cspace cs, uint32_t index,
+                                 joist_slot task_slot)
+{
     struct joist_cspace_state *s;
     joist_err e = get_space(k, cs, &s);
+    if (e == JOIST_OK && task_slot != JOIST_SLOT_NONE) {
+        /* Another task's table (0036), under CONTROL over it, as cap_give:
+         * a live task object names a space that is live and not dying. From
+         * here on cs is that task: its table grows and its quota pays. */
+        uint32_t obj;
+        e = joist__control_cap(k, cs, task_slot, JOIST_OBJ_TASK, &obj);
+        if (e == JOIST_OK) {
+            cs = k->obj[obj].target - 1u;
+            s = &k->cs[cs];
+        }
+    }
     if (e != JOIST_OK) {
         return e;
     }

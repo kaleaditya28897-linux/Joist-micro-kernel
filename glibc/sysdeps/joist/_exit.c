@@ -27,18 +27,25 @@
 #include <sysdep.h>
 #include <sys/wait.h>
 #include "joist-ports.h"
+#if IS_IN (rtld)
+# undef JOIST_FORK_TIMING	/* (the stamps are _Fork.c's, not ld.so's) */
+#endif
+#include "joist-forktime.h"
 
 void
 _hurd_exit (int status)
 {
+  FORK_TIME (FT_C_EXIT);
   if (_hurd_ports != NULL)
     /* Give the proc server our exit status.  */
     __USEPORT (PROC, __proc_mark_exit (port, status, 0));
+  FORK_TIME (FT_C_MARKED);
   /* Joist: and the program's starter, if it has one (a bootstrap port:
      user/glibcroot, which is no client of the process server and learns
      the status here, with a proc server or without; Phase 7 step 4).  */
   __joist_report_exit (status);
 
+  FORK_TIME (FT_C_END);
   /* Commit suicide.  */
   __task_terminate (__mach_task_self ());
 

@@ -463,8 +463,39 @@ int main(void)
             e = joist_task_create(&k, cs, any(3), b);
             break;
         case 7:
-            e = joist_cspace_grow(&k, cs, any(JOIST_CNODE_ROOT));
+        {
+            /* 0036: for nobody (cs's own table), or for the task slot a
+             * names, which may be cs itself. One leaf and one unit of the
+             * space grown, nothing of the other; only through CONTROL. */
+            uint32_t leaf = any(JOIST_CNODE_ROOT);
+            joist_slot ts = any(1) == 0 ? JOIST_SLOT_NONE : a;
+            const struct joist_cap *tc = cs < JOIST_MAX_CSPACES ? joist__slot_c(&k, cs, a) : NULL;
+            int ctl = tc != NULL && tc->obj != 0 && tc->type == JOIST_OBJ_TASK &&
+                      (tc->rights & JOIST_R_CONTROL) != 0 && !k.obj[tc->obj - 1u].dead;
+            uint32_t target = ts == JOIST_SLOT_NONE ? cs + 1u : ctl ? k.obj[tc->obj - 1u].target : 0;
+            uint32_t q0[JOIST_MAX_CSPACES];
+            uint32_t c0[JOIST_MAX_CSPACES];
+            uint32_t l0[JOIST_MAX_CSPACES];
+            for (uint32_t i = 0; i < JOIST_MAX_CSPACES; i++) {
+                q0[i] = k.cs[i].quota;
+                c0[i] = k.cs[i].charged;
+                l0[i] = leaf < JOIST_CNODE_ROOT ? k.cs[i].leaf[leaf] : 0;
+            }
+            e = joist_cspace_grow_task(&k, cs, leaf, ts);
+            __CPROVER_assert(e != JOIST_OK || ts == JOIST_SLOT_NONE || ctl,
+                             "0036: another task's table grown only through CONTROL over it");
+            __CPROVER_assert(e != JOIST_OK || (leaf != 0 && leaf < JOIST_CNODE_ROOT),
+                             "0036: a leaf of the table");
+            for (uint32_t i = 0; i < JOIST_MAX_CSPACES; i++) {
+                uint32_t one = e == JOIST_OK && target == i + 1u ? 1u : 0u;
+                __CPROVER_assert(k.cs[i].quota == q0[i] - one && k.cs[i].charged == c0[i] + one,
+                                 "0036: the target pays, nobody else");
+                __CPROVER_assert(leaf >= JOIST_CNODE_ROOT ||
+                                     (one ? l0[i] == 0 && k.cs[i].leaf[leaf] != 0 : k.cs[i].leaf[leaf] == l0[i]),
+                                 "0036: the target's table gains the leaf, no other changes");
+            }
             break;
+        }
         case 8:
             e = joist_cspace_shrink(&k, cs, any(JOIST_CNODE_ROOT));
             break;

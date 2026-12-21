@@ -48,7 +48,9 @@ enum {
                                          * new one replacing it; 0 pages withdraws it) */
     MM_REQ_CLONE_DONE,                  /* the child's id, MM_CLONE_KEEP or _CANCEL: the
                                          * parent's fork finished (its child's thread runs)
-                                         * or given up (mm destroys the child) */
+                                         * or given up (mm destroys the child) -> for a
+                                         * TASK_NEW's child kept, r[1] the entry and r[2]
+                                         * the stack pointer its BUILT gave */
     /* Regions (0030), each named by the slot of the caller's space that
      * holds it. A fork's child has its parent's, copied, at the same slots. */
     MM_REQ_REGION_NEW,                  /* first page (on a 512-page table), tables |
@@ -65,9 +67,37 @@ enum {
                                          * pager capability in the message (an endpoint
                                          * capability: its badge names the file, and
                                          * MM_PAGER_W in it allows MAP_SHARED writes) */
-    MM_REQ_SYNC                         /* va page, pages (msync): the dirty pages of a
+    MM_REQ_SYNC,                        /* va page, pages (msync): the dirty pages of a
                                          * MAP_SHARED region written back; the answer when
                                          * they are */
+    /* An empty child, built by somebody else (Phase 7 step 7; the plan's
+     * "Step 7: the design", item 3). */
+    MM_REQ_TASK_NEW,                    /* -> r[1] the child's id, and two capabilities in
+                                         * the reply's caps: the task (CONTROL, GRANT), then
+                                         * its builder (SEND, GRANT: MM_BUILDER_BADGE). As
+                                         * CLONE with nothing copied: pending until
+                                         * MM_REQ_CLONE_DONE, which refuses to keep it
+                                         * (MM_E_STATE, still pending) until it is BUILT. A
+                                         * caller without two receive slots free loses a
+                                         * capability (J_LOST) and can still cancel by id */
+    /* On a builder only, beside MM_REQ_MAP_ANON and MM_REQ_MAP_FILE, which
+     * act on the child's memory there; any other request, MM_E_RANGE; a
+     * builder no longer good, MM_E_STATE. */
+    MM_REQ_PAGE,                        /* va page, permissions (not MM_NONE), its 4 KiB in
+                                         * the IPC buffer, all 512 words: one page of
+                                         * anonymous memory holding them; in an anonymous
+                                         * region of the child's with the same permissions
+                                         * and no page there yet, or, outside its regions,
+                                         * a region of its own. Any other number of words,
+                                         * or words lost (the sender's page not readable):
+                                         * MM_E_RANGE. (With no buffer registered the
+                                         * sender's call itself fails, J_E_RANGE.) */
+    MM_REQ_BUILT                        /* the entry, the stack pointer (addresses, not
+                                         * pages): in an executable region, and just past a
+                                         * byte of a writable one, else MM_E_RANGE;
+                                         * MM_E_STATE while a MAP_FILE of the child's still
+                                         * waits for its pager. The builder does nothing
+                                         * more */
 };
 /* A pager capability's badge bit that allows writing the file through a
  * MAP_SHARED mapping (0033: "with or without write permission"). mm keys the
@@ -100,8 +130,16 @@ enum {
                                          * r[2] dirty pages lost (their server dead),
                                          * r[3] servers seen dead by a dead-name notice |
                                          * write-backs the pager refused << 32 */
-    MM_REQ_TIMING                       /* a build with MM_TIMING only: mm prints the medians
-                                         * of a helped fault's steps (mm.c) */
+    MM_REQ_TIMING,                      /* a build with MM_TIMING or JOIST_FORK_TIMING only: mm
+                                         * prints the medians of a helped fault's steps, or
+                                         * each clone's (mm.c) */
+    MM_REQ_BUILDER,                     /* (Phase 7 step 7) the badge of a task adopted and
+                                         * still empty -> a builder for it (SEND, GRANT) in
+                                         * the reply's caps. One a task, ever */
+    MM_REQ_BUILDER_DONE                 /* the badge, MM_CLONE_KEEP or _CANCEL -> r[1] the
+                                         * entry, r[2] the stack pointer. KEEP: MM_E_STATE
+                                         * until it is BUILT. CANCEL: the builder ends; the
+                                         * task is the root's to destroy */
 };
 
 #define MM_ROOT_BADGE 0x7fff0000u /* above any task's (a task's is its index plus one) */
@@ -122,6 +160,17 @@ enum {
 #define MM_IS_FILE_BADGE(b)   ((b) >> 56 == 1u)
 #define MM_FILE_BADGE_FILE(b) ((uint32_t)((b) & 0xffu))
 #define MM_FILE_BADGE_GEN(b)  (((b) >> 8) & 0xffffffffffffull)
+
+/* A builder (Phase 7 step 7): a capability to mm that fills one empty task's
+ * memory, and does nothing else. A range apart from tasks', files', the
+ * root's and the helpers'; the generation is the task index's (MM_ID's), so
+ * one from an earlier task never acts on a later one at the same index. It
+ * is good from TASK_NEW (or MM_REQ_BUILDER) until BUILT, the child's
+ * CLONE_DONE, or the child's or its parent's end. */
+#define MM_BUILDER_BADGE(t, gen) (2ull << 56 | (uint64_t)(gen) << 8 | (uint64_t)(t))
+#define MM_IS_BUILDER_BADGE(b)   ((b) >> 56 == 2u)
+#define MM_BUILDER_TASK(b)       ((uint32_t)((b) & 0xffu))
+#define MM_BUILDER_GEN(b)        (((b) >> 8) & 0xffffffffffffull)
 
 /* mm's helpers (0033; Phase 6 step 6): threads of mm's own, each with its
  * own context (MM_HELPER_PRIO, the fallback's; MM_HELPER_BUDGET in
@@ -192,6 +241,7 @@ enum {
     MM_S_RX = 5,      /* where a message's capability lands (MAP_FILE's pager capability) */
     MM_S_DEADN = 6,   /* a notification: dead-name notices of the pagers (0033), a bit a server */
     MM_S_NTMP = 7,    /* a badged capability to it, on its way to a registration */
+    MM_S_BUILD = 8,   /* a builder on its way out in a reply, deleted at the next message */
     MM_S_FREE = 16,   /* mm's own from here (the table runs it lends) ... */
     MM_S_ROOT = 64,   /* ... to here; from here, the root's (task capabilities) ... */
     MM_S_CHILD = 128, /* ... to here; from here, the tasks mm made (MM_MAX_TASKS) */
@@ -226,12 +276,15 @@ enum {
 #define MM_TABLE_PAGES 16u        /* pages lent to each task for its page tables */
 #endif
 #ifndef MM_CHILD_QUOTA
-#define MM_CHILD_QUOTA 32u        /* quota a task mm makes starts with, from mm's own: mm
+#define MM_CHILD_QUOTA 128u       /* quota a task mm makes starts with, from mm's own: mm
                                    * pays it and the task object (task_create's donation
                                    * plus one), and gets both back when the task goes. A
                                    * task pays one for each child's thread while that child
                                    * lives, so this bounds its live children too (8 was hit
-                                   * by the exit run: 2026-10-30) */
+                                   * by the exit run: 2026-10-30). 32 until Phase 7 step 7:
+                                   * a glibc child needs more (its leaves, 16 futex buckets,
+                                   * its threads' notifications, its signal and fault
+                                   * threads with their contexts, its own children's) */
 #endif
 
 #endif

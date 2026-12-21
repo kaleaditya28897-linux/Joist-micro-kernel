@@ -456,6 +456,14 @@ static joist_err sh_grow(uint32_t cs, uint32_t l)
     return JOIST_OK;
 }
 
+/* For the task that slot t of cs names (0036): its table, its quota. */
+static joist_err sh_grow_task(uint32_t cs, uint32_t l, uint32_t t)
+{
+    uint32_t obj;
+    joist_err e = sh_control(cs, t, JOIST_OBJ_TASK, &obj);
+    return e != JOIST_OK ? e : sh_grow(O[obj].target, l);
+}
+
 static joist_err sh_shrink(uint32_t cs, uint32_t l)
 {
     joist_err e = sh_space_ok(cs);
@@ -734,6 +742,7 @@ enum {
     OP_TASK_CREATE,
     OP_TASK_DESTROY,
     OP_GROW,
+    OP_GROW_TASK,
     OP_SHRINK,
     OP_SPLIT,
     OP_KILL,
@@ -743,7 +752,7 @@ enum {
 };
 static const char *const op_name[OP_COUNT] = {
     "obj_create", "derive", "mint", "delete", "task_create", "task_destroy", "grow",
-    "shrink",     "split",  "obj_kill",    "copy_batch",   "boot_frame"};
+    "grow_task",  "shrink",     "split",  "obj_kill",    "copy_batch",   "boot_frame"};
 #define N_ERR 15u
 static unsigned long coverage[OP_COUNT][N_ERR];
 static unsigned long batch_copied, batch_skipped, batch_stopped;
@@ -870,7 +879,14 @@ static int run_seed(uint64_t seed, unsigned long steps)
             op = pick(3) != 0 ? OP_GROW : OP_SHRINK;
             want = op == OP_GROW ? sh_grow(cs, l) : sh_shrink(cs, l);
             got = op == OP_GROW ? joist_cspace_grow(&k, cs, l) : joist_cspace_shrink(&k, cs, l);
-        } else if (roll < 54) {
+        } else if (roll < 53) {
+            /* A leaf for a task cs holds (0036). */
+            op = OP_GROW_TASK;
+            uint32_t l = pick(4) != 0 ? 1u : pick(JOIST_CNODE_ROOT + 1u);
+            uint32_t t = pick_slot(cs, pick(8) != 0 ? (uint8_t)JOIST_OBJ_TASK : 0);
+            want = sh_grow_task(cs, l, t);
+            got = joist_cspace_grow_task(&k, cs, l, t);
+        } else if (roll < 57) {
             op = OP_SPLIT;
             uint32_t s = pick_slot(cs, JOIST_OBJ_FRAME);
             uint32_t d = pick_dst(cs);
