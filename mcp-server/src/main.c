@@ -175,7 +175,7 @@ static cJSON *build_tools_array(void)
     {
         cJSON *props = cJSON_CreateObject();
         add_integer_prop(props, "phase",
-                         "Roadmap phase number (0-13) from section 11.");
+                         "Roadmap phase number (0-14) from section 11.");
         cJSON_AddItemToArray(tools,
             make_tool("get_phase",
                       "Return a roadmap phase and its exit criterion.",

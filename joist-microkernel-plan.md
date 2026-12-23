@@ -490,8 +490,8 @@ The riskiest phase in the plan, and the one most likely to overrun. It gets its 
 
 - IRQ, IO port, MMIO, DMA/IOMMU capabilities.
 - Bring up rumpdisk (storage), lwip or pfinet + netdde (networking), PCI arbiter, ACPI.
-- Run on a real x86_64 laptop.
-- **Exit:** boots from real disk, networking works, drivers survive restart tests.
+- Test the drivers in KVM on devices passed through to the guest (VFIO, with the IOMMU), and on QEMU's emulated devices; running on a real x86_64 machine moves to Phase 13 (the owner, 2026-12-23).
+- **Exit:** boots from a disk passed through to KVM, networking works on a passed-through network card, drivers survive restart tests.
 
 ### Phase 11 — Core server hardening (ongoing, 6+ months)
 
@@ -506,12 +506,46 @@ The riskiest phase in the plan, and the one most likely to overrun. It gets its 
 - Build Debian packages natively.
 - **Exit:** self-hosting (the system builds its own kernel, glibc, and Hurd).
 
-### Phase 13 — Native optimisation (later)
+### Phase 13 — Bare-metal build and testing (2–4 months)
+
+Added 2026-12-23 by the owner. Every phase before this one is built and tested in QEMU, KVM and containers (Phase 10's drivers on devices passed through to KVM). This phase moves the whole system onto real hardware before any optimisation, so that every later number and every claim of stability is a real machine's.
+
+- Run on a real x86_64 laptop (moved here from Phase 10): boot from its own disk, networking on its own card, the drivers' restart tests on real devices.
+- Build the whole system on bare metal: the kernel, glibc and the Hurd, by the self-hosting toolchain of Phase 12, on at least one real x86_64 machine; install and boot it from the machine's own disk, without a hypervisor.
+- Run every phase's tests on that machine: the kernel's selftests and fuzzing, IPC and memory-manager benchmarks (Phase 3-4's numbers measured again on hardware, beside the QEMU figures), the paging and glibc tests, the Hurd boot chain, the resilience harness (Phase 9) and the drivers' restart tests (Phase 10).
+- Repeat Phase 11's 72-hour SMP soak on real multi-core hardware, with real interrupts and timers.
+- Record what differs from the virtual machines (timing, interrupt ordering, devices, firmware) and fix it, or record why not.
+- **Exit:** the exit run: on real hardware, a system built on that hardware boots from its own disk and passes every earlier phase's exit criterion and the full test suite again; the 72-hour SMP soak passes there.
+
+### Phase 14 — Native optimisation (later)
 
 - Profile hot RPC paths (`io_read`, `io_write`, `dir_lookup`, `stat`) and give them native fast paths or shared-memory protocols.
 - Only after reliability and resilience exit criteria are met.
 
 **Rough total:** the listed estimates sum to roughly 21–33 months of work for Phases 0–8 (shell prompt), and that is the optimistic reading — for one person working part-time, 3–5 years to a shell prompt is the realistic figure. Say so up front rather than discovering it in year two. Phases 0–8 is the first big milestone; everything after it is open-ended.
+
+**Revised 2026-12-23, from the pace so far.** The figures above are the original estimates (2026-09-23) and stay as written. Phases 0–6 took 10 weeks against 15–23 months estimated:
+
+| Phase | Estimated | Took | Dates |
+|---|---|---|---|
+| 0 | 1–2 months | 9 days | 2026-09-23 – 10-01 |
+| 1 | 1–2 months | 3 days | 10-01 – 10-04 |
+| 2 | 2–3 months | 1 day | 10-04 – 10-05 |
+| 3 | 3–4 months | 2 weeks | 10-06 – 10-19 |
+| 4 | 2–3 months | 11 days | 10-20 – 10-30 |
+| 5 | 2–3 months | 3 weeks | 10-30 – 11-20 |
+| 6 | 2–3 months | 12 days | 11-20 – 12-02 |
+| 7 | 3–5 months | 3 weeks so far (step 7 of 11) | 12-02 – |
+
+Each phase has run about 6 to 20 times faster than estimated, and the later ones are slower than the early ones as the system they test grows. The revised figures assume the same way of working and a pace of 4 to 8 times the original estimates, slower where real hardware is needed:
+
+- Phase 7: done by mid- to late January 2027 (4–7 more weeks).
+- Phases 8–9: 2–4 months; a shell prompt (Phase 8) around March–May 2027.
+- Phase 10: 2–4 months; drivers on passed-through devices need a host with an IOMMU and spare devices, and will not speed up the way the rest has.
+- Phases 11–12: 3–6 months, open-ended as before.
+- Phase 13 (bare metal): 2–4 months; it depends on hardware and on the owner's time at the machine.
+
+These are a forecast from ten weeks of data, not a commitment; each phase's exit record compares them with what happened.
 
 ---
 

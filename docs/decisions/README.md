@@ -122,9 +122,15 @@ Each entry has its own open items; the ones that block the earliest work:
   from the Phase 1 model and new measurements. Item 4's two-level table is
   copied leaf by leaf, which is what 0011's capability-copy loop needs. The
   amendment also replaces bare `Send` with deferred replies.
-- 0007's fault-reply read-ahead question and 0008's delegated-range escape
-  hatch are both Phase 4 performance decisions that glibc will be written
-  against. Neither can wait for Phase 11.
+- ~~0008's delegated-range escape hatch~~: settled by 0030, the region
+  capability, built and measured in Phase 5 (`docs/phase5-exit.md`: a
+  `malloc`-like churn 2 to 8.7 times cheaper than requests to `mm`);
+  glibc's `malloc` runs on it.
+- 0007's fault-reply read-ahead: still open, on purpose. 0033 kept one page
+  a request so the simple protocol is measured first; read-ahead waits for a
+  measurement that shows it is needed. It no longer blocks glibc, which is
+  written against one page a request; it belongs with Phase 8's ext2fs
+  measurements or Phase 14's fast paths.
 - 0012's device-interface conclusion rests on a boot trace with known coverage
   gaps. Re-check after a real boot trace. 0014 adds the network packet path
   (today a deep Mach message queue) to its design items.
