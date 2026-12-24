@@ -138,3 +138,34 @@ thread, a few KiB of it used): about four threads in 32 MiB. The owner
 kept overcommit (2026-11-10); a fault refused for the ceiling becomes a
 signal the program can see (SIGSEGV, or SIGBUS) when signals come
 (Phase 7), which this decision's priority check already names.
+
+## Amendment, 2026-12-23: room for a program's code at its ceiling (accepted)
+
+Since Phase 7 step 7 a program's text and read-only data are `mm`'s cache
+of its file, charged to its tree, not pages of its own. The rule of
+2026-11-27 (Phase 6 step 6: at its own ceiling a tree's clean cached pages
+are evicted first) then lets anonymous pages push out the tree's own code.
+At the ceiling the threads that would deliver the refused fault's signal
+fault on their code, nothing can be evicted for it, and the program hangs
+instead of taking SIGBUS (`sigoom`).
+
+**The last pages of every tree's ceiling are for cached file pages
+only.** An anonymous page (a fault, a copy-on-write copy, `REGION_GROW`, a
+builder's `PAGE`) is refused when it would leave the tree fewer than
+`MM_FILE_RESERVE` pages below its ceiling: 64 by default, at most a quarter
+of the ceiling. A cached page of a file may use them, evicting the tree's
+other clean cached pages first as before. So a program at its ceiling can
+always bring its code back, and the refused fault becomes its signal.
+
+- Everything else is as before: overcommit (the amendment of 2026-11-10),
+  the pool-wide eviction of anyone's cache, the counts per tree.
+- The tree's usable anonymous memory is that much smaller: 256 KiB of a
+  tree's ceiling at the default.
+- Dirty pages of a `MAP_SHARED` file count as cached pages; they are written
+  back before their room is used again.
+
+Verified by: a unit test (a tree filled with anonymous pages to its
+reserve, its file pages then evicted and faulted back), the refinement
+test's abstract machine with the reserve, mutations (the reserve not
+checked; checked for file pages too; not capped at a quarter), and
+`sigoom` passing on 1 and 2 CPUs.

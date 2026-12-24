@@ -209,6 +209,9 @@ rtld_hidden_proto (__joist_report_exit)
 /* The program's pid from the bootstrap port, when there is no proc server
    (joist-special.c): the message's id; the call, 0 if none came.  */
 #define JOIST_BOOT_PID 0x4a4f0002u
+/* execve's: the process goes on in another task (joist-special.c).  */
+#define JOIST_BOOT_EXEC 0x4a4f0003u
+extern void __joist_report_exec (void) attribute_hidden;
 extern int __joist_ask_pid (void);
 rtld_hidden_proto (__joist_ask_pid)
 rtld_hidden_proto (__joist_sc_keep)

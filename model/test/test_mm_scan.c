@@ -50,10 +50,16 @@ static double now_ns(void)
 }
 
 /* A helper's calls answered at once: every page of the file holds its number. */
+#define S_DRAIN_JOBS 1000000u /* (as test_mm.c's DRAIN_ROUNDS: a bound, not a limit any test meets) */
 static void s_drain(void)
 {
     struct mm_job j;
+    unsigned jobs = 0;
     while (mm_helper_take(&sm, 0, &j)) {
+        if (++jobs > S_DRAIN_JOBS) {
+            JT_CHECK(jobs <= S_DRAIN_JOBS); /* the helper never ran out of work */
+            return;
+        }
         struct mm_jobres r = {0};
         if (j.op == MM_PG_HELLO) {
             r.size = 1024u * 4096u;
@@ -118,4 +124,36 @@ JT_TEST(mm_file_eviction_scan_cost)
         }
     }
     JT_CHECK(mm_check(&sm, NULL, 0) == 0);
+}
+
+/* The reserve's size (0028's amendment of 2026-12-23): MM_FILE_RESERVE, 64,
+ * of a ceiling of 256 pages and more; a quarter of a smaller one. In this
+ * file for its pool of 1200 pages (test_mm.c's has 48). A tree with that
+ * ceiling writes anonymous pages until one is refused: how many it got. */
+_Static_assert(MM_FILE_RESERVE == 64u, "the decision's default");
+
+static uint64_t anon_until_refused(uint64_t ceil)
+{
+    static const struct mm_kops k = {.map = s_ok, .unmap = s_unmap, .protect = s_protect, .page = s_page,
+                                     .del = s_del};
+    mm_init(&sm, &k);
+    uint32_t t;
+    if (mm_add_frame(&sm, 1, SCAN_POOL) != MM_OK || mm_task_add(&sm, 100, &t) != MM_OK ||
+        mm_set_limit(&sm, t, 0, ceil, MM_MAX_TASKS) != MM_OK || mm_map_anon(&sm, t, 0x1000, 1000, MM_W) != MM_OK) {
+        return UINT64_MAX;
+    }
+    uint64_t n = 0;
+    while (n < 1000u && mm_fault(&sm, t, 0x1000 + n, MM_ACCESS_WRITE) == 1) {
+        n++;
+    }
+    return sm.tree[sm.task[t].tree].pages == n && mm_check(&sm, NULL, 0) == 0 ? n : UINT64_MAX;
+}
+
+JT_TEST(mm_file_reserve_is_64_pages_and_a_quarter_of_a_small_ceiling)
+{
+    JT_CHECK(anon_until_refused(400) == 336u && anon_until_refused(1000) == 936u);
+    JT_CHECK(anon_until_refused(257) == 193u && anon_until_refused(256) == 192u); /* a quarter is 64 */
+    JT_CHECK(anon_until_refused(255) == 192u && anon_until_refused(100) == 75u);  /* 63, 25 */
+    JT_CHECK(anon_until_refused(8) == 6u && anon_until_refused(7) == 6u && anon_until_refused(4) == 3u);
+    JT_CHECK(anon_until_refused(3) == 3u && anon_until_refused(1) == 1u && anon_until_refused(0) == 0u);
 }

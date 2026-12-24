@@ -456,7 +456,13 @@ joist_mig_win_result (const struct joist_mig_win *w, unsigned int i,
 }
 
 /* A server stub's in array that came through the window: memory of its
-   own, freed when the stub returns (its cleanup).  */
+   own, freed when the stub returns (its cleanup).  The kernel's copy
+   writes only pages inside a live region of the server's space (0032),
+   which libc's vm_allocate memory is not: it is the window region's
+   (joist_mig_window_allocate), as a client's write window is.  (Until
+   Phase 7 step 7 it was joist_mig_allocate's, and every copy copied
+   nothing: the stub answered MIG_BAD_ARGUMENTS, and fd-write.c's writes
+   went in pieces of 4 KiB.)  */
 struct joist_mig_ool
 {
   void *p;
@@ -468,7 +474,7 @@ joist_mig_ool_free (struct joist_mig_ool *o)
 {
   if (o->p != NULL)
     {
-      joist_mig_deallocate (o->p, o->n);
+      joist_mig_window_free (o->p, o->n);
       o->p = NULL;
     }
 }
@@ -480,7 +486,7 @@ joist_mig_ool_read (struct joist_mig_ool *o, uint64_t off)
 {
   if (o->n == 0 || o->n > JOIST_MIG_WINDOW_MAX || off > JOIST_MIG_WINDOW_MAX)
     return -1;
-  o->p = joist_mig_allocate (o->n);
+  o->p = joist_mig_window_allocate (o->n);
   if (o->p == NULL)
     return -1;
   for (size_t at = 0; at < o->n;)

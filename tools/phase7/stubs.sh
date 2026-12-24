@@ -14,8 +14,13 @@
 #                         item 4's list)
 #   OUT/procstub.elf      user/procstub: process.defs (step 5's: built here
 #                         so that it stays building; no step 4 test uses it)
+#   OUT/execstub.elf      user/execstub: exec.defs' exec_exec_paths (step 7)
+#   OUT/execstub-slow.elf the same built with -DEXECSTUB_TEST_DELAYS: late
+#                         or silent when a request's first argument asks
+#                         (the execlimits selftest's exec server)
 #   OUT/fsroot.o          glibcroot's side (GLIBC_FS): stubreg.defs' server, by
-#                         which a stub hands the root its first port
+#                         which a stub hands the root its first port, and
+#                         fs.defs' user stubs (its file_exec_paths)
 #
 # A routine a stub doesn't define is answered MIG_BAD_ID (EOPNOTSUPP to
 # glibc; 0034: "a missing piece shows as an error, never as a wrong
@@ -31,6 +36,7 @@
 #   STUBFS_SRC (environment): stubfs's sources from there, not user/stubfs
 #   PROCSTUB_CFLAGS (environment): more flags for procstub
 #              (-DJOIST_FORK_TIMING: glibc/sysdeps/joist/joist-forktime.h)
+#   EXECSTUB_CFLAGS, EXECSTUB_SRC (environment): execstub's the same way
 #   PROCSTUB_SRC (environment): procstub's the same way
 #              (tools/phase7/mutants.sh: a mutant's copy)
 set -eu
@@ -67,6 +73,7 @@ stub() { # NAME "DEFS..." [OUTNAME "SOURCES..." "FLAGS..." "LIBS..."]
     P=$repo/user/$name
     [ "$name" = stubfs ] && P=${STUBFS_SRC:-$P}
     [ "$name" = procstub ] && P=${PROCSTUB_SRC:-$P}
+    [ "$name" = execstub ] && P=${EXECSTUB_SRC:-$P}
     G=$OUT/gen-$out
     rm -rf "$G"
     mkdir -p "$G"
@@ -88,11 +95,28 @@ stub() { # NAME "DEFS..." [OUTNAME "SOURCES..." "FLAGS..." "LIBS..."]
         -sheader /dev/null < stubreg.udefsi)
     # shellcheck disable=SC2086
     "$CC" $CFLAGS $INC -c "$G/stubregUser.c" -o "$G/stubregUser.o"
+    if [ "$name" = stubfs ]; then
+        # stubfs's call to execstub (Phase 7 step 7, the design's item 5):
+        # exec.defs' user stubs under a prefix of its own, each Call
+        # bounded by a waittime of 10 s (STUBFS_EXEC_WAIT_MS: another, for
+        # tools/phase7/mutants.sh's mutants of it alone).
+        wms=${STUBFS_EXEC_WAIT_MS:-10000}
+        clang -E -x c -nostdinc -I"$W/headers/include" -I"$SR/usr/include" -D__x86_64__ \
+            "$D/exec.defs" | sed -e 's/^subsystem exec 30000;/&\nuserprefix stubfs_;\nwaittime '"$wms"';/' \
+            > "$G/exec.udefsi"
+        grep -q "^waittime $wms;" "$G/exec.udefsi" || { echo "$0: exec.defs' subsystem line not found" >&2; exit 1; }
+        (cd "$G" && "$MIGCOM" -user execUser.c -header exec_U.h -server /dev/null \
+            -sheader /dev/null < exec.udefsi)
+        # shellcheck disable=SC2086
+        "$CC" $CFLAGS $INC -c "$G/execUser.c" -o "$G/execUser.o"
+        objs="$objs $G/execUser.o"
+    fi
     own=""
     for c in $srcs; do
         # shellcheck disable=SC2086
-        "$CC" $CFLAGS $flags $INC -c "$P/$c" -o "$G/${c%.c}.o"
-        own="$own $G/${c%.c}.o"
+        o=$G/$(basename "${c%.c}").o
+        "$CC" $CFLAGS $flags $INC -c "$P/$c" -o "$o"
+        own="$own $o"
     done
     # The servers' routines nothing defines: MIG_BAD_ID (-303), each.
     # shellcheck disable=SC2086
@@ -135,6 +159,16 @@ stub stubfs "fs io" stubfs "stubfs.c fstree.c" "${STUBFS_CFLAGS:-}" "$HL/libpage
 stub stubfs "fs io" stubfs-extra "stubfs.c fstree.c" "-DSTUBFS_EXTRA ${STUBFS_CFLAGS:-}" "$HL/libpager.a"
 # procstub (Phase 7 step 5: its table is proctab.c, which the host tests).
 stub procstub "process" procstub "procstub.c proctab.c" "${PROCSTUB_CFLAGS:-}"
+# execstub (Phase 7 step 7: its layout is execlay.c, which the host tests,
+# with the kernel's ELF validator; the builder's requests are mm's).
+stub execstub "exec" execstub "execstub.c execlay.c ../../kernel/elf/elf.c" \
+    "-I$repo/kernel/elf -I$repo/kernel/include -I$repo/servers/mm ${EXECSTUB_CFLAGS:-}"
+# execstub-slow: the same built with -DEXECSTUB_TEST_DELAYS, for the
+# execlimits selftest alone (stubfs's limits for file_exec_paths): it
+# serves a request late, or never, when the request's first argument says
+# so.
+stub execstub "exec" execstub-slow "execstub.c execlay.c ../../kernel/elf/elf.c" \
+    "-DEXECSTUB_TEST_DELAYS -I$repo/kernel/elf -I$repo/kernel/include -I$repo/servers/mm ${EXECSTUB_CFLAGS:-}"
 
 # The root's side: stubreg's server, with glibc's types, as console.defs'
 # (tools/phase5/glibc-test.sh), freestanding.
@@ -145,7 +179,17 @@ clang -E -x c -nostdinc -I"$W/headers/include" -I"$SR/usr/include" -D__x86_64__ 
     "$repo/user/glibcroot/stubreg.defs" -o "$G/stubreg.defsi"
 (cd "$G" && "$MIGCOM" -server stubregServer.c -sheader stubreg_S.h -user /dev/null \
     -header /dev/null < stubreg.defsi)
-"$CC" -O2 -g -std=gnu11 -fno-stack-protector -fno-pic -mgeneral-regs-only -ffreestanding \
-    -nostdinc -I"$repo/user/lib" -isystem "$RES/include" -isystem "$SR/usr/include" \
-    -isystem "$W/headers/include" -c "$G/stubregServer.c" -o "$OUT/fsroot.o"
+# ... and fs.defs' user stubs (prefixed root_): the root's dir_lookup and
+# file_exec_paths, by which it starts the program through execstub (Phase
+# 7 step 7, the design's item 8).
+clang -E -x c -nostdinc -I"$W/headers/include" -I"$SR/usr/include" -D__x86_64__ \
+    "$D/fs.defs" -o "$G/fs.defsi"
+(cd "$G" && "$MIGCOM" -prefix root_ -user fsUser.c -header fs_U.h -server /dev/null \
+    -sheader /dev/null < fs.defsi)
+for c in stubregServer fsUser; do
+    "$CC" -O2 -g -std=gnu11 -fno-stack-protector -fno-pic -mgeneral-regs-only -ffreestanding \
+        -nostdinc -I"$repo/user/lib" -isystem "$RES/include" -isystem "$SR/usr/include" \
+        -isystem "$W/headers/include" -c "$G/$c.c" -o "$G/$c.o"
+done
+ld.lld -r -o "$OUT/fsroot.o" "$G/stubregServer.o" "$G/fsUser.o"
 ls -l "$OUT/fsroot.o"

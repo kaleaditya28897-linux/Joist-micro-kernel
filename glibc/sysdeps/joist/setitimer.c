@@ -74,8 +74,16 @@ static unsigned int itimer_gen;
    if blocked) before setitimer returns, and none comes after a stop.
    (Without it one came after setitimer had returned with a zero value,
    whenever the call met a value's end: seen 4 to 22 times in 300 stops
-   timed so, on 1 and 4 CPUs; the Hurd's has the same window.)  */
+   timed so, on 1 and 4 CPUs; the Hurd's has the same window.)
+   A SIGALRM the signal thread left for a thread in a Call that is no
+   RPC's (a page fault's: hurdsig.c's JOIST_SIG_WAIT) is answered too, and
+   delivered a millisecond later: still on its way, and the timer thread
+   keeps this 1 until the signal thread has looked again and not left it
+   (__joist_sig_alarm_waits).  (Without that: an alarm after a stop
+   whenever the stopping thread was in a fault as it came; the glibctest
+   signals mode's 200 stops in page faults, 46 of them on 4 CPUs.)  */
 static int itimer_posting;
+extern int __joist_sig_alarm_waits;
 
 static void
 quantize_timeval (struct timeval *tv)
@@ -174,6 +182,12 @@ timer_thread (void *arg)
 	     delivered the signal or marked it pending.  */
 	  (void) __msg_sig_post (_hurd_msgport, SIGALRM, SI_TIMER,
 				 __mach_task_self ());
+	  /* (As __setitimer waits for this thread: the signal thread
+	     looks again by the clock, a millisecond after it left one.)  */
+	  unsigned int turns = 0;
+	  while (__atomic_load_n (&__joist_sig_alarm_waits,
+				  __ATOMIC_ACQUIRE) != 0)
+	    __joist_wait_turn (&turns);
 	  __spin_lock (&_hurd_itimer_lock);
 	  itimer_posting = 0;
 	  __spin_unlock (&_hurd_itimer_lock);

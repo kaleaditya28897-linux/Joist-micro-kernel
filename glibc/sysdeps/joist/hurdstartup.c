@@ -29,7 +29,7 @@
 #include <hurd.h>
 #include "hurdstartup.h"
 #ifndef SHARED
-# include "joist-ports.h"	/* __joist_ask_pid: below */
+# include "joist-ports.h"	/* __joist_ask_pid, __jn_inherit: below */
 #endif
 
 mach_port_t *_hurd_init_dtable;
@@ -52,6 +52,24 @@ _hurd_startup (void **argptr, void (*main) (intptr_t *data, void *ctx),
   struct hurd_startup_data *d = (void *) &envp[envc + 1];
   _hurd_init_dtable = d->dtable;
   _hurd_init_dtablesize = d->dtablesize;
+
+  /* exec (Phase 7 step 7, the design's item 6): the arrays' names past
+     the start-up ones are ordinary send rights, each with as many
+     references as the arrays name it (joist-names.h's __jn_inherit), so
+     that closing the last descriptor of a port deletes the capability.
+     Before any name is allocated: nothing has made one yet (__mach_init
+     and what ran before it use the start-up names alone).  The block
+     itself is read as it always was.  A static program's start-up only,
+     as the pid below: dynamic programs are step 10's, and their table is
+     ld.so's.  */
+#ifndef SHARED
+  {
+    struct jn_table *t = __joist_ports_lock ();
+    (void) __jn_inherit (t, (uint32_t *) d->portarray, d->portarraysize);
+    (void) __jn_inherit (t, (uint32_t *) d->dtable, d->dtablesize);
+    __joist_ports_unlock ();
+  }
+#endif
 
 #ifndef SHARED
   /* No proc server to give the program its pid: its starter does, through

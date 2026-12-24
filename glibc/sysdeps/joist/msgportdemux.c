@@ -83,6 +83,7 @@ extern int __joist_sig_waiting;
 extern void __joist_sig_retry (void);
 extern void __joist_sig_busy (void);
 extern void __joist_sig_idle (void);
+extern void __joist_sig_park_point (void);
 
 /* A failed request's rights: dropped, as mach_msg_server's
    mach_msg_destroy does (a receive right by its reference).  */
@@ -207,6 +208,9 @@ _hurd_msgport_receive (void *arg)
 	? __joist_mig_reply_receive (&out, __joist_sig_set, &in, wait)
 	: __joist_mig_receive (__joist_sig_set, &in, wait);
       __joist_sig_busy ();
+      /* An exec holds this thread here (hurdsig.c's __joist_sig_park):
+	 the request, if there is one, is received and not begun.  */
+      __joist_sig_park_point ();
       answer = 0;
       if (err == MACH_RCV_TIMED_OUT)
 	continue;		/* (the retry above) */

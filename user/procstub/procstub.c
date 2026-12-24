@@ -422,8 +422,10 @@ static void proc_clean(void *v)
                 ndrop += drop[ndrop] != NULL;
             }
         }
+        /* (No line on the console for it, nor for a fork: 5.4 ms of a
+         * fork's 7.9 were these, a byte at a time; the owner, 2026-12-21.) */
+        (void)pid;
         PF(PF_GONE_SAY);
-        printf("procstub: pid %d gone%s\n", (int)pid, table.p[i].used ? ", a zombie" : "");
         PF(PF_GONE_SAID);
         session_gc();
         waits_check();
@@ -492,6 +494,9 @@ kern_return_t S_proc_setmsgport(procstub_proc_t p, mach_port_t reply, mach_msg_t
     if (MACH_PORT_VALID(newmsgport)) {
         (void)pt_set_msgport(&table, p->index);
         msgport_answers(p->index, 0);
+        /* What was kept for it (a fork's child, an exec's new program, or
+         * a notice that couldn't be sent) goes now. */
+        pthread_cond_signal(&notice_cv);
     }
     PF(PF_PORT_OUT);
     LEAVE(0);
@@ -586,7 +591,9 @@ kern_return_t S_proc_mark_exit(procstub_proc_t p, int status, int sigcode)
     ENTER(p);
     int err = pt_mark_exit(&table, p->index, status, sigcode);
     PF(PF_MARK_SAY);
-    if (!err) {
+    if (!err && table.p[p->index].root) {
+        /* Only the programs the root starts say so (the tests' scripts
+         * wait for the line); a fork's child's exit is its parent's wait. */
         printf("procstub: pid %d marked its exit, status %d\n", (int)table.p[p->index].pid, status);
     }
     PF(PF_MARK_OUT);
@@ -705,7 +712,6 @@ kern_return_t S_proc_child(procstub_proc_t p, mach_port_t child)
     msgports[c] = MACH_PORT_NULL;
     tasks[c] = child; /* kept */
     PF(PF_CHILD_SAY);
-    printf("procstub: pid %d forked pid %d\n", (int)table.p[p->index].pid, (int)table.p[c].pid);
     PF(PF_CHILD_SAID);
     PF(PF_CHILD_OUT);
     LEAVE(0);
@@ -767,6 +773,49 @@ kern_return_t S_proc_pid2task(procstub_proc_t p, pid_t pid, mach_port_t *task)
     /* Proof, not control (GRANT alone); a zombie's: null. */
     *task = q >= 0 ? tasks[q] : MACH_PORT_NULL;
     LEAVE(0);
+}
+
+/* ---- Phase 7 step 7: exec and posix_spawn (the design's items 6, 7) ---- */
+
+/* proc_reassign: the process's exec has a new task, named by its proof
+ * (GRANT alone, as proc_child's). From here the process is that task: its
+ * old proof and its message port are let go, so a kill waits for the new
+ * program's (proc_getmsgport is held, as for a fork's child) and
+ * proc_pid2task names the new task; whatever the old program's threads
+ * still wait for here is dropped, they are about to end. The process's
+ * port is the same one: the new task was given it by the old, and the
+ * process dies when its last sender does. */
+kern_return_t S_proc_reassign(procstub_proc_t p, mach_port_t newtask)
+{
+    ENTER(p);
+    uint64_t ident = proof_of(newtask);
+    if (ident == 0) {
+        LEAVE(EINVAL);
+    }
+    tasks_known();
+    int i = p->index;
+    int err = pt_reassign(&table, i, ident);
+    if (err) {
+        LEAVE(err);
+    }
+    if (MACH_PORT_VALID(tasks[i])) {
+        mach_port_deallocate(mach_task_self(), tasks[i]);
+    }
+    tasks[i] = newtask; /* kept */
+    if (MACH_PORT_VALID(msgports[i])) {
+        mach_port_deallocate(mach_task_self(), msgports[i]);
+    }
+    msgports[i] = MACH_PORT_NULL;
+    held_of(i, 0);
+    LEAVE(0);
+}
+
+/* proc_mark_exec: the process has called exec (posix_spawn's parent says
+ * so of its child; an execve's proc_reassign says it itself). */
+kern_return_t S_proc_mark_exec(procstub_proc_t p)
+{
+    ENTER(p);
+    LEAVE(pt_mark_exec(&table, p->index));
 }
 
 kern_return_t S_proc_mod_stopchild(procstub_proc_t p, int doit)
@@ -896,20 +945,21 @@ static void *notifier(void *arg)
         mach_port_mod_refs(mach_task_self(), mp, MACH_PORT_RIGHT_SEND, 1);
         mach_port_mod_refs(mach_task_self(), ref, MACH_PORT_RIGHT_SEND, 1);
         pthread_mutex_unlock(&lock);
-        if (ids) {
-            int err = newids_timed(mp, ref, ppid, pgrp, orphaned, 100);
-            if (err) {
-                printf("procstub: msg_proc_newids for pid %d: error %#x\n", (int)whose, (unsigned)err);
-            }
-        } else {
-            int err = sig_post_timed(mp, SIGCHLD, chld_code(code, status, pid), ref, 100);
-            if (err) {
-                printf("procstub: SIGCHLD for pid %d's parent: error %#x\n", (int)pid, (unsigned)err);
-            }
-        }
+        /* One that couldn't be sent (no answer in 100 ms, or the port dead:
+         * its process in an exec, whose signal thread serves nothing until
+         * the exec has failed or the new program has a message port) is
+         * kept in the table until the process sets a message port, never
+         * lost (pt_notice_failed, pt_newids_failed). */
+        int err = ids ? newids_timed(mp, ref, ppid, pgrp, orphaned, 100)
+                      : sig_post_timed(mp, SIGCHLD, chld_code(code, status, pid), ref, 100);
         mach_port_deallocate(mach_task_self(), mp);
         mach_port_deallocate(mach_task_self(), ref);
         pthread_mutex_lock(&lock);
+        if (err && ids) {
+            pt_newids_failed(&table, k, whose);
+        } else if (err) {
+            pt_notice_failed(&table, k, whose, pid, code, status);
+        }
     }
     return NULL;
 }
@@ -942,7 +992,8 @@ int main(int argc, char **argv)
                                        .enomem = ENOMEM,
                                        .echild = ECHILD,
                                        .eagain = EAGAIN,
-                                       .ebusy = EBUSY});
+                                       .ebusy = EBUSY,
+                                       .eacces = EACCES});
     proc_class = ports_create_class(proc_clean, NULL);
     sess_class = ports_create_class(NULL, NULL);
     bucket = ports_create_bucket();

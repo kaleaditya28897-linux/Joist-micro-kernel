@@ -154,6 +154,74 @@ JT_TEST(elf_phdrs_past_end_refused)
     JT_CHECK(check(64 + 56 * 3) == KERR_OK);
 }
 
+/* A file of which only the first bytes were read (Phase 7 step 7:
+ * execstub): the headers must be in the bytes read, the segments' bytes in
+ * the file. */
+JT_TEST(elf_part_takes_the_size_apart_from_the_bytes_read)
+{
+    size_t n = build(); /* 0x1900 bytes: text at 0x1000, data at 0x1800 */
+    struct elf_image im, whole;
+    JT_REQUIRE(elf_validate(img, n, ULO, UHI, &whole) == KERR_OK);
+    /* The headers alone, exactly: the same answer as the whole file's. */
+    size_t heads = 64 + 56 * 3;
+    for (size_t have = heads; have <= n; have += 97) {
+        memset(&im, 0xa5, sizeof im);
+        JT_REQUIRE(elf_validate_part(img, have, n, ULO, UHI, &im) == KERR_OK);
+        JT_CHECK(im.entry == whole.entry && im.nsegments == whole.nsegments &&
+                 memcmp(im.seg, whole.seg, whole.nsegments * sizeof im.seg[0]) == 0);
+    }
+    /* Never a byte past the bytes read: a copy that ends there (ASan). */
+    uint8_t *exact = malloc(heads);
+    JT_REQUIRE(exact != NULL);
+    memcpy(exact, img, heads);
+    JT_CHECK(elf_validate_part(exact, heads, n, ULO, UHI, &im) == KERR_OK);
+    /* A program header past them: refused, though the file has it. */
+    JT_CHECK(elf_validate_part(exact, heads - 1, n, ULO, UHI, &im) == KERR_INVAL);
+    JT_CHECK(elf_validate_part(exact, 64 + 56 * 2, n, ULO, UHI, &im) == KERR_INVAL);
+    /* Less than an ELF header read, however large the file. */
+    JT_CHECK(elf_validate_part(exact, 63, n, ULO, UHI, &im) == KERR_INVAL);
+    JT_CHECK(elf_validate_part(exact, 0, n, ULO, UHI, &im) == KERR_INVAL);
+    /* (Fewer than a header's bytes there at all: nothing past them is read;
+     * the sanitizer builds see it.) */
+    uint8_t *few = malloc(63);
+    JT_REQUIRE(few != NULL);
+    memcpy(few, img, 63);
+    JT_CHECK(elf_validate_part(few, 63, n, ULO, UHI, &im) == KERR_INVAL);
+    free(few);
+    /* More read than the file has: refused. */
+    JT_CHECK(elf_validate_part(exact, heads, heads - 1, ULO, UHI, &im) == KERR_INVAL);
+    JT_CHECK(elf_validate_part(exact, heads, 0, ULO, UHI, &im) == KERR_INVAL);
+    {
+        /* ... whatever the segments say: one whose segments take no bytes
+         * from the file is valid at its headers' size, and at no less. */
+        static uint8_t bss[64 + 56 * 3];
+        memcpy(bss, exact, heads);
+        memcpy(img, exact, heads);
+        set_ph(0, 1, 5, 0, 0x401000, 0, 0x200);
+        set_ph(1, 1, 6, 0, 0x403000, 0, 0x100);
+        memcpy(bss, img, heads);
+        JT_CHECK(elf_validate_part(bss, heads, heads, ULO, UHI, &im) == KERR_OK);
+        JT_CHECK(elf_validate_part(bss, heads, heads - 1, ULO, UHI, &im) == KERR_INVAL);
+        JT_CHECK(elf_validate_part(bss, heads, 64, ULO, UHI, &im) == KERR_INVAL);
+        (void)build();
+    }
+    /* A segment's bytes past the file's end: refused by the size, not by
+     * the bytes read (data: 0x100 bytes at 0x1800). */
+    JT_CHECK(elf_validate_part(exact, heads, 0x1900, ULO, UHI, &im) == KERR_OK);
+    JT_CHECK(elf_validate_part(exact, heads, 0x18ff, ULO, UHI, &im) == KERR_INVAL);
+    JT_CHECK(elf_validate_part(exact, heads, 0x1800, ULO, UHI, &im) == KERR_INVAL);
+    JT_CHECK(elf_validate_part(exact, heads, heads, ULO, UHI, &im) == KERR_INVAL);
+    /* A file larger than a size_t of the bytes read could say. */
+    JT_CHECK(elf_validate_part(exact, heads, UINT64_MAX, ULO, UHI, &im) == KERR_OK);
+    /* A TLS template's bytes too: in the file, not in the bytes read. */
+    memcpy(img, exact, heads);
+    w16(img + 56, 4);
+    set_ph(3, 7, 4, 0x1800, 0x402800, 0x80, 0x100); /* PT_TLS in the data */
+    JT_CHECK(elf_validate_part(img, 64 + 56 * 4, 0x1900, ULO, UHI, &im) == KERR_OK);
+    JT_CHECK(elf_validate_part(img, 64 + 56 * 4, 0x187f, ULO, UHI, &im) == KERR_INVAL);
+    free(exact);
+}
+
 JT_TEST(elf_segment_checks)
 {
     size_t n = build();
@@ -250,6 +318,7 @@ JT_TEST(props_elf_corruption)
     char why[128];
     unsigned long accepted = 0;
     unsigned long refused = 0;
+    unsigned long part_ok = 0, part_short = 0;
     rng_state = 0x5eed;
     for (int iter = 0; iter < 200000; iter++) {
         size_t n = build();
@@ -280,6 +349,34 @@ JT_TEST(props_elf_corruption)
             }
         }
         struct elf_image im;
+        /* The headers read alone, the size beside them: the same answer
+         * as the whole file's, unless a program header lies past what was
+         * read (then refused, never read). */
+        {
+            struct elf_image part;
+            size_t have = (size_t)(rng() % (n + 1));
+            uint8_t *bytes = malloc(have + 1);
+            JT_REQUIRE(bytes != NULL);
+            memcpy(bytes, img, have);
+            kerr wr = elf_validate(img, n, ULO, UHI, &im);
+            kerr pr = elf_validate_part(bytes, have, n, ULO, UHI, &part);
+            uint64_t heads = (uint64_t)img[32] + ((uint64_t)img[33] << 8) + 56u * (img[56] + ((unsigned)img[57] << 8));
+            int head_in = have >= 64 && img[34] == 0 && img[35] == 0 && img[36] == 0 && img[37] == 0 && img[38] == 0 &&
+                          img[39] == 0 && heads <= have;
+            if (pr == KERR_OK &&
+                (wr != KERR_OK || part.entry != im.entry || part.nsegments != im.nsegments ||
+                 memcmp(part.seg, im.seg, im.nsegments * sizeof im.seg[0]) != 0)) {
+                fprintf(stderr, "  iteration %d: a part accepted that the whole file isn't\n", iter);
+                JT_CHECK(0);
+            }
+            if (pr != KERR_OK && wr == KERR_OK && head_in) {
+                fprintf(stderr, "  iteration %d: headers all read, the file valid, the part refused\n", iter);
+                JT_CHECK(0);
+            }
+            part_ok += pr == KERR_OK;
+            part_short += pr != KERR_OK && wr == KERR_OK;
+            free(bytes);
+        }
         if (elf_validate(img, n, ULO, UHI, &im) == KERR_OK) {
             accepted++;
             if (!elf_promises_hold(&im, n, ULO, UHI, why, sizeof why)) {
@@ -291,6 +388,8 @@ JT_TEST(props_elf_corruption)
             refused++;
         }
     }
-    fprintf(stderr, "  coverage accepted=%lu refused=%lu\n", accepted, refused);
+    fprintf(stderr, "  coverage accepted=%lu refused=%lu; of parts: accepted=%lu, refused for a header not read=%lu\n",
+            accepted, refused, part_ok, part_short);
     JT_CHECK(accepted > 1000 && refused > 1000); /* both sides exercised */
+    JT_CHECK(part_ok > 1000 && part_short > 1000);
 }

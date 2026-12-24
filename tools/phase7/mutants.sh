@@ -99,6 +99,16 @@
 #                           wait for an alarm on its way (one comes after
 #                           the timer was stopped; a boot of the whole mode
 #                           in about forty failed by it, 4 CPUs emulated)
+#   itimer-left-alarm-not-waited  sysdeps/joist/setitimer.c: the timer
+#                           thread doesn't wait for an alarm the signal
+#                           thread left for a thread in its fault's Call
+#                           (one comes after the timer was stopped: the
+#                           signals mode's stops in page faults, 2 and 4
+#                           CPUs)
+#   sig-left-alarm-never-gone  sysdeps/joist/hurdsig.c: the signal thread
+#                           never says that an alarm it left is left no
+#                           longer (setitimer waits for ever after the
+#                           first such: the same test never ends)
 #   sig-hurd-crit-read-early  sysdeps/joist/hurdsig.c: the signal thread
 #                           looks at the thread's Hurd critical section
 #                           before it stops the thread, not after (a
@@ -314,6 +324,59 @@
 # user/stubfs/test mutate); fd-read.c and getcwd.c have no host test, so
 # glibc's two mutants are caught here alone.
 #
+# Phase 7 step 7 (exec and posix_spawn; the hand-off's list): the six
+# injected bugs the hand-off names (one of them two ways) and three more;
+# each built as programs
+# for the `exec` selftest, which must fail with each:
+#
+#   exec-return-point-early  sysdeps/joist/hurdexec.c: proc_reassign before
+#                           the new program is built, not after (an exec
+#                           that then fails has given its process to a
+#                           task it cancels)
+#   exec-builder-kept       user/execstub/execstub.c: execstub keeps its
+#                           reference to the builder when it answers
+#   exec-cloexec-ignored    sysdeps/joist/hurdexec.c: a descriptor marked
+#                           FD_CLOEXEC is given to the new program
+#   exec-names-left-fixed   sysdeps/joist/hurdstartup.c: __jn_inherit not
+#                           called: the names the new program was given
+#                           past the start-up ones are no names of its
+#                           table at all (its working directory, its
+#                           process port: nothing of it works)
+#   exec-names-inherited-fixed  sysdeps/joist/joist-names.c: __jn_inherit
+#                           makes them start-up names, with no references
+#                           counted and never deleted: everything works,
+#                           but closing the last descriptor of an open
+#                           doesn't reach the server (stubfs keeps an
+#                           unlinked file's node)
+#   exec-reassign-keeps-msgport  user/procstub (proctab.c, procstub.c):
+#                           proc_reassign keeps the old program's message
+#                           port (a signal sent after the point of no
+#                           return goes to the old program's)
+#   exec-stubfs-waits       user/stubfs/stubfs.c: file_exec_paths' serving
+#                           thread waits for execstub's answer (execstub
+#                           reads the file from that very thread)
+#   spawn-mark-exec-missing  sysdeps/joist/spawni.c: posix_spawn doesn't
+#                           tell procstub that the child has called exec
+#   exec-bit-unchecked      user/stubfs/stubfs.c: file_exec_paths runs a
+#                           file with no execute bit
+#   exec-old-threads-run    sysdeps/joist/hurdexec.c: the old program's
+#                           other threads are not stopped at the point of
+#                           no return
+#
+# stubfs's limits for file_exec_paths (p7-exec3); each built as programs
+# for the `execlimits` selftest, which must fail with each:
+#
+#   exec-waiting-unbounded  user/stubfs/stubfs.c: no EAGAIN however many
+#                           requests are unanswered
+#   exec-waiting-nine       ... EXEC_WAITING 9: a ninth waits
+#   exec-waiting-seven      ... EXEC_WAITING 7: the eighth is refused
+#   exec-waiting-never-freed  ... an answered request still counts as
+#                           waiting
+#   exec-call-20s           tools/phase7/stubs.sh: stubfs's call to the
+#                           exec server bounded by 20 s, not 10
+#                           (STUBFS_EXEC_WAIT_MS)
+#   exec-call-5s            ... by 5 s
+#
 # usage: tools/phase7/mutants.sh GLIBCWORK HURDLIBS BINS OUT
 #   GLIBCWORK, HURDLIBS  as tools/phase7/stubs.sh's
 #   BINS  the directory with the unmutated glibctest.elf (and its
@@ -322,7 +385,7 @@
 #         stubfs.elf, stubfs-extra.elf, procstub.elf, fsroot.o): the
 #         selftest's GLIBCTEST and STUBFS. OUT/NAME-wg is the copy of
 #         GLIBCWORK of each of glibc's mutants.
-#   $5... (optional) the mutants to build; without, the fifty-four (the
+#   $5... (optional) the mutants to build; without, all seventy-two (the
 #         three of getcwd's leaks too with GETCWD_LEAK_MUTANTS=1).
 # The working tree is never touched. Then, where QEMU is, from kernel/, for
 # each NAME (a build directory of its own, or make keeps the last ELFs):
@@ -398,6 +461,32 @@ procstub_mutant() { # NAME FILE FIND REPLACE [FIND REPLACE]... (one file)
     echo "$name: built in $OUT/$name"
 }
 
+# A mutant of a stub's (stubfs, procstub or execstub): a copy of its
+# directory, changed (each FILE FIND REPLACE), built by stubs.sh with the
+# unmutated others beside it.
+stub_mutant() { # NAME STUB FILE FIND REPLACE [FILE FIND REPLACE]...
+    name=$1 which=$2
+    rm -rf "$OUT/$name" "$OUT/$name-src"
+    mkdir -p "$OUT/$name" "$OUT/$name-src/user" "$OUT/$name-src/kernel"
+    # (The copy where the repository has it: execstub is built with
+    # ../../kernel/elf/elf.c.)
+    cp -r "$repo/user/$which" "$OUT/$name-src/user/$which"
+    cp -r "$repo/kernel/elf" "$OUT/$name-src/kernel/elf"
+    src="$OUT/$name-src/user/$which"
+    shift 2
+    while [ $# -ge 3 ]; do
+        swap "$src/$1" "$2" "$3" || return 1
+        shift 3
+    done
+    case $which in
+    stubfs) STUBFS_SRC="$src" sh "$here/stubs.sh" "$W" "$H" "$OUT/$name" > "$OUT/$name/stubs.log" 2>&1 ;;
+    procstub) PROCSTUB_SRC="$src" sh "$here/stubs.sh" "$W" "$H" "$OUT/$name" > "$OUT/$name/stubs.log" 2>&1 ;;
+    execstub) EXECSTUB_SRC="$src" sh "$here/stubs.sh" "$W" "$H" "$OUT/$name" > "$OUT/$name/stubs.log" 2>&1 ;;
+    esac || { echo "$name: DID NOT BUILD ($OUT/$name/stubs.log)"; return 1; }
+    cp "$BINS/glibctest.elf" "$BINS/glibctest.elf.console.o" "$OUT/$name/"
+    echo "$name: built in $OUT/$name"
+}
+
 # hurdsig.c's line that turns its tests' build on (JOIST_SIG_CHECK_STATES).
 CHECK_OFF='/* #define JOIST_SIG_CHECK_STATES 1 */'
 CHECK_ON='#define JOIST_SIG_CHECK_STATES 1'
@@ -441,7 +530,7 @@ glibc_mutant() { # NAME FILE FIND REPLACE [FILE FIND REPLACE]...
     fi
     sh "$repo/tools/phase5/glibc-test.sh" "$M" "$OUT/$name/glibctest.elf" > "$OUT/$name/glibctest.log" 2>&1 ||
         { echo "$name: glibctest DID NOT BUILD ($OUT/$name/glibctest.log)"; return 1; }
-    cp "$BINS/stubfs.elf" "$BINS/stubfs-extra.elf" "$BINS/procstub.elf" "$BINS/fsroot.o" "$OUT/$name/"
+    cp "$BINS/stubfs.elf" "$BINS/stubfs-extra.elf" "$BINS/procstub.elf" "$BINS/execstub.elf" "$BINS/fsroot.o" "$OUT/$name/"
     echo "$name: built in $OUT/$name"
 }
 
@@ -535,6 +624,12 @@ r=0
       }' || r=1
 ! wanted itimer-stop-no-wait || glibc_mutant itimer-stop-no-wait setitimer.c \
     '  if (new != NULL && itimer_posting)' '  if (0 && new != NULL && itimer_posting)' || r=1
+! wanted itimer-left-alarm-not-waited || glibc_mutant itimer-left-alarm-not-waited setitimer.c \
+    '	  while (__atomic_load_n (&__joist_sig_alarm_waits,' '	  while (0 && __atomic_load_n (&__joist_sig_alarm_waits,' || r=1
+! wanted sig-left-alarm-never-gone || glibc_mutant sig-left-alarm-never-gone hurdsig.c \
+    '  if (!alarm_left)
+    __atomic_store_n' '  if (0)
+    __atomic_store_n' || r=1
 ! wanted sig-hurd-crit-read-early || glibc_mutant sig-hurd-crit-read-early hurdsig.c \
     '	  int crit = 0;
 	  int is_fault = fault_served != MACH_PORT_NULL
@@ -729,6 +824,7 @@ MUTANT_STOPS=
 ' '' || r=1
 ! wanted procstub-setpgrp-silent || procstub_mutant procstub-setpgrp-silent proctab.c \
     '    p->newids = 1; /* (told even if its group is the same, as the Hurd'"'"'s) */
+    p->ids_late = 0;
     ids_after(t, &b);
 ' '' || r=1
 ! wanted procstub-held-kept || procstub_mutant procstub-held-kept procstub.c \
@@ -736,6 +832,88 @@ MUTANT_STOPS=
                 held[h].kind = HELD_FREE;' '                __joist_mig_reply_drop(held[h].reply);' \
     '    (void)__joist_mig_reply_held(held[h].reply, &out_msg);
     held[h].kind = HELD_FREE;' '    (void)__joist_mig_reply_held(held[h].reply, &out_msg);' || r=1
+# Phase 7 step 7.
+! wanted exec-return-point-early || glibc_mutant exec-return-point-early hurdexec.c \
+    '	proof = __joist_newtask_proof (&nt);
+	if (proof == MACH_PORT_NULL)
+	  err = EAGAIN;
+' '	(void) 0;
+' hurdexec.c '	    err = __proc_reassign (ports[INIT_PORT_PROC], proof);
+' '	    err = 0;
+' hurdexec.c '    err = __joist_newtask (&nt);
+    if (!err)
+      err = __joist_exec_into (&nt, file, 0, path, abspath,' '    err = __joist_newtask (&nt);
+    if (!err)
+      {
+	proof = __joist_newtask_proof (&nt);
+	err = (proof == MACH_PORT_NULL ? EAGAIN
+	       : __proc_reassign (ports[INIT_PORT_PROC], proof));
+      }
+    if (!err)
+      err = __joist_exec_into (&nt, file, 0, path, abspath,' || r=1
+! wanted exec-builder-kept || stub_mutant exec-builder-kept execstub execstub.c \
+    '    if (MACH_PORT_VALID(oldtask)) {
+        (void)mach_port_deallocate(mach_task_self(), oldtask);
+    }
+' '' || r=1
+! wanted exec-cloexec-ignored || glibc_mutant exec-cloexec-ignored hurdexec.c \
+    '	  if (d->flags & FD_CLOEXEC)
+' '	  if (0)
+' || r=1
+! wanted exec-names-left-fixed || glibc_mutant exec-names-left-fixed hurdstartup.c \
+    '    (void) __jn_inherit (t, (uint32_t *) d->portarray, d->portarraysize);
+    (void) __jn_inherit (t, (uint32_t *) d->dtable, d->dtablesize);
+' '' || r=1
+! wanted exec-names-inherited-fixed || glibc_mutant exec-names-inherited-fixed joist-names.c \
+    '      e->kind = JN_SEND;	/* an ordinary right, counted */' '      e->kind = JN_FIXED;' \
+    joist-names.c '      if (e->kind == JN_SEND)
+	{
+	  /* Named again: one more reference (a descriptor opened twice).  */' '      if (e->kind == JN_FIXED)
+	{
+	  /* Named again: one more reference (a descriptor opened twice).  */' || r=1
+! wanted exec-reassign-keeps-msgport || stub_mutant exec-reassign-keeps-msgport procstub proctab.c \
+    '    p->fresh = 1; /* until the new program'"'"'s proc_setmsgport */
+' '' procstub.c '    tasks[i] = newtask; /* kept */
+    if (MACH_PORT_VALID(msgports[i])) {
+        mach_port_deallocate(mach_task_self(), msgports[i]);
+    }
+    msgports[i] = MACH_PORT_NULL;
+' '    tasks[i] = newtask; /* kept */
+' || r=1
+! wanted exec-stubfs-waits || stub_mutant exec-stubfs-waits stubfs stubfs.c \
+    '        return MIG_NO_REPLY; /* the builder is the job'"'"'s now */
+' '        for (;;) {
+            pthread_mutex_lock(&lock);
+            unsigned waiting = exec_waiting;
+            pthread_mutex_unlock(&lock);
+            if (waiting == 0) {
+                break;
+            }
+            usleep(1000);
+        }
+        return MIG_NO_REPLY;
+' || r=1
+! wanted spawn-mark-exec-missing || glibc_mutant spawn-mark-exec-missing spawni.c \
+    '      (void) __proc_mark_exec (proc);
+' '' || r=1
+! wanted exec-bit-unchecked || stub_mutant exec-bit-unchecked stubfs stubfs.c \
+    '    } else if (!S_ISREG(n->mode) || !(n->mode & S_IXUSR)) {' '    } else if (!S_ISREG(n->mode)) {' || r=1
+! wanted exec-old-threads-run || glibc_mutant exec-old-threads-run hurdexec.c \
+    '      if (MACH_PORT_VALID (kt) && kt != me)
+	(void) __joist_sys (JOIST_SYS_THREAD_SUSPEND, kt, 0, 0, 0, NULL);
+' '      (void) kt;
+' || r=1
+! wanted exec-waiting-unbounded || stub_mutant exec-waiting-unbounded stubfs stubfs.c \
+    '    } else if (exec_waiting >= EXEC_WAITING) {' '    } else if (0) {' || r=1
+! wanted exec-waiting-nine || stub_mutant exec-waiting-nine stubfs stubfs.c \
+    '#define EXEC_WAITING 8u' '#define EXEC_WAITING 9u' || r=1
+! wanted exec-waiting-seven || stub_mutant exec-waiting-seven stubfs stubfs.c \
+    '#define EXEC_WAITING 8u' '#define EXEC_WAITING 7u' || r=1
+! wanted exec-waiting-never-freed || stub_mutant exec-waiting-never-freed stubfs stubfs.c \
+    '        exec_waiting--;
+' '' || r=1
+! wanted exec-call-20s || STUBFS_EXEC_WAIT_MS=20000 stub_mutant exec-call-20s stubfs || r=1
+! wanted exec-call-5s || STUBFS_EXEC_WAIT_MS=5000 stub_mutant exec-call-5s stubfs || r=1
 # Step 4's getcwd leaks: with GETCWD_LEAK_MUTANTS=1, or named.
 leak() { [ "$ONLY" != "  " ] && wanted "$1" || { [ "$ONLY" = "  " ] && [ "${GETCWD_LEAK_MUTANTS:-0}" = 1 ]; }; }
 ! leak getcwd-root-identity-leaks || glibc_mutant getcwd-root-identity-leaks getcwd.c \

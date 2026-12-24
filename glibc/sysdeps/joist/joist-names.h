@@ -242,6 +242,23 @@ struct jn_table
    entered); leaf 0 is in every space.  */
 extern void __jn_init (struct jn_table *t, uint32_t fixed);
 
+/* exec (Phase 7 step 7, the design's item 6).  The new program's starter
+   filled its slots itself, and the start-up block's arrays (the
+   descriptor table, the init ports) name them.  The names below FIXED
+   stay as start-up gave them, never deleted; a slot past them is an
+   ordinary send right, with as many user references as the arrays name
+   it: the starter put each distinct port in one slot and named it once
+   for each descriptor or init port that is it, and closing the last of
+   them must delete the capability, so that its server sees its last
+   sender go (a pipe's end of file).  NAMES[0..N) is one array, called
+   once for each, before the task's names are otherwise used.  A name that
+   holds nothing, or is past the table, is written 0 (MACH_PORT_NULL: what
+   the task then has); MACH_PORT_NULL and MACH_PORT_DEAD are passed over.
+   JN_OK; or JN_FAILURE, when a name is already something else in the
+   table (the caller used names before this: nothing of that name is
+   changed, and it is written 0 too).  */
+extern int __jn_inherit (struct jn_table *t, uint32_t *names, uint32_t n);
+
 /* mach_port_allocate: a new receive right, port set or dead name.  */
 extern int __jn_allocate (struct jn_table *t, int right, uint32_t *name);
 /* mach_reply_port: a reply name.  */

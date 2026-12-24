@@ -217,7 +217,7 @@ pid == 0 ? 0
 
 == child-task-twice proctab.c
 -- find
-return t->e.ebusy;
+return t->e.ebusy; /* the Hurd's: a process already */
 -- replace
 (void)0;
 
@@ -358,3 +358,275 @@ if (par >= 0) {
         if (p->used && !p->zombie && p->pid == b->pid[k] &&
 -- replace
         if (p->used && p->pid == b->pid[k] &&
+
+# Phase 7 step 7: proc_reassign (an exec's new task), proc_mark_exec, and
+# what is kept for a process until it sets a message port.
+== reassign-after-exit proctab.c
+-- find
+    if (p->exited) {
+        return t->e.esrch; /* it has marked its exit (a zombie has too) */
+    }
+-- replace
+== reassign-no-identity proctab.c
+-- find
+    if (!valid(t, i) || task == 0) {
+        return t->e.einval;
+    }
+    struct pt_proc *p = &t->p[i];
+    if (p->exited) {
+-- replace
+    if (!valid(t, i)) {
+        return t->e.einval;
+    }
+    struct pt_proc *p = &t->p[i];
+    if (p->exited) {
+== reassign-task-busy-unchecked proctab.c
+-- find
+            return t->e.ebusy; /* a process already: itself too (no new task) */
+-- replace
+            break;
+== reassign-own-task-allowed proctab.c
+-- find
+        if (t->p[k].used && !t->p[k].zombie && t->p[k].task == task) {
+            return t->e.ebusy; /* a process already: itself too (no new task) */
+-- replace
+        if (t->p[k].used && !t->p[k].zombie && t->p[k].task == task && (int)k != i) {
+            return t->e.ebusy; /* a process already: itself too (no new task) */
+== reassign-keeps-old-task proctab.c
+-- find
+    p->task = task;
+    p->fresh = 1; /* until the new program's proc_setmsgport */
+-- replace
+    p->fresh = 1; /* until the new program's proc_setmsgport */
+== reassign-keeps-message-port proctab.c
+-- find
+    p->fresh = 1; /* until the new program's proc_setmsgport */
+-- replace
+== reassign-keeps-stop proctab.c
+-- find
+    p->stopped = 0;
+    p->reported = 0;
+    p->status = 0;
+-- replace
+    p->reported = 0;
+== reassign-keeps-reported proctab.c
+-- find
+    p->stopped = 0;
+    p->reported = 0;
+    p->status = 0;
+-- replace
+    p->stopped = 0;
+    p->status = 0;
+== reassign-keeps-locations proctab.c
+-- find
+    p->argv = p->envp = 0;
+-- replace
+== reassign-keeps-nocldstop proctab.c
+-- find
+    p->nostopchild = 0; /* SIGCHLD's action is the default again */
+-- replace
+== reassign-not-marked-exec proctab.c
+-- find
+    p->ids_late = 0;
+    p->execd = 1;
+-- replace
+    p->ids_late = 0;
+== reassign-keeps-late proctab.c
+-- find
+    p->late = 0;
+    p->ids_late = 0;
+    p->execd = 1;
+-- replace
+    p->execd = 1;
+== reassign-forgets-notice proctab.c
+-- find
+    p->nostopchild = 0; /* SIGCHLD's action is the default again */
+-- replace
+    p->nostopchild = 0; /* SIGCHLD's action is the default again */
+    p->notice = 0;
+== reassign-forgets-group proctab.c
+-- find
+    p->nostopchild = 0; /* SIGCHLD's action is the default again */
+-- replace
+    p->nostopchild = 0; /* SIGCHLD's action is the default again */
+    p->pgrp = p->pid;
+== mark-exec-after-exit proctab.c
+-- find
+    if (t->p[i].exited) {
+        return t->e.esrch;
+    }
+    t->p[i].execd = 1;
+-- replace
+    t->p[i].execd = 1;
+== mark-exec-marks-nothing proctab.c
+-- find
+    t->p[i].execd = 1;
+-- replace
+== setpgrp-execd-child-moved proctab.c
+-- find
+    if (q != i && p->execd) {
+-- replace
+    if (0) {
+== setpgrp-execd-self-refused proctab.c
+-- find
+    if (q != i && p->execd) {
+-- replace
+    if (p->execd) {
+== notice-fresh-taken proctab.c
+-- find
+        if (p->used && p->notice && !p->fresh && !p->late) {
+-- replace
+        if (p->used && p->notice && !p->late) {
+== notice-late-taken proctab.c
+-- find
+        if (p->used && p->notice && !p->fresh && !p->late) {
+-- replace
+        if (p->used && p->notice && !p->fresh) {
+== newids-fresh-taken proctab.c
+-- find
+        if (p->used && p->newids && !p->fresh && !p->ids_late) {
+-- replace
+        if (p->used && p->newids && !p->ids_late) {
+== newids-late-taken proctab.c
+-- find
+        if (p->used && p->newids && !p->fresh && !p->ids_late) {
+-- replace
+        if (p->used && p->newids && !p->fresh) {
+== msgport-keeps-late proctab.c
+-- find
+    t->p[i].late = 0;
+    t->p[i].ids_late = 0;
+-- replace
+    t->p[i].ids_late = 0;
+== msgport-keeps-ids-late proctab.c
+-- find
+    t->p[i].late = 0;
+    t->p[i].ids_late = 0;
+-- replace
+    t->p[i].late = 0;
+== failed-notice-over-a-newer proctab.c
+-- find
+        return; /* a later one is there: that one is sent */
+-- replace
+        (void)0;
+== failed-notice-another-process proctab.c
+-- find
+    if (!valid(t, k) || t->p[k].pid != whose || t->p[k].zombie) {
+        return;
+    }
+    struct pt_proc *p = &t->p[k];
+-- replace
+    if (!valid(t, k) || t->p[k].zombie) {
+        return;
+    }
+    struct pt_proc *p = &t->p[k];
+== failed-notice-zombie proctab.c
+-- find
+    if (!valid(t, k) || t->p[k].pid != whose || t->p[k].zombie) {
+        return;
+    }
+    struct pt_proc *p = &t->p[k];
+-- replace
+    if (!valid(t, k) || t->p[k].pid != whose) {
+        return;
+    }
+    struct pt_proc *p = &t->p[k];
+== failed-notice-index-unchecked proctab.c
+-- find
+    if (!valid(t, k) || t->p[k].pid != whose || t->p[k].zombie) {
+        return;
+    }
+    struct pt_proc *p = &t->p[k];
+-- replace
+    if (t->p[k].pid != whose || t->p[k].zombie) {
+        return;
+    }
+    struct pt_proc *p = &t->p[k];
+== failed-notice-any-code proctab.c
+-- find
+    if (code < PT_CLD_EXITED || code > PT_CLD_STOPPED || code == PT_CLD_TRAPPED || pid < PT_FIRST_PID ||
+        pid >= t->next_pid) {
+-- replace
+    if (pid < PT_FIRST_PID ||
+        pid >= t->next_pid) {
+== failed-notice-any-pid proctab.c
+-- find
+    if (code < PT_CLD_EXITED || code > PT_CLD_STOPPED || code == PT_CLD_TRAPPED || pid < PT_FIRST_PID ||
+        pid >= t->next_pid) {
+-- replace
+    if (code < PT_CLD_EXITED || code > PT_CLD_STOPPED || code == PT_CLD_TRAPPED) {
+== failed-notice-tried-at-once proctab.c
+-- find
+    p->late = !p->fresh; /* (a fresh one's waits for its message port already) */
+-- replace
+    p->late = 0;
+== failed-notice-late-while-fresh proctab.c
+-- find
+    p->late = !p->fresh; /* (a fresh one's waits for its message port already) */
+-- replace
+    p->late = 1;
+== failed-newids-another-process proctab.c
+-- find
+    if (!valid(t, k) || t->p[k].pid != whose || t->p[k].zombie) {
+        return;
+    }
+    if (!t->p[k].newids) {
+-- replace
+    if (!valid(t, k) || t->p[k].zombie) {
+        return;
+    }
+    if (!t->p[k].newids) {
+== failed-newids-zombie proctab.c
+-- find
+    if (!valid(t, k) || t->p[k].pid != whose || t->p[k].zombie) {
+        return;
+    }
+    if (!t->p[k].newids) {
+-- replace
+    if (!valid(t, k) || t->p[k].pid != whose) {
+        return;
+    }
+    if (!t->p[k].newids) {
+== failed-newids-tried-at-once proctab.c
+-- find
+        t->p[k].ids_late = !t->p[k].fresh;
+-- replace
+        t->p[k].ids_late = 0;
+== failed-newids-over-a-newer proctab.c
+-- find
+    if (!t->p[k].newids) {
+        t->p[k].newids = 1;
+-- replace
+    {
+        t->p[k].newids = 1;
+== new-notice-keeps-late proctab.c
+-- find
+    p->late = 0; /* a new one: tried again */
+-- replace
+== new-ids-keep-late proctab.c
+-- find
+            p->ids_late = 0; /* a new change: tried again */
+-- replace
+== setpgrp-keeps-ids-late proctab.c
+-- find
+    p->newids = 1; /* (told even if its group is the same, as the Hurd's) */
+    p->ids_late = 0;
+-- replace
+    p->newids = 1; /* (told even if its group is the same, as the Hurd's) */
+== died-keeps-late proctab.c
+-- find
+    p->newids = 0;
+    p->late = 0;
+    p->ids_late = 0;
+    int par = pt_by_pid(t, p->ppid);
+-- replace
+    p->newids = 0;
+    int par = pt_by_pid(t, p->ppid);
+== root-mark-not-made proctab.c
+-- find
+            p->root = 1;
+-- replace
+== root-mark-on-a-child proctab.c
+-- find
+    t->p[c].root = 0;
+-- replace

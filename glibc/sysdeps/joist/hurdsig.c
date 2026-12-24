@@ -89,6 +89,8 @@ libc_hidden_proto (__pthread_total)
 #include "joist-thread.h"
 #include "joist-intr.h"
 #include "joist-sigframe.h"
+#include "joist-stack.h"	/* __joist_wait_turn */
+#include "joist-exec.h"
 #include <mach/exception.h>
 
 #define JOIST_SYS_SIGNAL		14
@@ -169,6 +171,14 @@ mach_port_t __joist_sig_set, __joist_sig_fault_port;
    follows (post_signal's JOIST_SIG_WAIT; __joist_sig_retry).  The signal
    thread's alone.  */
 int __joist_sig_waiting;
+/* Nonzero while a SIGALRM waits so, from the moment it is left for its
+   thread until a later look (__joist_sig_retry) has not left it again:
+   delivered then, or pending as any blocked signal is.  Written by the
+   signal thread alone; setitimer.c's timer thread reads it (an alarm so
+   left is still on its way).  The second: set whenever one is left, for
+   __joist_sig_retry to know whether its look left one.  */
+int __joist_sig_alarm_waits;
+static int alarm_left;
 /* Set when a signal sent to the process was put back in its pending set
    because the thread chosen for it had ended (post_signal): every thread
    is looked at again before the signal thread is done with the request.
@@ -274,7 +284,66 @@ state_release (struct hurd_sigstate *ss)
 void
 __joist_sig_busy (void)
 {
-  atomic_store_release (&sig_serving, 1);
+  /* (A full barrier: the store is seen by __joist_sig_park before this
+     thread reads its flag at the park point, or that read sees the
+     flag.)  */
+  __atomic_store_n (&sig_serving, 1, __ATOMIC_SEQ_CST);
+}
+
+/* exec (Phase 7 step 7, the design's item 6; hurdexec.c).  The signal
+   thread held from before execve reads the signal state it gives the new
+   program until the exec has failed (or the task is gone): what is
+   pending then is exactly what the new program is told, and a signal
+   that comes later is not taken by the old program at all.  Its sender
+   waits in its Call (received and not begun, or not received), which
+   fails when the old task ends; kill then asks procstub for the message
+   port again (HURD_MSGPORT_RPC), and procstub answers when the new
+   program has given its own (proc_reassign forgot the old one): the
+   signal reaches the new program.  If the exec fails the request is
+   served as any other.
+
+   The signal thread holds nothing where it is held: no state's lock, no
+   siglock, no request begun.  A thread that finds its pending mark
+   meanwhile doesn't poll (it would wait in the poll's Call, perhaps
+   holding a lock execve needs: htl's table's): the poll is skipped and
+   made once by the thread that lets the signal thread go.  */
+int __joist_sig_parked;
+int __joist_sig_poll_skipped;
+static int sig_held;
+
+void
+__joist_sig_park (void)
+{
+  if (_hurd_msgport_thread == 0)
+    return;
+  __atomic_store_n (&__joist_sig_parked, 1, __ATOMIC_SEQ_CST);
+  unsigned int turns = 0;
+  while (__atomic_load_n (&sig_serving, __ATOMIC_SEQ_CST) != 0
+	 && __atomic_load_n (&sig_held, __ATOMIC_SEQ_CST) == 0)
+    __joist_wait_turn (&turns);
+}
+
+void
+__joist_sig_unpark (void)
+{
+  if (__atomic_load_n (&__joist_sig_parked, __ATOMIC_SEQ_CST) == 0)
+    return;
+  __atomic_store_n (&__joist_sig_parked, 0, __ATOMIC_SEQ_CST);
+  if (__atomic_exchange_n (&__joist_sig_poll_skipped, 0, __ATOMIC_SEQ_CST))
+    __joist_sig_poll ();
+}
+
+/* The signal thread's, each time it has become busy (msgportdemux.c).  */
+void
+__joist_sig_park_point (void)
+{
+  if (__atomic_load_n (&__joist_sig_parked, __ATOMIC_SEQ_CST) == 0)
+    return;
+  __atomic_store_n (&sig_held, 1, __ATOMIC_SEQ_CST);
+  unsigned int turns = 0;
+  while (__atomic_load_n (&__joist_sig_parked, __ATOMIC_SEQ_CST) != 0)
+    __joist_wait_turn (&turns);
+  __atomic_store_n (&sig_held, 0, __ATOMIC_SEQ_CST);
 }
 
 void
@@ -1430,6 +1499,12 @@ post_signal (struct hurd_sigstate *ss,
 	      mark_waiting ();
 	      ((struct joist_sigstate *) ss)->wait_call = 1;
 	      __joist_sig_waiting = 1;
+	      if (signo == SIGALRM)
+		{
+		  alarm_left = 1;
+		  __atomic_store_n (&__joist_sig_alarm_waits, 1,
+				    __ATOMIC_RELEASE);
+		}
 	      break;
 	    }
 	  if (prep == JOIST_SIG_DEFER)
@@ -1878,7 +1953,13 @@ __joist_sig_retry (void)
   for (ss = _hurd_sigstates; ss != NULL; ss = ss->next)
     ((struct joist_sigstate *) ss)->wait_call = 0;
   __mutex_unlock (&_hurd_siglock);
+  alarm_left = 0;
   (void) post_all_pending_signals (NULL);
+  /* No SIGALRM was left for its thread again: none waits (one a poll or
+     its thread's fault had delivered meanwhile is known gone here, no
+     earlier).  */
+  if (!alarm_left)
+    __atomic_store_n (&__joist_sig_alarm_waits, 0, __ATOMIC_RELEASE);
 }
 
 /* Joist: the poll (joist-intr.c's __joist_sig_poll: a thread that found
@@ -2322,6 +2403,15 @@ _hurdsig_init (const int *intarray, size_t intarraysize)
      before packing up our init ints.  This assert is last (not above)
      so that signal handling is all set up to handle the abort.  */
   assert ((ss->pending &~ ss->blocked) == 0);
+
+  /* Joist, exec (Phase 7 step 7): a signal that came to the old program
+     once its execve had begun was left pending for this one (the init
+     ints' INIT_SIGPENDING, in the process's pending set above).  What
+     this thread doesn't block is delivered now: the signal thread is
+     asked to look, as a thread that finds its mark asks.  The Hurd's
+     start-up never looks: there such a signal waits for the next one.  */
+  if ((_hurd_global_sigstate->pending & ~ss->blocked) != 0)
+    __joist_sig_poll ();
 }
 /* fork's child (Phase 7 step 6, the design's item 4; _Fork.c), its one
    thread: the parent's signal thread isn't in it.  Its ports are, as new
@@ -2336,6 +2426,10 @@ __joist_sig_fork_child (void)
   if (_hurd_msgport == MACH_PORT_NULL || _hurd_msgport_thread == 0)
     return;
   _hurd_msgport_thread = 0;
+  /* (No alarm waits for a thread here: the pending sets are empty, and
+     the parent's signal thread, that would have said so, isn't.)  */
+  alarm_left = 0;
+  __atomic_store_n (&__joist_sig_alarm_waits, 0, __ATOMIC_RELEASE);
   sig_thread_start ();
   if (__joist_sys (JOIST_SYS_TASK_SET_FAULT, JOIST_SLOT_TASK,
 		   __joist_sig_fault_port, 0, 0, NULL) != JOIST_OK)

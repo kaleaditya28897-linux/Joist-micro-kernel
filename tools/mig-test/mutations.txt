@@ -41,3 +41,8 @@ nulls-not-restored @@ joist_mig.h @@ m->cap[i] = (bits >> i & 1u) ? 0u : got[k++
 # A routine's waittime (Phase 7 step 3, part 2): its Call bounded by it.
 waittime-ignored @@ joistmig.c @@     int timed = rt->rtWaitTime != argNULL; @@     int timed = 0;
 waittime-not-passed @@ joistmig.c @@         fprintf(f, ", (uint64_t)(%s)", rt->rtWaitTime->argVarName); @@         fprintf(f, ", (uint64_t)0"); (void)rt->rtWaitTime;
+# The arrays of ports of the two calls that start a program, as numbers
+# (Phase 7 step 7).
+names-arrays-not-carried @@ joistmig.c @@ if (it->itElement != NULL && is_port(it->itElement) && !names_array(a)) { @@ if (it->itElement != NULL && is_port(it->itElement)) {
+names-arrays-one-call-only @@ joistmig.c @@     {"exec_exec_paths", "dtable"},       {"exec_exec_paths", "portarray"}, @@     {"exec_exec_paths", "dtable"},       {"exec_exec_paths", "portarrays"},
+names-arrays-any-routine @@ joistmig.c @@         if (strcmp(a->argRoutine->rtName, names_arrays[i].routine) == 0 && @@         if (

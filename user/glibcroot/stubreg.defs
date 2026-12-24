@@ -25,4 +25,6 @@ routine stub_register(
    1  STUBREG_FS    stubfs: its root directory, open for reading
    2  STUBREG_PROC  procstub: the first program's process port (pid 2)
    3  STUBREG_PROC2 procstub started as "procstub 2": the second program's
-                    process port (pid 3, the first one's child) */
+                    process port (pid 3, the first one's child)
+   4  STUBREG_EXEC  execstub: the port it serves exec_exec_paths on
+                    (Phase 7 step 7) */

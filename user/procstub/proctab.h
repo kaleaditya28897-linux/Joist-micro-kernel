@@ -22,6 +22,7 @@
 struct pt_errors {
     int esrch, einval, eperm, enomem;
     int echild, eagain, ebusy; /* Phase 7 step 6: wait, proc_child */
+    int eacces;                /* Phase 7 step 7: setpgid of a child that called exec */
 };
 
 /* proc_wait's options (the Hurd's <bits/waitflags.h>): those it takes. */
@@ -51,6 +52,11 @@ struct pt_proc {
     int32_t n_pid;    /* the notice's child, its si_code and si_status */
     int n_code, n_status;
     int newids;       /* a msg_proc_newids to send it: its parent, group or group's orphaned state changed */
+    /* Phase 7 step 7 (exec, posix_spawn): */
+    int root;         /* made at start (pt_new): one of the programs the root starts */
+    int execd;        /* it has called exec (proc_reassign, proc_mark_exec) */
+    int late;         /* its notice couldn't be sent: kept until it sets a message port */
+    int ids_late;     /* the same, of its msg_proc_newids */
 };
 
 struct pt_table {
@@ -110,7 +116,8 @@ int pt_task2proc(struct pt_table *t, int i, uint64_t task, int *q);
  * gone: a null port, as the Hurd's proc gives). ESRCH: none, or no task
  * known (the first processes', made at start). */
 int pt_pid2task(const struct pt_table *t, int i, int32_t pid, int *q);
-/* proc_setmsgport: I has a message port now (fresh no more). */
+/* proc_setmsgport: I has a message port now (fresh no more; what was kept
+ * for it, or failed, is to be sent). */
 int pt_set_msgport(struct pt_table *t, int i);
 /* proc_mod_stopchild: DOIT 0, no SIGCHLD to I when a child stops. */
 int pt_mod_stopchild(struct pt_table *t, int i, int doit);
@@ -138,21 +145,49 @@ int pt_wait(struct pt_table *t, int i, int32_t pid, int options, int *q, int32_t
 
 /* The next parent with a SIGCHLD to send (from FROM on, round): its index,
  * the notice taken (cleared), the child's pid, si_code and si_status in
- * *PID, *CODE, *STATUS; or -1. */
+ * *PID, *CODE, *STATUS; or -1. Not one with no message port to send it to
+ * yet (fresh: a fork's child, or a process in an exec) nor one whose
+ * notice failed (late): theirs wait for pt_set_msgport. */
 int pt_notice(struct pt_table *t, uint32_t from, int32_t *pid, int *code, int *status);
 
 /* proc_setpgrp of I: process PID (0: I; else a child of I's) into group
  * PGID (0: its pid), the Hurd's rules (proc/pgrp.c): esrch if PID is
  * neither I nor a child of I's that lives; eperm if it leads its session,
  * is in another session than I, or PGID is neither its pid nor a group
- * of I's session; einval if PGID < 0. Its newids is set, and every
+ * of I's session; eacces if PID is a child that has called exec (POSIX);
+ * einval if PGID < 0. Its newids is set, and every
  * other's whose parent, group or group's orphaned state changed. */
 int pt_setpgrp(struct pt_table *t, int i, int32_t pid, int32_t pgid);
 
 /* The next process with a msg_proc_newids to have (from FROM on, round):
  * its index, the mark taken (cleared), its parent's pid, its group and
- * whether that is orphaned (1) in *PPID, *PGRP, *ORPHANED; or -1. */
+ * whether that is orphaned (1) in *PPID, *PGRP, *ORPHANED; or -1. As
+ * pt_notice: not a fresh one's, nor one that failed. */
 int pt_newids(struct pt_table *t, uint32_t from, int32_t *ppid, int32_t *pgrp, int *orphaned);
+
+/* ---- Phase 7 step 7: exec and posix_spawn (the design's items 6 and 7) ---- */
+
+/* proc_reassign: the process I has a new task, TASK's identity (its exec's
+ * new one). It keeps its pid, parent, group, session, children, owner and
+ * what is to be told it; it forgets its stop, its argument locations and
+ * SA_NOCLDSTOP (the new program's to say), and is fresh again: it has no
+ * message port until the new program sets one (a kill waits for that, as
+ * for a fork's child; a notice and a msg_proc_newids are kept for it). It
+ * has called exec (pt_mark_exec). EINVAL (no caller, or no identity),
+ * ESRCH (it has marked its exit, or is a zombie), EBUSY (a live process,
+ * itself or another, has that task). */
+int pt_reassign(struct pt_table *t, int i, uint64_t task);
+/* proc_mark_exec: I has called exec, so its parent's setpgid of it is
+ * EACCES from now on (POSIX). ESRCH if it has marked its exit. */
+int pt_mark_exec(struct pt_table *t, int i);
+/* A notice pt_notice gave for record K (then process WHOSE) could not be
+ * sent (its message port didn't answer in time, or is dead: an exec on its
+ * way): put back, unless a later one is there, and kept until the process
+ * sets a message port (pt_set_msgport). Nothing if K is no longer that
+ * process, or a zombie. */
+void pt_notice_failed(struct pt_table *t, int k, int32_t whose, int32_t pid, int code, int status);
+/* The same for a msg_proc_newids pt_newids gave. */
+void pt_newids_failed(struct pt_table *t, int k, int32_t whose);
 
 /* The table's invariants (the tests call it after every operation): 1. */
 int pt_check(const struct pt_table *t);

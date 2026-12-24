@@ -1177,6 +1177,139 @@ JT_TEST(names_fixed)
     JT_CHECK(agree());
 }
 
+/* exec (Phase 7 step 7, the design's item 6): the names the start-up
+ * block's arrays give a new program. Below the fixed ones nothing changes;
+ * past them each is an ordinary send right with as many references as the
+ * arrays name it, deleted with its last one, so that its server sees its
+ * last sender go. */
+JT_TEST(names_inherited)
+{
+    setup();
+    uint32_t set, slot, refs, type;
+    int temp;
+    JT_REQUIRE(__jn_allocate(&TA, JN_RIGHT_PORT_SET, &set) == JN_OK);
+    JT_REQUIRE(joist_obj_create(&k, A, JOIST_OBJ_NOTIFICATION, A_NOTE) == JOIST_OK);
+    JT_REQUIRE(joist_cap_mint(&k, A, A_NOTE, A_SIG, JOIST_R_SEND, 1) == JOIST_OK);
+    JT_REQUIRE(joist_bind_nosenders(&k, A, set, A_SIG) == JOIST_OK);
+    uint32_t p = port_in(set, 0x9000u), q = port_in(set, 0x9100u), r = port_in(set, 0x9200u);
+    /* What the starter (A) puts in the new task (B): port p in a start-up
+     * slot (3) and in slot 20; q in 21 and, a second slot, 30; r without
+     * GRANT in 22; a proof of a task in 23; p again in leaf 1, slot
+     * JN_LEAF + 6, which it grew. */
+    /* (Before it grew: a name in a leaf the space hasn't is nothing.) */
+    cur = B;
+    __jn_init(&TB, 5);
+    uint32_t early[] = {JN_LEAF + 6u};
+    JT_CHECK(__jn_inherit(&TB, early, 1) == JN_OK && early[0] == 0 && TB.e[JN_LEAF + 6u].kind == JN_FREE &&
+             TB.leaves == 1u);
+    cur = A;
+    JT_REQUIRE(joist_cspace_grow(&k, B, 1) == JOIST_OK);
+    JT_REQUIRE(__jn_send_prepare(&TA, p, JN_MAKE_SEND, &slot, &temp) == JN_OK);
+    JT_REQUIRE(joist_cap_give(&k, A, A_TASK_B, slot, 3, JOIST_R_SEND | JOIST_R_GRANT) == JOIST_OK);
+    JT_REQUIRE(joist_cap_give(&k, A, A_TASK_B, slot, 20, JOIST_R_SEND | JOIST_R_GRANT) == JOIST_OK);
+    __jn_send_done(&TA, p, JN_MAKE_SEND, slot, temp, 1);
+    JT_REQUIRE(__jn_send_prepare(&TA, q, JN_MAKE_SEND, &slot, &temp) == JN_OK);
+    JT_REQUIRE(joist_cap_give(&k, A, A_TASK_B, slot, 21, JOIST_R_SEND | JOIST_R_GRANT) == JOIST_OK);
+    JT_REQUIRE(joist_cap_give(&k, A, A_TASK_B, slot, 30, JOIST_R_SEND | JOIST_R_GRANT) == JOIST_OK);
+    JT_REQUIRE(joist_cap_give(&k, A, A_TASK_B, slot, JN_LEAF + 6u, JOIST_R_SEND | JOIST_R_GRANT) == JOIST_OK);
+    __jn_send_done(&TA, q, JN_MAKE_SEND, slot, temp, 1);
+    JT_REQUIRE(__jn_send_prepare(&TA, r, JN_MAKE_SEND, &slot, &temp) == JN_OK);
+    JT_REQUIRE(joist_cap_give(&k, A, A_TASK_B, slot, 22, JOIST_R_SEND) == JOIST_OK);
+    __jn_send_done(&TA, r, JN_MAKE_SEND, slot, temp, 1);
+    JT_REQUIRE(joist_cap_give(&k, A, A_TASK_B, A_TASK_B, 23, JOIST_R_GRANT) == JOIST_OK);
+    cur = B;
+    __jn_init(&TB, 5);
+    /* The descriptor table: 20 three times (a descriptor dup'ed twice),
+     * null and dead entries, 22, the leaf-1 slot. The init ports: the
+     * start-up name 3, 21, 20 once more, 23, 30, a slot that holds nothing
+     * (40), names past the table. */
+    uint32_t dt[] = {20, 0, 20, ~0u, 22, JN_LEAF + 6u, 20};
+    uint32_t pa[] = {3, 21, 20, 23, 30, 40, JN_NAMES, JN_NAMES + 7u, 0x7fffffffu};
+    JT_CHECK(__jn_inherit(&TB, dt, 7) == JN_OK && __jn_inherit(&TB, pa, 9) == JN_OK);
+    static const uint32_t dt_want[] = {20, 0, 20, ~0u, 22, JN_LEAF + 6u, 20};
+    static const uint32_t pa_want[] = {3, 21, 20, 23, 30, 0, 0, 0, 0};
+    JT_CHECK(memcmp(dt, dt_want, sizeof dt) == 0 && memcmp(pa, pa_want, sizeof pa) == 0);
+    JT_CHECK(TB.e[3].kind == JN_FIXED && TB.e[3].refs == 0);
+    JT_CHECK(TB.e[20].kind == JN_SEND && TB.e[20].refs == 4u);
+    JT_CHECK(TB.e[21].kind == JN_SEND && TB.e[21].refs == 1u && TB.e[30].kind == JN_SEND && TB.e[30].refs == 1u);
+    JT_CHECK(TB.e[22].kind == JN_SEND && TB.e[22].refs == 1u && TB.e[22].ident == 0);
+    JT_CHECK(TB.e[23].kind == JN_SEND && TB.e[23].refs == 1u && TB.e[23].ident == 0);
+    JT_CHECK(TB.e[JN_LEAF + 6u].kind == JN_SEND && TB.e[JN_LEAF + 6u].refs == 1u && TB.leaves == 3u);
+    JT_CHECK(TB.e[40].kind == JN_FREE);
+    /* Keys: p's name is the start-up one (3), 20 its spare; q's is the
+     * first the arrays named (the leaf-1 slot), 21 and 30 its spares. */
+    uint64_t id = port_ident(&TA, A, p);
+    JT_CHECK(__jn_key_name(&TB, id, 0x9000u) == 3u && TB.e[20].ident == id && TB.e[20].badge == 0x9000u);
+    JT_CHECK(__jn_key_name(&TB, id, 0x9100u) == JN_LEAF + 6u && TB.e[30].ident == id && TB.e[21].ident == id &&
+             TB.keys == 2u && TB.spares == 3u);
+    JT_CHECK(__jn_type(&TB, 20, &type) == JN_OK && type == JN_TYPE_SEND);
+    JT_CHECK(__jn_get_refs(&TB, 20, JN_RIGHT_SEND, &refs) == JN_OK && refs == 4u);
+    cur = A;
+    JT_CHECK(agree());
+    /* Names the table gives from now on are none of them. */
+    cur = B;
+    for (unsigned i = 0; i < 40; i++) {
+        uint32_t nm = 0;
+        JT_REQUIRE(__jn_allocate(&TB, JN_RIGHT_DEAD_NAME, &nm) == JN_OK);
+        JT_CHECK(nm >= 5u && nm != 20u && nm != 21u && nm != 22u && nm != 23u && nm != 30u && nm != JN_LEAF + 6u);
+    }
+    /* A right to q that arrives is its name's, one more reference. */
+    cur = A;
+    JT_CHECK(send_port_to_b(q, JN_MAKE_SEND, JOIST_R_SEND | JOIST_R_GRANT) == JN_LEAF + 6u &&
+             TB.e[JN_LEAF + 6u].refs == 2u);
+    /* Closing: 20's capability stays until its fourth reference goes. */
+    struct joist_cap c;
+    cur = B;
+    for (unsigned i = 0; i < 3; i++) {
+        JT_CHECK(__jn_deallocate(&TB, 20) == JN_OK && joist_cap_read(&k, B, 20, &c) == JOIST_OK);
+    }
+    JT_CHECK(__jn_deallocate(&TB, 20) == JN_OK && joist_cap_read(&k, B, 20, &c) != JOIST_OK);
+    JT_CHECK(__jn_type(&TB, 20, &type) == JN_INVALID_NAME);
+    /* The start-up name is never deleted, whatever is done to it. */
+    JT_CHECK(__jn_deallocate(&TB, 3) == JN_OK && __jn_deallocate(&TB, 3) == JN_OK);
+    JT_CHECK(joist_cap_read(&k, B, 3, &c) == JOIST_OK);
+    /* q's last sender in B: 21, 30, and both references of the leaf-1
+     * slot; only then does A's set hear of it. */
+    joist_badge nb = 0;
+    JT_CHECK(__jn_deallocate(&TB, 21) == JN_OK && __jn_deallocate(&TB, 30) == JN_OK &&
+             __jn_deallocate(&TB, JN_LEAF + 6u) == JN_OK);
+    JT_CHECK(joist_cap_read(&k, B, 21, &c) != JOIST_OK && joist_cap_read(&k, B, JN_LEAF + 6u, &c) == JOIST_OK);
+    JT_CHECK(joist_nosenders_next(&k, A, set, &nb) == JOIST_OK && nb == 0);
+    JT_CHECK(__jn_deallocate(&TB, JN_LEAF + 6u) == JN_OK);
+    JT_CHECK(joist_nosenders_next(&k, A, set, &nb) == JOIST_OK && nb == 0x9100u);
+    /* r's (no GRANT): one reference, then gone, and A hears. */
+    JT_CHECK(__jn_deallocate(&TB, 22) == JN_OK && joist_cap_read(&k, B, 22, &c) != JOIST_OK);
+    JT_CHECK(joist_nosenders_next(&k, A, set, &nb) == JOIST_OK && nb == 0x9200u);
+    cur = A;
+    JT_CHECK(agree());
+    /* A name that is something else already (the table was used before
+     * the arrays were read): refused, that name as it was and written 0,
+     * the rest taken. */
+    cur = B;
+    __jn_init(&TB, 5);
+    uint32_t pin = 0;
+    JT_REQUIRE(joist_cap_give(&k, A, A_TASK_B, A_TASK_B, 5, JOIST_R_GRANT) == JOIST_OK);
+    JT_REQUIRE(__jn_pinned(&TB, &pin) == JN_OK && pin == 5u);
+    uint32_t again[] = {5, 23, 5};
+    JT_CHECK(__jn_inherit(&TB, again, 3) == JN_FAILURE && again[0] == 0 && again[1] == 23u && again[2] == 0);
+    JT_CHECK(TB.e[5].kind == JN_FIXED && TB.e[5].refs == 0 && TB.e[23].kind == JN_SEND && TB.e[23].refs == 1u);
+    /* References at their maximum: no more are counted, the entry is 0. */
+    TB.e[23].refs = JN_MAX_REFS;
+    uint32_t more[] = {23};
+    JT_CHECK(__jn_inherit(&TB, more, 1) == JN_OK && more[0] == 0 && TB.e[23].refs == JN_MAX_REFS);
+    /* A name just past the table is no entry of it: what lies after the
+     * entries (the index) is neither read as one nor changed, though it
+     * be made to look like a send right. */
+    uint32_t keep0 = TB.index[0], keep1 = TB.index[1];
+    struct jn_entry fake = {.kind = JN_SEND, .refs = 1};
+    memcpy(TB.index, &fake, 8);
+    uint32_t past[] = {JN_NAMES};
+    JT_CHECK(__jn_inherit(&TB, past, 1) == JN_OK && past[0] == 0 && memcmp(TB.index, &fake, 8) == 0);
+    TB.index[0] = keep0;
+    TB.index[1] = keep1;
+    cur = A;
+}
+
 /* The fallbacks: a capability with no key (not an endpoint, or more than
  * SEND and GRANT) gets a name of its own each time, as before; a right
  * arriving when its name's references are at their maximum, a name of its

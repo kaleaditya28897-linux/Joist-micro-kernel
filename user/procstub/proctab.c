@@ -39,6 +39,7 @@ int pt_new(struct pt_table *t, int parent)
             p->pgrp = parent != -1 ? t->p[parent].pgrp : p->pid;
             p->sid = parent != -1 ? t->p[parent].sid : p->pid;
             p->given = 1; /* (its port is handed to the root at start) */
+            p->root = 1;
             return (int)i;
         }
     }
@@ -138,6 +139,7 @@ static void ids_after(struct pt_table *t, const struct ids *b)
         if (p->used && !p->zombie && p->pid == b->pid[k] &&
             (p->ppid != b->ppid[k] || p->pgrp != b->pgrp[k] || o[k] != b->orphaned[k])) {
             p->newids = 1;
+            p->ids_late = 0; /* a new change: tried again */
         }
     }
 }
@@ -276,6 +278,7 @@ static void notify(struct pt_table *t, int par, int32_t pid, int code, int statu
         return;
     }
     p->notice = 1;
+    p->late = 0; /* a new one: tried again */
     p->n_pid = pid;
     p->n_code = code;
     p->n_status = status;
@@ -364,6 +367,7 @@ int pt_child(struct pt_table *t, int i, uint64_t task, int *q)
     }
     t->p[c].task = task;
     t->p[c].given = 0; /* until proc_task2proc */
+    t->p[c].root = 0;
     t->p[c].fresh = 1; /* until its proc_setmsgport */
     *q = c;
     return 0;
@@ -417,6 +421,8 @@ int pt_set_msgport(struct pt_table *t, int i)
         return t->e.einval;
     }
     t->p[i].fresh = 0;
+    t->p[i].late = 0;
+    t->p[i].ids_late = 0;
     return 0;
 }
 
@@ -454,6 +460,8 @@ void pt_died(struct pt_table *t, int i, int *gone, uint32_t *ngone)
     p->fresh = 0;
     p->notice = 0;
     p->newids = 0;
+    p->late = 0;
+    p->ids_late = 0;
     int par = pt_by_pid(t, p->ppid);
     if (par < 0) {
         leave(t, i, gone, ngone); /* pid 1's: reaped at once, as init would */
@@ -540,7 +548,7 @@ int pt_notice(struct pt_table *t, uint32_t from, int32_t *pid, int *code, int *s
     for (uint32_t n = 0; n < PROCSTUB_PROCS; n++) {
         uint32_t k = (from + n) % PROCSTUB_PROCS;
         struct pt_proc *p = &t->p[k];
-        if (p->used && p->notice) {
+        if (p->used && p->notice && !p->fresh && !p->late) {
             p->notice = 0;
             *pid = p->n_pid;
             *code = p->n_code;
@@ -564,6 +572,9 @@ int pt_setpgrp(struct pt_table *t, int i, int32_t pid, int32_t pgid)
         return t->e.esrch;
     }
     struct pt_proc *p = &t->p[q];
+    if (q != i && p->execd) {
+        return t->e.eacces; /* a child that has called exec (POSIX) */
+    }
     if (pgid == 0) {
         pgid = p->pid;
     }
@@ -585,6 +596,7 @@ int pt_setpgrp(struct pt_table *t, int i, int32_t pid, int32_t pgid)
     ids_before(t, &b);
     p->pgrp = pgid;
     p->newids = 1; /* (told even if its group is the same, as the Hurd's) */
+    p->ids_late = 0;
     ids_after(t, &b);
     return 0;
 }
@@ -594,7 +606,7 @@ int pt_newids(struct pt_table *t, uint32_t from, int32_t *ppid, int32_t *pgrp, i
     for (uint32_t n = 0; n < PROCSTUB_PROCS; n++) {
         uint32_t k = (from + n) % PROCSTUB_PROCS;
         struct pt_proc *p = &t->p[k];
-        if (p->used && p->newids) {
+        if (p->used && p->newids && !p->fresh && !p->ids_late) {
             uint8_t o[PROCSTUB_PROCS];
             orphaned_all(t, o);
             p->newids = 0;
@@ -605,6 +617,79 @@ int pt_newids(struct pt_table *t, uint32_t from, int32_t *ppid, int32_t *pgrp, i
         }
     }
     return -1;
+}
+
+/* ---- Phase 7 step 7 ---- */
+
+int pt_reassign(struct pt_table *t, int i, uint64_t task)
+{
+    if (!valid(t, i) || task == 0) {
+        return t->e.einval;
+    }
+    struct pt_proc *p = &t->p[i];
+    if (p->exited) {
+        return t->e.esrch; /* it has marked its exit (a zombie has too) */
+    }
+    for (uint32_t k = 0; k < PROCSTUB_PROCS; k++) {
+        if (t->p[k].used && !t->p[k].zombie && t->p[k].task == task) {
+            return t->e.ebusy; /* a process already: itself too (no new task) */
+        }
+    }
+    p->task = task;
+    p->fresh = 1; /* until the new program's proc_setmsgport */
+    p->stopped = 0;
+    p->reported = 0;
+    p->status = 0;
+    p->sigcode = 0;
+    p->argv = p->envp = 0;
+    p->nostopchild = 0; /* SIGCHLD's action is the default again */
+    p->late = 0;
+    p->ids_late = 0;
+    p->execd = 1;
+    return 0;
+}
+
+int pt_mark_exec(struct pt_table *t, int i)
+{
+    if (!valid(t, i)) {
+        return t->e.einval;
+    }
+    if (t->p[i].exited) {
+        return t->e.esrch;
+    }
+    t->p[i].execd = 1;
+    return 0;
+}
+
+void pt_notice_failed(struct pt_table *t, int k, int32_t whose, int32_t pid, int code, int status)
+{
+    if (!valid(t, k) || t->p[k].pid != whose || t->p[k].zombie) {
+        return;
+    }
+    struct pt_proc *p = &t->p[k];
+    if (p->notice) {
+        return; /* a later one is there: that one is sent */
+    }
+    if (code < PT_CLD_EXITED || code > PT_CLD_STOPPED || code == PT_CLD_TRAPPED || pid < PT_FIRST_PID ||
+        pid >= t->next_pid) {
+        return; /* (not a notice pt_notice gave) */
+    }
+    p->notice = 1;
+    p->n_pid = pid;
+    p->n_code = code;
+    p->n_status = status;
+    p->late = !p->fresh; /* (a fresh one's waits for its message port already) */
+}
+
+void pt_newids_failed(struct pt_table *t, int k, int32_t whose)
+{
+    if (!valid(t, k) || t->p[k].pid != whose || t->p[k].zombie) {
+        return;
+    }
+    if (!t->p[k].newids) {
+        t->p[k].newids = 1;
+        t->p[k].ids_late = !t->p[k].fresh;
+    }
 }
 
 int pt_check(const struct pt_table *t)
@@ -651,6 +736,11 @@ int pt_check(const struct pt_table *t)
             }
         }
         if (p->zombie && (!p->exited || p->ppid == 1 || p->fresh || p->notice || p->newids)) {
+            return 0;
+        }
+        /* What is kept for a message port is something to send; a fresh
+         * process's waits by being fresh. */
+        if ((p->late && (!p->notice || p->fresh)) || (p->ids_late && (!p->newids || p->fresh))) {
             return 0;
         }
         /* A notice is a child's exit, death or stop. */

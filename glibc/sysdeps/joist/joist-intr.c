@@ -277,6 +277,10 @@ _Static_assert (JOIST_SYS_CALL == 10 && JOIST_FOREVER == (uint64_t) -1,
    (no signal thread).  */
 mach_port_t __joist_sig_poll_port;
 
+/* hurdsig.c's (joist-exec.h): an exec holds the signal thread.  */
+extern int __joist_sig_parked attribute_hidden;
+extern int __joist_sig_poll_skipped attribute_hidden;
+
 void
 __joist_sig_poll (void)
 {
@@ -294,6 +298,16 @@ __joist_sig_poll (void)
   struct joist_thread *t = __joist_thread_self ();
   for (;;)
     {
+      /* An exec holds the signal thread (hurdsig.c's __joist_sig_park):
+	 no Call that would wait for it; the thread that lets it go polls
+	 for all.  (Looked at again after the mark: an unpark between the
+	 two finds the mark or has not yet read it.)  */
+      if (__atomic_load_n (&__joist_sig_parked, __ATOMIC_SEQ_CST) != 0)
+	{
+	  __atomic_store_n (&__joist_sig_poll_skipped, 1, __ATOMIC_SEQ_CST);
+	  if (__atomic_load_n (&__joist_sig_parked, __ATOMIC_SEQ_CST) != 0)
+	    return;
+	}
       if (joist_sig_poll_call (port) == JOIST_E_ABORTED)
 	continue;
       if (__atomic_load_n (&t->crit_pending, __ATOMIC_RELAXED) == 0)

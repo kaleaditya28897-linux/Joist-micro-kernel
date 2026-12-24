@@ -3,7 +3,7 @@
 # run.sh - MIG's Joist mode, tested on the host (Phase 5 step 6).
 #
 # usage: tools/mig-test/run.sh WORKDIR [test|fuzz|mutate]
-#   test     (the default) every carried routine of io, fs and fsys round
+#   test     (the default) every carried routine of io, fs, fsys and exec round
 #            trips through a fake transport, SEEDS seeds (default 1000), at
 #            -O0, -O1 and -O2, under ASan and UBSan
 #   fuzz     libFuzzer on the three demuxers, FUZZ_TIME seconds (default 60)
@@ -48,14 +48,14 @@ MIG="$repo/third_party/mig"
 MIGSRC="joistmig.c error.c global.c header.c lexxer.c parser.c routine.c server.c statement.c string.c type.c user.c utils.c"
 
 # Build joistmig from SRC (a copy of third_party/mig, perhaps mutated) and
-# generate io, fs and fsys with their tests into OUT.
+# generate io, fs, fsys and exec with their tests into OUT.
 generate() { # SRC OUT
     rm -rf "$2" && mkdir -p "$2/inc"
     # shellcheck disable=SC2086
     (cd "$1" && clang -O2 -w -I. -o "$2/joistmig" $MIGSRC)
     cp "$3" "$2/inc/joist_mig.h"
     cp "$here/jt.h" "$here/transport.c" "$here/fuzz_demux.c" "$2/inc/"
-    for d in io fs fsys; do
+    for d in io fs fsys exec; do
         clang -E -x c -nostdinc -I"$R/x86_64-gnu" -I"$R" -D__x86_64__ -DSERVERPREFIX=S_ \
             "$R/x86_64-gnu/hurd/$d.defs" -o "$2/$d.defsi"
         (cd "$2" && ./joistmig -subrprefix __ -user "${d}User.c" -header "$d.h" -server "${d}Server.c" \

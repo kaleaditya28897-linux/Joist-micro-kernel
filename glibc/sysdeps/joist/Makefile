@@ -89,6 +89,12 @@ ifeq ($(subdir),malloc)
 CFLAGS-malloc.c += -DMALLOC_NO_DYN_THRESHOLD=1
 endif
 
+# A new task made, filled and started (joist-exec.c; Phase 7 step 7):
+# execve's (hurdexec.c, Joist's copy) and posix_spawn's (spawni.c).
+ifeq ($(subdir),hurd)
+routines += joist-exec
+endif
+
 # Where a fork's time goes (joist-forktime.h; Phase 7 step 7, the design's
 # item 10): `make JOIST_FORK_TIMING=yes' builds the stamps in.  Off by
 # default: not a line of code.

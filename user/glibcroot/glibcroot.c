@@ -110,43 +110,6 @@
  * log has by default. */
 #define LD_LOG 4096u
 #endif
-#ifdef GT_MM_IMAGE
-/* Phase 7 step 6 (glibctest's fork mode; hand-off p7-fork2): the program's
- * pages moved into mm before it starts, so that mm's clone (0023) copies
- * them. The loader maps an image's pages itself (give_page), and mm knows
- * nothing of them: a child mm makes would have no text, data or stack.
- * The pages the loader gives the program are noted here, in runs (one
- * page table at most, the same permissions); a stage (gt_stage_code,
- * below) moves them in the program's task before its entry. On the Hurd
- * the exec server builds the image in mm's memory (the plan's execstub,
- * step 7): then this goes. */
-#include <stdint.h>
-#define GT_MMI_RUNS 64u
-struct gt_mmi_run {
-    uint64_t va, n, perms;
-};
-static uint64_t mmi_task; /* the task whose pages are noted: 0 none */
-static uint64_t mmi_n;
-static int mmi_over;
-static struct gt_mmi_run mmi_run[GT_MMI_RUNS];
-static void mmi_note(uint64_t tslot, uint64_t va, unsigned perms)
-{
-    if (mmi_task == 0 || tslot != mmi_task) {
-        return;
-    }
-    struct gt_mmi_run *l = mmi_n != 0 ? &mmi_run[mmi_n - 1u] : 0;
-    if (l != 0 && l->va + l->n * 4096u == va && l->perms == perms && va % 0x200000u != 0) {
-        l->n++;
-        return;
-    }
-    if (mmi_n == GT_MMI_RUNS) {
-        mmi_over = 1;
-        return;
-    }
-    mmi_run[mmi_n++] = (struct gt_mmi_run){va, 1, perms};
-}
-#define LD_GIVE_NOTE(t, va, perms) mmi_note((t), (va), (perms))
-#endif
 #include "../lib/testroot.h"
 /* mm's pool: at most one of the root's frames; the program's tree may have
  * half. A build for glibc's tests (tools/phase5/glibc-tests-run.sh) sets a
@@ -202,6 +165,8 @@ _Static_assert(GT_STACK_PAGES >= 1u && GT_STACK_PAGES <= 768u, "the stack must f
 #define GT_BOOT_KILL   0x4a4f0011u /* the program's: the root destroys the second client */
 #define GT_BOOT_EXIT   0x4a4f0001u /* joist-ports.h's JOIST_BOOT_EXIT */
 #define GT_BOOT_PID    0x4a4f0002u /* and JOIST_BOOT_PID */
+#define GT_BOOT_EXEC   0x4a4f0003u /* and JOIST_BOOT_EXEC: the program's execve, past its point of no return */
+#define GT_BOOT_COUNTS 0x4a4f0012u /* the program's (glibctest's exec mode): mm's and the kernel's counts */
 #define GT_ARGS_VA     (MOD_VA + 2u * 0x200000ull)
 #define GT_ARGS_MAX    3000u      /* bytes of strings: they share the block's page */
 #define GT_ARGS_WORDS  56u        /* argv and envp pointers, at most */
@@ -212,7 +177,14 @@ _Static_assert(GT_STACK_PAGES >= 1u && GT_STACK_PAGES <= 768u, "the stack must f
  * image and the break). */
 #define GT_MOD_STUBFS   4u
 #define GT_MOD_ARCHIVE  5u
-#define GT_MOD_PROCSTUB 6u   /* GT_PROC */
+#define GT_MOD_EXECSTUB 6u   /* if there: the program is started through it (Phase 7 step 7, item 8) */
+#define GT_MOD_PROCSTUB 7u   /* GT_PROC */
+#define GT_BADGE_EXEC  9u    /* execstub's bootstrap port */
+#define GT_SLOT_EXEC   14u   /* stubfs's start-up name for execstub's port (user/stubfs/stubfs.c) */
+/* The program's file in stubfs's archive, which execstub loads. */
+#ifndef GT_PROGRAM
+#define GT_PROGRAM "bin/program"
+#endif
 #define GT_MOD_VICTIM   100u /* not a module: module 1 again, as the second client */
 #if defined(GT_PROC) && !defined(GT_FS)
 #error "GT_PROC is built with GT_FS"
@@ -230,6 +202,7 @@ _Static_assert(GT_STACK_PAGES >= 1u && GT_STACK_PAGES <= 768u, "the stack must f
 #define STUBREG_FS      1
 #define STUBREG_PROC    2
 #define STUBREG_PROC2   3 /* GT_SIGV: the second client's process port */
+#define STUBREG_EXEC    4 /* execstub's port */
 
 /* Hurd's numbers (hurd/hurd_types.h). */
 #define INIT_PORT_CRDIR 0u
@@ -371,6 +344,12 @@ static uint64_t put_args(uint64_t nmods, uint64_t *s, uint64_t *v)
         return 1;
 #endif
     }
+    if (lay_mod == GT_MOD_EXECSTUB) {
+        v[0] = put_str(s, "execstub");
+        v[1] = 0;
+        v[2] = 0;
+        return 1;
+    }
     if (lay_mod == GT_MOD_VICTIM) {
         v[0] = put_str(s, "glibctest");
 #ifdef GT_SIGV
@@ -473,18 +452,7 @@ static uint64_t lay_out(uint64_t task, uint64_t entry, uint64_t nmods)
      * the descriptor table
      * (the console, three times). */
     clear();
-#ifdef GT_MM_IMAGE
-    /* Each in a page of its own (the page below given three times, each
-     * array read from its own copy), as hurdstartup.c says and the Hurd's
-     * exec server gives them: glibc deallocates each (whole pages), the
-     * descriptor table first, and reads the init ports after. Pages mm
-     * knows (GT_MM_IMAGE) go when deallocated; the loader's otherwise
-     * stay, and one page for the three does. */
-    uint64_t ports = GT_ARRAYS_VA, ints = GT_ARRAYS_VA + J_PAGE + 64u,
-             dtable = GT_ARRAYS_VA + 2u * J_PAGE + 128u;
-#else
     uint64_t ports = GT_ARRAYS_VA, ints = GT_ARRAYS_VA + 64u, dtable = GT_ARRAYS_VA + 128u;
-#endif
     put32(64u + 4u * INIT_UMASK, 022u);
     /* The bootstrap port: _hurd_init makes it the task's from here. */
     put32(4u * INIT_PORT_BOOTSTRAP, GT_SLOT_BOOT);
@@ -515,10 +483,6 @@ static uint64_t lay_out(uint64_t task, uint64_t entry, uint64_t nmods)
         put32(128u + 4u * i, lay_fd_more[i - GT_FDS]);
     }
     give_page(task, GT_ARRAYS_VA, J_MAP_W, page, 0, J_PAGE);
-#ifdef GT_MM_IMAGE
-    give_page(task, GT_ARRAYS_VA + J_PAGE, J_MAP_W, page, 0, J_PAGE);
-    give_page(task, GT_ARRAYS_VA + 2u * J_PAGE, J_MAP_W, page, 0, J_PAGE);
-#endif
 
     /* The stack. A stub server's is the default's size whatever the
      * program's (glibc's tests are given 3 MiB: 768 frames, an object of
@@ -638,203 +602,13 @@ static void map_stdin(uint64_t nmods)
     stdin_bytes = (const uint8_t *)(uintptr_t)GT_STDIN_VA;
 }
 
-#ifdef GT_MM_IMAGE
-/* The stage: its code at GT_STAGE_VA, its words and its stack in the page
- * after. It runs as the program's first thread, before the program, and
- * for each run of noted pages: mm maps GT_STAGE_TMP (anonymous memory, as
- * many pages), the pages are copied there, the loader's unmapped (the
- * task's own capability, slot 1), mm maps the run's addresses, the copy
- * goes back, its permissions set (mm's PROTECT), GT_STAGE_TMP unmapped.
- * Then it jumps to the entry with the start-up block's sp, every other
- * register 0 (as thread_spawn gives them; glibc's _start reads rdx). Code
- * that refers to no address but the words page's: it runs where it is
- * copied. A failure: "glibcroot: the stage failed at step N" (debug_write)
- * and a fault, which ends the program. Both pages stay in the program's
- * task, mapped by the loader: below glibc's allocator's range (JV_LO), and
- * nothing of the program refers to them, so that its children don't miss
- * them. */
-#define GT_STAGE_VA     0x39f000ull /* (plain numbers: the assembler's too) */
-#define GT_STAGE_WORDS  0x3a0000
-#define GT_STAGE_TMP    0x80000000ull /* (2 GiB: below JV_LO, on a table of its own) */
-#define GT_STAGE_MSG    2048           /* the failure's message, in the words page */
-#define GT_STAGE_RUNS   80             /* the runs: va, pages, mm's permissions */
-_Static_assert(GT_STAGE_VA == GT_ARRAYS_VA - 0x10000u && GT_STAGE_WORDS == GT_STAGE_VA + J_PAGE,
-               "the stage's pages: below the arrays, a gap between");
-_Static_assert(GT_STAGE_RUNS + GT_MMI_RUNS * 24u <= GT_STAGE_MSG, "the stage's runs fit");
-#define GT_S(x) #x
-#define GT_SX(x) GT_S(x)
-/* Words: 0 entry, 8 sp, 16 runs, 24 GT_STAGE_TMP, 32 mm's slot, 40 the
- * task's slot, 48 the step, 56 the run, then the runs from GT_STAGE_RUNS. */
-__asm__(".pushsection .text\n"
-        ".globl gt_stage_code\n"
-        ".globl gt_stage_end\n"
-        "gt_stage_code:\n"
-        "  movabs $" GT_SX(GT_STAGE_WORDS) ", %rbx\n"
-        "  xor %ebp, %ebp\n"
-        "  cld\n"
-        "0:\n"
-        "  cmp 16(%rbx), %rbp\n"
-        "  jae 8f\n"
-        "  lea (%rbp,%rbp,2), %rax\n"
-        "  lea " GT_SX(GT_STAGE_RUNS) "(%rbx,%rax,8), %rax\n"
-        "  mov %rax, 56(%rbx)\n"
-        /* 1: GT_STAGE_TMP, mm's. */
-        "  movq $1, 48(%rbx)\n"
-        "  mov 24(%rbx), %r13\n"
-        "  shr $12, %r13\n"
-        "  mov 8(%rax), %r14\n"
-        "  mov $1, %r15\n"
-        "  mov $0x10001, %r12\n"
-        "  call 7f\n"
-        /* 2: the run's pages copied there. */
-        "  mov 56(%rbx), %rax\n"
-        "  mov (%rax), %rsi\n"
-        "  mov 24(%rbx), %rdi\n"
-        "  mov 8(%rax), %rcx\n"
-        "  shl $9, %rcx\n"
-        "  rep movsq\n"
-        /* 3: the loader's unmapped. */
-        "  movq $3, 48(%rbx)\n"
-        "  mov 56(%rbx), %rcx\n"
-        "  mov 40(%rbx), %rdi\n"
-        "  mov (%rcx), %rsi\n"
-        "  shr $12, %rsi\n"
-        "  mov 8(%rcx), %rdx\n"
-        "  xor %r10d, %r10d\n"
-        "  mov $42, %eax\n"
-        "  syscall\n"
-        "  test %rax, %rax\n"
-        "  jnz 9f\n"
-        /* 4: mm's there. */
-        "  movq $4, 48(%rbx)\n"
-        "  mov 56(%rbx), %rax\n"
-        "  mov (%rax), %r13\n"
-        "  shr $12, %r13\n"
-        "  mov 8(%rax), %r14\n"
-        "  mov $1, %r15\n"
-        "  mov $0x10001, %r12\n"
-        "  call 7f\n"
-        /* 5: the copy back. */
-        "  mov 56(%rbx), %rax\n"
-        "  mov 24(%rbx), %rsi\n"
-        "  mov (%rax), %rdi\n"
-        "  mov 8(%rax), %rcx\n"
-        "  shl $9, %rcx\n"
-        "  rep movsq\n"
-        /* 6: its permissions, unless writable. */
-        "  movq $6, 48(%rbx)\n"
-        "  mov 56(%rbx), %rax\n"
-        "  cmpq $1, 16(%rax)\n"
-        "  je 1f\n"
-        "  mov (%rax), %r13\n"
-        "  shr $12, %r13\n"
-        "  mov 8(%rax), %r14\n"
-        "  mov 16(%rax), %r15\n"
-        "  mov $0x10003, %r12\n"
-        "  call 7f\n"
-        /* 7: GT_STAGE_TMP unmapped. */
-        "1:\n"
-        "  movq $7, 48(%rbx)\n"
-        "  mov 56(%rbx), %rax\n"
-        "  mov 24(%rbx), %r13\n"
-        "  shr $12, %r13\n"
-        "  mov 8(%rax), %r14\n"
-        "  xor %r15d, %r15d\n"
-        "  mov $0x10002, %r12\n"
-        "  call 7f\n"
-        "  inc %rbp\n"
-        "  jmp 0b\n"
-        /* The program's entry. */
-        "8:\n"
-        "  movq $8, 48(%rbx)\n"
-        "  mov 8(%rbx), %rsp\n"
-        "  mov (%rbx), %r11\n"
-        "  xor %eax, %eax\n"
-        "  xor %ebx, %ebx\n"
-        "  xor %ecx, %ecx\n"
-        "  xor %edx, %edx\n"
-        "  xor %esi, %esi\n"
-        "  xor %edi, %edi\n"
-        "  xor %ebp, %ebp\n"
-        "  xor %r8d, %r8d\n"
-        "  xor %r9d, %r9d\n"
-        "  xor %r10d, %r10d\n"
-        "  xor %r12d, %r12d\n"
-        "  xor %r13d, %r13d\n"
-        "  xor %r14d, %r14d\n"
-        "  xor %r15d, %r15d\n"
-        "  jmp *%r11\n"
-        /* A call to mm: r12-r15 the request; back only if it was done. */
-        "7:\n"
-        "  mov $10, %eax\n"
-        "  mov 32(%rbx), %rdi\n"
-        "  mov $-1, %rsi\n"
-        "  xor %r9d, %r9d\n"
-        "  syscall\n"
-        "  test %rax, %rax\n"
-        "  jnz 9f\n"
-        "  test %r12, %r12\n"
-        "  jnz 9f\n"
-        "  ret\n"
-        /* A failure: the step in the message, which is written; a fault. */
-        "9:\n"
-        "  mov 48(%rbx), %rax\n"
-        "  add $0x30, %al\n"
-        "  lea " GT_SX(GT_STAGE_MSG) "(%rbx), %rdi\n"
-        "  mov %al, 36(%rdi)\n"
-        "  mov $38, %esi\n"
-        "  mov $1, %eax\n"
-        "  syscall\n"
-        "  ud2\n"
-        "gt_stage_end:\n"
-        ".popsection\n");
-extern const uint8_t gt_stage_code[], gt_stage_end[];
-
-/* The stage's pages in the program's task: its first thread's pc. */
-static uint64_t stage_make(uint64_t task, uint64_t entry, uint64_t sp)
-{
-    check(!mmi_over && mmi_n != 0, "the program's pages: none noted, or more runs than GT_MMI_RUNS");
-    uint64_t len = (uint64_t)(gt_stage_end - gt_stage_code);
-    check(len <= J_PAGE, "the stage's code: over a page");
-    give_page(task, GT_STAGE_VA, J_MAP_X, gt_stage_code, 0, len);
-    static uint64_t w[J_PAGE / 8u];
-    w[0] = entry;
-    w[1] = sp;
-    w[2] = mmi_n;
-    w[3] = GT_STAGE_TMP;
-    w[4] = MM_SLOT;
-    w[5] = 1; /* the task's own capability (given before it runs) */
-    for (uint64_t i = 0; i < mmi_n; i++) {
-        check(mmi_run[i].va % J_PAGE == 0 && mmi_run[i].n <= J_MAP_SPAN, "a noted run");
-        w[GT_STAGE_RUNS / 8u + 3u * i] = mmi_run[i].va;
-        w[GT_STAGE_RUNS / 8u + 3u * i + 1u] = mmi_run[i].n;
-        w[GT_STAGE_RUNS / 8u + 3u * i + 2u] = (mmi_run[i].perms & J_MAP_W ? MM_W : 0u) |
-                                              (mmi_run[i].perms & J_MAP_X ? MM_X : 0u);
-    }
-    static const char msg[] = "glibcroot: the stage failed at step ?\n";
-    _Static_assert(sizeof msg - 1u == 38u, "the stage's message: 38 bytes, the step at 36");
-    for (unsigned i = 0; i < sizeof msg - 1u; i++) {
-        ((char *)w)[GT_STAGE_MSG + i] = msg[i];
-    }
-    give_page(task, GT_STAGE_WORDS, J_MAP_W, (const uint8_t *)w, 0, J_PAGE);
-    j_puts("glibcroot: the program's pages moved into mm first: ");
-    uint64_t pages = 0;
-    for (uint64_t i = 0; i < mmi_n; i++) {
-        pages += mmi_run[i].n;
-    }
-    j_putu(pages);
-    j_puts(" pages, ");
-    j_putu(mmi_n);
-    j_puts(" runs\n");
-    return GT_STAGE_VA;
-}
-#endif
 
 static uint64_t root_ep_c;
 static __attribute__((aligned(J_PAGE))) uint64_t ipc_buf[J_MSG_WORDS];
 static uint64_t out_buf[J_MSG_WORDS];
 static uint64_t next_pid = 2; /* the pids the root gives (1 would be init's) */
 static int exited;
+static int execd; /* the program called execve: it goes on in a task of mm's, which the root doesn't hold */
 static uint64_t exit_status;
 #ifdef GT_PAGER
 /* The client's exit status, and the translator's task (killed at the
@@ -884,14 +658,17 @@ static void landed(uint64_t caps)
 /* stubreg.defs' server (joistmig's, GLIBC_FS) and its routine: a stub's
  * first port, kept (the slot it landed in). */
 int stubreg_server(struct joist_mig_msg *in, struct joist_mig_msg *out) __attribute__((weak));
-static uint64_t stub_port[4]; /* by STUBREG_* */
-static int stub_exited[3];    /* stubfs, procstub, the second client: ended (never, in a good run) */
+static uint64_t stub_port[5]; /* by STUBREG_* */
+static int stub_exited[4];    /* stubfs, procstub, the second client, execstub: ended (never, in a good run) */
+static uint64_t execstub_kill(int anywhere);
+static uint64_t boot_counts(uint64_t which, struct j_msg *rep);
 static uint64_t victim_kill(int mid_request);
 int stub_register(uint32_t boot, int kind, uint32_t port);
 int stub_register(uint32_t boot, int kind, uint32_t port)
 {
-    if ((kind != STUBREG_FS && kind != STUBREG_PROC && kind != STUBREG_PROC2) || port == 0 || stub_port[kind] != 0 ||
-        boot != (kind == STUBREG_FS ? GT_BADGE_FS : GT_BADGE_PROC)) {
+    if ((kind != STUBREG_FS && kind != STUBREG_PROC && kind != STUBREG_PROC2 && kind != STUBREG_EXEC) || port == 0 ||
+        stub_port[kind] != 0 ||
+        boot != (kind == STUBREG_FS ? GT_BADGE_FS : kind == STUBREG_EXEC ? GT_BADGE_EXEC : GT_BADGE_PROC)) {
         return 0x40000016; /* EINVAL */
     }
     stub_port[kind] = port;
@@ -943,22 +720,30 @@ static void serve_one(uint64_t ns)
         rep.r[0] = translator_kill();
 #endif
 #ifdef GT_FS
-    } else if (m.badge >= GT_BADGE_FS && m.badge <= GT_BADGE_VICTIM && (uint32_t)m.r[0] == GT_BOOT_PID) {
+    } else if (m.badge >= GT_BADGE_FS && m.badge <= GT_BADGE_EXEC && (uint32_t)m.r[0] == GT_BOOT_PID) {
         rep.r[0] = (uint64_t)8u << 32;
         rep.r[1] = next_pid++;
-    } else if (m.badge >= GT_BADGE_FS && m.badge <= GT_BADGE_VICTIM && (uint32_t)m.r[0] == GT_BOOT_EXIT) {
+    } else if (m.badge >= GT_BADGE_FS && m.badge <= GT_BADGE_EXEC && (uint32_t)m.r[0] == GT_BOOT_EXIT) {
         stub_exited[m.badge - GT_BADGE_FS] = 1;
         j_puts(m.badge == GT_BADGE_FS ? "glibcroot: stubfs ended, exit status "
                : m.badge == GT_BADGE_PROC ? "glibcroot: procstub ended, exit status "
+               : m.badge == GT_BADGE_EXEC ? "glibcroot: execstub ended, exit status "
                                           : "glibcroot: the second client ended, exit status ");
         j_putu(m.r[1]);
         j_puts("\n");
+    } else if (m.badge == GT_BADGE_BOOT && (uint32_t)m.r[0] == GT_BOOT_EXEC) {
+        execd = 1;
+    } else if (m.badge == GT_BADGE_BOOT && (uint32_t)m.r[0] == GT_BOOT_COUNTS) {
+        rep.r[0] = boot_counts(m.r[1], &rep);
     } else if (m.badge == GT_BADGE_BOOT && (uint32_t)m.r[0] == GT_BOOT_KILL) {
-        rep.r[0] = victim_kill(m.r[1] != 0);
+        /* The second client (its second word 0 or 1), or execstub (2: only
+         * inside a request; 3: wherever it is). */
+        rep.r[0] = m.r[1] == 2u || m.r[1] == 3u ? execstub_kill(m.r[1] == 3u) : victim_kill(m.r[1] != 0);
 #endif
     } else if ((m.badge == GT_BADGE_CON && io_server != 0)
 #ifdef GT_FS
-               || ((m.badge == GT_BADGE_FS || m.badge == GT_BADGE_PROC) && stubreg_server != 0 &&
+               || ((m.badge == GT_BADGE_FS || m.badge == GT_BADGE_PROC || m.badge == GT_BADGE_EXEC) &&
+                   stubreg_server != 0 &&
                    (uint32_t)m.r[0] == GT_STUBREG)
 #endif
 #ifdef GT_HELLO
@@ -989,7 +774,7 @@ static void serve_one(uint64_t ns)
         }
 #endif
 #ifdef GT_FS
-        if (m.badge == GT_BADGE_FS || m.badge == GT_BADGE_PROC) {
+        if (m.badge == GT_BADGE_FS || m.badge == GT_BADGE_PROC || m.badge == GT_BADGE_EXEC) {
             server = stubreg_server;
         }
 #endif
@@ -1024,7 +809,7 @@ static void serve_one(uint64_t ns)
     (void)j_reply(&rep);
 }
 
-#ifdef GT_HELLO
+#if defined(GT_HELLO) || defined(GT_FS)
 /* The client thread's own: its IPC buffer, and slots for capabilities its
  * calls' replies bring, taken from a pool the main thread made (the
  * loader's slot_new is the main thread's alone). */
@@ -1052,7 +837,11 @@ static void client_landing(void)
  * the reply's landing in fresh slots. The kernel's refusals as Mach's
  * MACH_SEND_INVALID_DEST (the server gone) or MACH_SEND_INTERRUPTED (any
  * other), never 0. */
+#ifdef GT_FS
+#define HELLO_CALL_NS (120u * 1000u * J_MS) /* (the program's start through execstub: stubfs bounds it) */
+#else
 #define HELLO_CALL_NS (10u * 1000u * J_MS)
+#endif
 static int call_ns(uint32_t port, struct joist_mig_msg *m, uint64_t ns);
 int joist_mig_call(uint32_t port, struct joist_mig_msg *m)
 {
@@ -1088,7 +877,7 @@ static int call_ns(uint32_t port, struct joist_mig_msg *m, uint64_t ns)
     client_landing();
     uint64_t e = j_call(port, &c, ns);
     if (e != J_OK && e != J_E_PEER && e != J_E_GONE) {
-        j_puts("hello: the kernel refused a call: ");
+        j_puts("glibcroot: the kernel refused a client call: ");
         j_putu(e);
         j_puts("\n");
     }
@@ -1576,7 +1365,7 @@ static void pager_run(struct worker *k, const struct j_counters *base)
     uint64_t tmp = slot_new();
     must(j_cap_mint(root_ep_c, tmp, J_R_SEND | J_R_GRANT, GT_BADGE_CON), "cap_mint (console)");
     for (unsigned i = 0; i < GT_FDS; i++) {
-        must(j_cap_give(c.task, tmp, GT_SLOT_FD0 + i, J_R_SEND), "cap_give (console)");
+        must(j_cap_give(c.task, tmp, GT_SLOT_FD0 + i, J_R_SEND | J_R_GRANT), "cap_give (console)");
     }
     must(j_cap_delete(tmp), "cap_delete (console)");
     must(j_cap_mint(root_ep_c, tmp, J_R_SEND | J_R_GRANT, GT_BADGE_BOOT2), "cap_mint (bootstrap)");
@@ -1665,7 +1454,7 @@ static void pager_run(struct worker *k, const struct j_counters *base)
 #ifdef GT_FS
 /* ---- stubfs under the program (Phase 7 step 4) ---- */
 
-static struct worker stub[3]; /* stubfs, procstub (GT_PROC), the second client (GT_FS_VICTIM) */
+static struct worker stub[4]; /* stubfs, procstub (GT_PROC), the second client (GT_FS_VICTIM), execstub */
 static struct j_counters run_base; /* the count without the program's threads */
 static int victim_live;
 
@@ -1709,6 +1498,11 @@ static void stub_start(unsigned n, uint64_t mod, uint64_t badge, uint64_t nmods)
     must(j_cap_give(mm_task, k->task, MM_S_ROOT + 1u + n, J_R_ALL), "cap_give (a stub, to mm)");
     struct j_msg r = ask(MM_REQ_ADOPT, MM_S_ROOT + 1u + n);
     check(r.r[0] == MM_OK, "mm's ADOPT of a stub failed");
+    if (mod == GT_MOD_STUBFS && stub_port[STUBREG_EXEC] != 0) {
+        /* execstub's port, a start-up name of stubfs's: its
+         * file_exec_paths passes the request on. */
+        must(j_cap_give(k->task, stub_port[STUBREG_EXEC], GT_SLOT_EXEC, J_R_SEND | J_R_GRANT), "cap_give (execstub's port, to stubfs)");
+    }
     if (mod == GT_MOD_VICTIM) {
         must(j_cap_give(k->task, stub_port[STUBREG_FS], GT_SLOT_CRDIR, J_R_SEND | J_R_GRANT), "cap_give (the second client's root directory)");
         must(j_cap_give(k->task, stub_port[STUBREG_FS], GT_SLOT_CWDIR, J_R_SEND | J_R_GRANT), "cap_give (its working directory)");
@@ -1732,10 +1526,23 @@ static void stubs_start(uint64_t task, uint64_t nmods)
     if (nmods <= GT_MOD_ARCHIVE) {
         die("GT_FS needs six modules: mm, the program, its arguments, its stdin, stubfs, its archive");
     }
+    uint64_t t0, now, ncpu;
+    if (nmods > GT_MOD_EXECSTUB) {
+        /* execstub first: stubfs is started with its port. */
+        stub_start(3, GT_MOD_EXECSTUB, GT_BADGE_EXEC, nmods);
+        must(j_clock(&t0, &ncpu), "clock");
+        while (stub_port[STUBREG_EXEC] == 0) {
+            must(j_clock(&now, &ncpu), "clock");
+            if (now - t0 >= GT_WAIT_NS || stub_exited[3]) {
+                die("execstub ended or never handed over its port");
+            }
+            serve_one(10u * J_MS);
+        }
+    }
     stub_start(0, GT_MOD_STUBFS, GT_BADGE_FS, nmods);
 #ifdef GT_PROC
     if (nmods <= GT_MOD_PROCSTUB) {
-        die("GT_PROC needs a seventh module: procstub");
+        die("GT_PROC needs eight modules: execstub the seventh, procstub the eighth");
     }
     stub_start(1, GT_MOD_PROCSTUB, GT_BADGE_PROC, nmods);
 #else
@@ -1744,7 +1551,6 @@ static void stubs_start(uint64_t task, uint64_t nmods)
 #ifndef GT_SIGV
     stub_port[STUBREG_PROC2] = ~0ull; /* none wanted */
 #endif
-    uint64_t t0, now, ncpu;
     must(j_clock(&t0, &ncpu), "clock");
     while (stub_port[STUBREG_FS] == 0 || stub_port[STUBREG_PROC] == 0 || stub_port[STUBREG_PROC2] == 0) {
         must(j_clock(&now, &ncpu), "clock");
@@ -1822,6 +1628,206 @@ static uint64_t victim_kill(int mid_request)
     return e;
 }
 
+/* mm's and the kernel's counts, for a program that checks that what it
+ * did left nothing behind (glibctest's exec mode; GT_BOOT_COUNTS): WHICH 0
+ * mm's tasks served, its free pages, the faults its records have; 1 the
+ * kernel's objects, threads and spaces; 2 its leaves, mappings and the
+ * pages lent for page tables in use. (Both are the root's alone to ask.) */
+static uint64_t boot_counts(uint64_t which, struct j_msg *rep)
+{
+    struct j_counters c;
+    if (which == 0) {
+        struct j_msg r = ask(MM_REQ_STATUS, 0);
+        rep->r[1] = r.r[1];
+        rep->r[2] = r.r[2];
+        rep->r[3] = r.r[3];
+        return r.r[0] == MM_OK ? 0 : 1;
+    }
+    if (which > 2u || j_debug_counters(&c) != J_OK) {
+        return 1;
+    }
+    rep->r[1] = which == 1 ? c.objects : c.leaves;
+    rep->r[2] = which == 1 ? c.threads : c.mappings;
+    rep->r[3] = which == 1 ? c.spaces : c.table_pages;
+    return 0;
+}
+
+/* execstub destroyed while it serves a request (the program asks:
+ * GT_BOOT_KILL with 2; glibctest's exec mode): 0; 1 if there is none; 2 if
+ * its thread is waiting for a request (the program asks again). In a
+ * request it is in a Call of its own, to stubfs or to mm. With ANYWHERE
+ * (GT_BOOT_KILL with 3) it is destroyed wherever it is: on one CPU a
+ * request of execstub's runs from its first call to its answer without
+ * the asking program having the CPU, so the program never finds it inside
+ * one. */
+static uint64_t execstub_kill(int anywhere)
+{
+    if (stub[3].task == 0 || stub_port[STUBREG_EXEC] == 0) {
+        return 1;
+    }
+    struct j_thread_regs regs = {0};
+    uint64_t where = 0;
+    if (j_thread_suspend(stub[3].thread) == J_OK && j_thread_read_regs(stub[3].thread, &regs) == J_OK) {
+        where = J_RS_STATE(regs.r[J_RSTATE]);
+    }
+    int inside = where == J_RS_BLOCKED_REPLY || where == J_RS_BLOCKED_SEND;
+    if (!inside && !anywhere) {
+        (void)j_thread_resume(stub[3].thread);
+        return 2;
+    }
+    uint64_t e = j_task_destroy(stub[3].task);
+    int more = 1;
+    for (unsigned i = 0; more && i < 1000u; i++) {
+        must(j_continue(1000, &more), "continue");
+    }
+    (void)j_cap_delete(stub[3].thread);
+    (void)j_cap_delete(stub[3].sc);
+    (void)j_cap_delete(stub[3].task);
+    stub[3].task = 0;
+    j_puts(inside ? "glibcroot: execstub destroyed at the program's asking, inside a request\n"
+                  : "glibcroot: execstub destroyed at the program's asking, between requests\n");
+    return e;
+}
+
+/* ---- the program started through execstub (Phase 7 step 7, item 8) ----
+ *
+ * With execstub in the image the loader doesn't touch the program: its
+ * task is made empty and adopted by mm, the root asks mm for its builder
+ * and stubfs to run the archive's GT_PROGRAM there (file_exec_paths, as
+ * execve does: its ports the slots the root filled), and starts its thread
+ * where mm says. So the program's memory is mm's from its first page, and
+ * a fork copies all of it. The call is made by a second thread: stubfs and
+ * execstub print through the console, which this one serves. */
+/* (fs.defs' user stubs measure their strings with it; the root has no
+ * libc.) */
+size_t strnlen(const char *s, size_t max);
+size_t strnlen(const char *s, size_t max)
+{
+    size_t n = 0;
+    while (n < max && s[n] != 0) {
+        n++;
+    }
+    return n;
+}
+int root_dir_lookup(uint32_t dir, const char *name, int flags, uint32_t mode, int *retry, char *retry_name,
+                    uint32_t *result);
+int root_file_exec_paths(uint32_t file, uint32_t task, int flags, const char *path, const char *abspath,
+                         const char *argv, uint32_t argv_n, const char *envp, uint32_t envp_n,
+                         const uint32_t *fds, int fds_poly, uint32_t fds_n, const uint32_t *ports, int ports_poly,
+                         uint32_t ports_n, const int *ints, uint32_t ints_n, const uint32_t *dealloc,
+                         uint32_t dealloc_n, const uint32_t *destroy, uint32_t destroy_n);
+static char exec_argv[GT_ARGS_MAX + 512u], exec_envp[GT_ARGS_MAX + 512u];
+static uint32_t exec_argv_n, exec_envp_n;
+static uint64_t exec_builder;
+static volatile int exec_done;
+static int exec_err, exec_step;
+static __attribute__((aligned(16))) uint8_t exec_stack[65536];
+
+/* Module 2's arguments and environment as file_exec_paths takes them:
+ * the strings one after another. (put_args lays them out in `page`, for
+ * the loader's block; taken from there.) */
+static void exec_args(uint64_t nmods)
+{
+    clear();
+    uint64_t s = 512u;
+    uint64_t av[GT_ARGS_WORDS];
+    (void)put_args(nmods, &s, av);
+    unsigned i = 0;
+    for (unsigned part = 0; part < 2u; part++, i++) {
+        char *to = part == 0 ? exec_argv : exec_envp;
+        uint32_t n = 0;
+        for (; av[i] != 0; i++) {
+            const uint8_t *from = page + (av[i] - GT_BLOCK_VA);
+            do {
+                to[n++] = (char)*from;
+            } while (*from++ != 0);
+        }
+        *(part == 0 ? &exec_argv_n : &exec_envp_n) = n;
+    }
+}
+
+static void exec_client(void)
+{
+    must(j_ipc_buffer(cbuf), "ipc_buffer (client)");
+    static char retry_name[1024];
+    static uint32_t ports[INIT_PORT_MAX], fds[GT_FDS];
+    static int ints[INIT_INT_MAX];
+    uint32_t file = 0;
+    int retry = 0;
+    ports[INIT_PORT_BOOTSTRAP] = GT_SLOT_BOOT;
+    ports[INIT_PORT_CRDIR] = GT_SLOT_CRDIR;
+    ports[INIT_PORT_CWDIR] = GT_SLOT_CWDIR;
+#ifdef GT_PROC
+    ports[INIT_PORT_PROC] = GT_SLOT_PROC;
+#endif
+    ints[INIT_UMASK] = 022;
+    for (unsigned i = 0; i < GT_FDS; i++) {
+        fds[i] = GT_SLOT_FD0 + i;
+    }
+    exec_step = 1;
+    /* O_READ | O_EXEC (glibc's bits/fcntl.h: 1 and 4). */
+    int e = root_dir_lookup((uint32_t)stub_port[STUBREG_FS], GT_PROGRAM, 1 | 4, 0, &retry, retry_name, &file);
+    if (e == 0) {
+        exec_step = 2;
+        e = root_file_exec_paths(file, (uint32_t)exec_builder, 0, "/" GT_PROGRAM, "/" GT_PROGRAM, exec_argv,
+                                 exec_argv_n, exec_envp, exec_envp_n, fds, 19, GT_FDS, ports, 19, INIT_PORT_MAX,
+                                 ints, INIT_INT_MAX, 0, 0, 0, 0);
+        (void)j_cap_delete(file);
+    }
+    exec_err = e;
+    exec_done = 1;
+    for (;;) {
+        sleep_ns(1000u * J_MS);
+    }
+}
+
+/* The program in k->task (empty, adopted: mm's badge for it) built; its
+ * entry and stack pointer. */
+static void exec_start(uint64_t badge, uint64_t *entry, uint64_t *sp)
+{
+    landing();
+    struct j_msg m = {.r = {MM_REQ_BUILDER, badge, 0, 0}};
+    must(j_call(mm_root, &m, J_FOREVER), "call (mm)");
+    check(m.r[0] == MM_OK && J_CAPS_COUNT(m.caps) == 1, "mm's BUILDER failed");
+    exec_builder = J_CAPS_SLOT(m.caps, 0);
+    landed(m.caps);
+    for (unsigned i = 0; i < CLIENT_SLOTS; i++) {
+        cslot[i] = slot_new();
+    }
+    uint64_t ct = slot_new(), csc = slot_new();
+    must(j_thread_spawn(J_ROOT_SELF, ct, (uint64_t)(uintptr_t)exec_client,
+                        (uint64_t)(uintptr_t)(exec_stack + sizeof exec_stack - 8u)),
+         "thread_spawn (client)");
+    must(j_sc_create(csc, GT_PRIO, 10 * J_MS, 10 * J_MS), "sc_create (client)");
+    must(j_sc_bind(csc, ct), "sc_bind (client)");
+    uint64_t t0, now, ncpu;
+    must(j_clock(&t0, &ncpu), "clock");
+    while (!exec_done) {
+        must(j_clock(&now, &ncpu), "clock");
+        if (now - t0 >= GT_WAIT_NS || stub_exited[0] || stub_exited[3]) {
+            die("the program's start through execstub never ended, or a stub ended");
+        }
+        serve_one(J_MS);
+    }
+    must(j_thread_kill(ct), "thread_kill (client)");
+    must(j_cap_delete(ct), "cap_delete (client)");
+    must(j_cap_delete(csc), "cap_delete (client's context)");
+    if (exec_err != 0) {
+        j_puts(exec_step == 1 ? "glibcroot: no /" GT_PROGRAM " in stubfs's archive: dir_lookup's error "
+                              : "glibcroot: file_exec_paths of /" GT_PROGRAM " failed: error ");
+        j_putu((uint32_t)exec_err);
+        j_puts("\n");
+        die("the program could not be started through execstub");
+    }
+    m = (struct j_msg){.r = {MM_REQ_BUILDER_DONE, badge, MM_CLONE_KEEP, 0}};
+    must(j_call(mm_root, &m, J_FOREVER), "call (mm)");
+    check(m.r[0] == MM_OK, "mm's BUILDER_DONE failed");
+    *entry = m.r[1];
+    *sp = m.r[2];
+    must(j_cap_delete(exec_builder), "cap_delete (the builder)");
+    j_puts("glibcroot: the program built by execstub from /" GT_PROGRAM " (stubfs's archive)\n");
+}
+
 /* The stubs destroyed, and the root's capabilities to them and their
  * ports deleted. */
 static void stubs_end(void)
@@ -1829,9 +1835,9 @@ static void stubs_end(void)
     if (victim_live) {
         (void)victim_kill(0);
     }
-    for (unsigned n = 0; n < 2u; n++) {
-        if (stub[n].task == 0) {
-            continue;
+    for (unsigned n = 0; n < 4u; n++) {
+        if (stub[n].task == 0 || n == 2u) {
+            continue; /* (the second client: above) */
         }
         (void)j_task_destroy(stub[n].task);
         (void)j_cap_delete(stub[n].thread);
@@ -1839,6 +1845,9 @@ static void stubs_end(void)
         (void)j_cap_delete(stub[n].task);
     }
     (void)j_cap_delete(stub_port[STUBREG_FS]);
+    if (stub_port[STUBREG_EXEC] != 0) {
+        (void)j_cap_delete(stub_port[STUBREG_EXEC]);
+    }
 #ifdef GT_PROC
     (void)j_cap_delete(stub_port[STUBREG_PROC]);
 #endif
@@ -1873,14 +1882,29 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     k.task = slot_new();
     k.thread = slot_new();
     k.sc = slot_new();
-#ifdef GT_MM_IMAGE
-    mmi_task = k.task;
+    uint64_t entry = 0, sp = 0;
+#ifdef GT_FS
+    int by_exec = nmods > GT_MOD_EXECSTUB;
+#else
+    int by_exec = 0;
 #endif
-    uint64_t entry = ld_load_quota(1, k.task, GT_DONATION);
-    uint64_t sp = lay_out(k.task, entry, nmods);
-#ifdef GT_MM_IMAGE
-    mmi_task = 0;
+    if (by_exec) {
+#ifdef GT_FS
+        /* Empty: execstub builds it, below. */
+        must(j_task_create(GT_DONATION, k.task), "task_create (the program, empty)");
+        /* Its page tables' pages lent, as the loader lends them to a task
+         * it loads (0021): mm maps with its own, but what the program maps
+         * itself (glibc's kernel regions: its IPC buffers, its windows)
+         * needs these. Without them a fork lost the words of every reply
+         * to its parent (the buffers then come from private memory, which
+         * a clone makes read-only). */
+        ld_tables(k.task);
+        exec_args(nmods);
 #endif
+    } else {
+        entry = ld_load_quota(1, k.task, GT_DONATION);
+        sp = lay_out(k.task, entry, nmods);
+    }
     map_stdin(nmods);
     root_ep_c = slot_new();
     must(j_obj_create(J_ENDPOINT, root_ep_c), "obj_create (console)");
@@ -1888,7 +1912,7 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     uint64_t tmp = slot_new();
     must(j_cap_mint(root_ep_c, tmp, J_R_SEND | J_R_GRANT, GT_BADGE_CON), "cap_mint (console)");
     for (unsigned i = 0; i < GT_FDS; i++) {
-        must(j_cap_give(k.task, tmp, GT_SLOT_FD0 + i, J_R_SEND), "cap_give (console)");
+        must(j_cap_give(k.task, tmp, GT_SLOT_FD0 + i, J_R_SEND | J_R_GRANT), "cap_give (console)");
     }
     must(j_cap_delete(tmp), "cap_delete (console)");
     must(j_cap_mint(root_ep_c, tmp, J_R_SEND | J_R_GRANT, GT_BADGE_BOOT), "cap_mint (bootstrap)");
@@ -1911,13 +1935,11 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
 #endif
 #ifdef GT_FS
     stubs_start(k.task, nmods);
+    if (by_exec) {
+        exec_start(r.r[1], &entry, &sp);
+    }
 #endif
-#ifdef GT_MM_IMAGE
-    must(j_thread_spawn(k.task, k.thread, stage_make(k.task, entry, sp), GT_STAGE_WORDS + J_PAGE),
-         "thread_spawn (the program's stage)");
-#else
     must(j_thread_spawn(k.task, k.thread, entry, sp), "thread_spawn (the program)");
-#endif
     must(j_cap_give(k.task, k.task, 1, J_R_ALL), "cap_give (the task's own)");
     must(j_cap_give(k.task, k.thread, 2, J_R_ALL), "cap_give (its thread's)");
     j_puts("glibcroot: started\n");
@@ -1991,13 +2013,16 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
         if (gone && exited) {
             break;
         }
-        if (!gone || live.threads != still_threads) {
+        /* (After an execve the first thread is gone and the program goes
+         * on: only its exit's report ends the wait, or the time limit.) */
+        if (!gone || live.threads != still_threads || execd) {
             still_threads = live.threads;
             still_since = now;
         } else if (now - still_since >= 2000u * J_MS) {
             break;
         }
 #else
+        (void)execd; /* (no stubfs: no program to exec; read for the compiler) */
         if (live.threads <= run_base.threads) {
             break;
         }
@@ -2041,9 +2066,9 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
 #ifdef GT_FS
 #ifdef GT_SIGV
     /* The second client ends by the program's signals: that is the test. */
-    check(!stub_exited[0] && !stub_exited[1], "a stub ended before the program");
+    check(!stub_exited[0] && !stub_exited[1] && !stub_exited[3], "a stub ended before the program");
 #else
-    check(!stub_exited[0] && !stub_exited[1] && !stub_exited[2], "a stub ended before the program");
+    check(!stub_exited[0] && !stub_exited[1] && !stub_exited[2] && !stub_exited[3], "a stub ended before the program");
 #endif
     stubs_end();
 #endif

@@ -28,14 +28,15 @@ static unsigned failed, checks;
     } while (0)
 
 /* The Hurd's numbers don't matter here: four that differ. */
-enum { ESRCH_ = 3, EINVAL_ = 22, EPERM_ = 1, ENOMEM_ = 12, ECHILD_ = 10, EAGAIN_ = 35, EBUSY_ = 16 };
+enum { ESRCH_ = 3, EINVAL_ = 22, EPERM_ = 1, ENOMEM_ = 12, ECHILD_ = 10, EAGAIN_ = 35, EBUSY_ = 16, EACCES_ = 13 };
 static const struct pt_errors errs = {.esrch = ESRCH_,
                                       .einval = EINVAL_,
                                       .eperm = EPERM_,
                                       .enomem = ENOMEM_,
                                       .echild = ECHILD_,
                                       .eagain = EAGAIN_,
-                                      .ebusy = EBUSY_};
+                                      .ebusy = EBUSY_,
+                                      .eacces = EACCES_};
 
 /* The table between two guards: an index one before it or one past it
  * reads words that are not 0 (a record "in use" to a routine that doesn't
@@ -145,6 +146,9 @@ static void test_bad_caller(void)
         CHECK(pt_mark_cont(T, i) == EINVAL_);
         CHECK(pt_mark_exit(T, i, 0, 0) == EINVAL_);
         CHECK(pt_session(T, i, &x) == EINVAL_ && x == -7);
+        CHECK(pt_reassign(T, i, 9) == EINVAL_ && pt_mark_exec(T, i) == EINVAL_);
+        pt_notice_failed(T, i, 2, 3, PT_CLD_EXITED, 0);
+        pt_newids_failed(T, i, 2);
         CHECK(memcmp(&copy, T, sizeof copy) == 0);
     }
 }
@@ -507,6 +511,168 @@ static void test_notice(void)
     CHECK(pt_check(T));
 }
 
+/* Phase 7 step 7: proc_reassign (an exec's new task) and proc_mark_exec. */
+static void test_reassign(void)
+{
+    fresh();
+    int gone[PROCSTUB_PROCS];
+    uint32_t ng;
+    int a = pt_new(T, -1), b = 0, c = 0, q = -7;
+    CHECK(T->p[a].root && pt_child(T, a, 1, &b) == 0 && pt_task2proc(T, a, 1, &q) == 0 && !T->p[b].root);
+    CHECK(pt_child(T, b, 2, &c) == 0 && pt_task2proc(T, b, 2, &q) == 0);
+    CHECK(pt_set_msgport(T, a) == 0 && pt_set_msgport(T, b) == 0 && pt_set_msgport(T, c) == 0);
+    /* b, stopped, with locations, an owner, SA_NOCLDSTOP, its group its
+     * own, a notice and a newids waiting. */
+    CHECK(pt_setpgrp(T, b, 0, 0) == 0 && T->p[b].pgrp == 3 && T->p[b].newids);
+    CHECK(pt_set_arg_locations(T, b, 0x1000, 0x2000) == 0 && pt_setowner(T, b, 42, 0) == 0);
+    CHECK(pt_mark_stop(T, c, 19, 0) == 0 && T->p[b].notice && pt_mod_stopchild(T, b, 0) == 0);
+    CHECK(pt_mark_stop(T, b, 20, 0) == 0 && T->p[b].stopped);
+    struct pt_table copy = *T;
+    /* Refused, nothing changed: no identity; a task that is a live
+     * process's, its own too. */
+    CHECK(pt_reassign(T, b, 0) == EINVAL_ && pt_reassign(T, b, 2) == EBUSY_ && pt_reassign(T, b, 1) == EBUSY_);
+    CHECK(memcmp(&copy, T, sizeof copy) == 0);
+    CHECK(pt_reassign(T, b, 7) == 0 && pt_check(T));
+    const struct pt_proc *p = &T->p[b];
+    /* Kept: who it is, its children, its owner, what it is to be told. */
+    CHECK(p->pid == 3 && p->ppid == 2 && p->pgrp == 3 && p->sid == 2 && p->given && p->owned && p->owner == 42);
+    CHECK(T->p[c].ppid == 3 && p->notice && p->n_pid == 4 && p->newids);
+    /* Changed: its task; fresh (no message port until the new program's);
+     * its stop, locations and SA_NOCLDSTOP forgotten; it has called exec. */
+    CHECK(p->task == 7 && p->fresh && !p->stopped && !p->reported && p->status == 0 && p->argv == 0 && p->envp == 0 &&
+          !p->nostopchild && p->execd && !p->exited && !p->zombie);
+    /* The old task is nobody's now; the new one is its. */
+    CHECK(pt_task2proc(T, b, 1, &q) == ESRCH_ && pt_task2proc(T, b, 7, &q) == 0 && q == b);
+    CHECK(pt_pid2task(T, a, 3, &q) == 0 && q == b);
+    int x = -7;
+    CHECK(pt_child(T, a, 1, &x) == 0); /* (the old identity is free for a new process) */
+    pt_died(T, x, gone, &ng);
+    /* A kill waits: its message port is the new program's to set; and
+     * what is to be told it is kept until then, a later notice too. */
+    int32_t pid = -7, ppid = -7, pg = -7;
+    int code = -7, st = -7, o = -7;
+    CHECK(pt_msgport_of(T, a, 3, &q) == 0 && q == b && T->p[b].fresh);
+    CHECK(pt_notice(T, 0, &pid, &code, &st) == a && pid == 5 && code == PT_CLD_KILLED); /* (x's death, above) */
+    pid = -7;
+    CHECK(pt_notice(T, 0, &pid, &code, &st) == -1 && pid == -7 && T->p[b].notice);
+    for (int k; (k = pt_newids(T, 0, &ppid, &pg, &o)) != -1;) {
+        CHECK(k != b); /* (the others whose group's state b's move changed) */
+    }
+    CHECK(T->p[b].newids);
+    CHECK(pt_mark_exit(T, c, 3 << 8, 0) == 0);
+    pt_died(T, c, gone, &ng);
+    CHECK(pt_notice(T, 0, &pid, &code, &st) == -1 && T->p[b].notice && T->p[b].n_code == PT_CLD_EXITED);
+    CHECK(pt_set_msgport(T, b) == 0 && !T->p[b].fresh);
+    CHECK(pt_notice(T, 0, &pid, &code, &st) == b && pid == 4 && code == PT_CLD_EXITED && st == 3);
+    CHECK(pt_newids(T, 0, &ppid, &pg, &o) == b && ppid == 2 && pg == 3);
+    /* Its child is waitable still. */
+    CHECK(pt_wait(T, b, -1, 0, &q, &pid, &st, &code) == 0 && pid == 4 && st == 3 << 8);
+    /* Again (a chain of execs); then its exit marked: refused, as for a
+     * zombie, nothing changed. */
+    CHECK(pt_reassign(T, b, 8) == 0 && T->p[b].task == 8 && T->p[b].fresh && pt_set_msgport(T, b) == 0);
+    CHECK(pt_mark_exit(T, b, 0, 0) == 0);
+    copy = *T;
+    CHECK(pt_reassign(T, b, 9) == ESRCH_ && pt_mark_exec(T, b) == ESRCH_ && memcmp(&copy, T, sizeof copy) == 0);
+    pt_died(T, b, gone, &ng);
+    copy = *T;
+    CHECK(T->p[b].zombie && pt_reassign(T, b, 9) == ESRCH_ && pt_mark_exec(T, b) == ESRCH_ &&
+          memcmp(&copy, T, sizeof copy) == 0 && pt_check(T));
+    /* The first process (the root's) calls exec too: no task known before. */
+    CHECK(T->p[a].task == 0 && pt_reassign(T, a, 11) == 0 && T->p[a].task == 11 && T->p[a].root && T->p[a].execd &&
+          pt_check(T));
+
+    /* proc_mark_exec, and setpgid's EACCES (POSIX): a parent may not move
+     * a child that has called exec; the child itself may. */
+    fresh();
+    a = pt_new(T, -1);
+    CHECK(pt_child(T, a, 1, &b) == 0 && pt_task2proc(T, a, 1, &q) == 0 && pt_child(T, a, 2, &c) == 0 &&
+          pt_task2proc(T, a, 2, &q) == 0);
+    CHECK(pt_setpgrp(T, a, 3, 0) == 0 && T->p[b].pgrp == 3 && !T->p[b].execd);
+    CHECK(pt_setpgrp(T, a, 3, 2) == 0 && T->p[b].pgrp == 2);
+    CHECK(pt_mark_exec(T, b) == 0 && T->p[b].execd && !T->p[c].execd && !T->p[a].execd);
+    copy = *T;
+    CHECK(pt_setpgrp(T, a, 3, 0) == EACCES_ && pt_setpgrp(T, a, 3, 2) == EACCES_ && pt_setpgrp(T, a, 3, 99) == EACCES_ &&
+          memcmp(&copy, T, sizeof copy) == 0);
+    CHECK(pt_setpgrp(T, a, 4, 0) == 0 && T->p[c].pgrp == 4); /* the other child: moved still */
+    CHECK(pt_setpgrp(T, b, 0, 0) == 0 && T->p[b].pgrp == 3);  /* itself */
+    CHECK(pt_setpgrp(T, b, 3, 2) == 0 && T->p[b].pgrp == 2);
+    /* The mark is kept by a later exec, and made by one. */
+    CHECK(pt_reassign(T, c, 5) == 0 && pt_setpgrp(T, a, 4, 2) == EACCES_ && pt_check(T));
+    /* A process that has called exec moves itself, whoever its parent. */
+    CHECK(pt_mark_exec(T, a) == 0 && pt_mark_exec(T, a) == 0);
+}
+
+/* A notice or a msg_proc_newids that couldn't be sent is kept until the
+ * process sets a message port (an exec on its way, or one that failed). */
+static void test_failed(void)
+{
+    fresh();
+    int gone[PROCSTUB_PROCS];
+    uint32_t ng;
+    int32_t pid = -7, ppid = -7, pg = -7;
+    int code = -7, st = -7, o = -7, q = -7;
+    int a = pt_new(T, -1), b = 0, c = 0;
+    CHECK(pt_child(T, a, 1, &b) == 0 && pt_task2proc(T, a, 1, &q) == 0);
+    CHECK(pt_child(T, a, 2, &c) == 0 && pt_task2proc(T, a, 2, &q) == 0);
+    CHECK(pt_set_msgport(T, b) == 0 && pt_set_msgport(T, c) == 0);
+    CHECK(pt_mark_exit(T, b, 5 << 8, 0) == 0);
+    pt_died(T, b, gone, &ng);
+    CHECK(pt_notice(T, 0, &pid, &code, &st) == a && pid == 3 && code == PT_CLD_EXITED && st == 5 && !T->p[a].notice);
+    /* Not sent: back, and not offered again until a message port is set. */
+    pt_notice_failed(T, a, 2, 3, PT_CLD_EXITED, 5);
+    CHECK(T->p[a].notice && T->p[a].late && T->p[a].n_pid == 3 && pt_check(T));
+    pid = -7;
+    CHECK(pt_notice(T, 0, &pid, &code, &st) == -1 && pid == -7 && T->p[a].notice);
+    CHECK(pt_set_msgport(T, a) == 0 && !T->p[a].late);
+    CHECK(pt_notice(T, 0, &pid, &code, &st) == a && pid == 3 && code == PT_CLD_EXITED && st == 5);
+    /* A later notice wins over a failed one, and is tried at once. */
+    pt_notice_failed(T, a, 2, 3, PT_CLD_EXITED, 5);
+    CHECK(T->p[a].late && pt_mark_stop(T, c, 19, 0) == 0 && !T->p[a].late && T->p[a].n_pid == 4);
+    CHECK(pt_notice(T, 0, &pid, &code, &st) == a && pid == 4 && code == PT_CLD_STOPPED && st == 19);
+    CHECK(pt_mark_cont(T, c) == 0 && pt_mark_stop(T, c, 20, 0) == 0);
+    pt_notice_failed(T, a, 2, 3, PT_CLD_EXITED, 5); /* the older one, failed late: the newer stays */
+    CHECK(!T->p[a].late && T->p[a].n_pid == 4 && T->p[a].n_status == 20);
+    CHECK(pt_notice(T, 0, &pid, &code, &st) == a && st == 20);
+    /* Not that process any more, a zombie, or no notice pt_notice gives:
+     * nothing. */
+    struct pt_table copy = *T;
+    pt_notice_failed(T, a, 3, 4, PT_CLD_EXITED, 0);
+    pt_notice_failed(T, b, 3, 4, PT_CLD_EXITED, 0);
+    pt_notice_failed(T, a, 2, 4, 0, 0);
+    pt_notice_failed(T, a, 2, 4, PT_CLD_TRAPPED, 0);
+    pt_notice_failed(T, a, 2, 4, PT_CLD_CONTINUED, 0);
+    pt_notice_failed(T, a, 2, 1, PT_CLD_EXITED, 0);
+    pt_notice_failed(T, a, 2, T->next_pid, PT_CLD_EXITED, 0);
+    pt_newids_failed(T, a, 3);
+    pt_newids_failed(T, b, 3);
+    CHECK(memcmp(&copy, T, sizeof copy) == 0);
+    /* msg_proc_newids the same; a new change is tried at once. */
+    CHECK(pt_setpgrp(T, a, 4, 0) == 0 && pt_newids(T, 0, &ppid, &pg, &o) == c && pg == 4);
+    pt_newids_failed(T, c, 4);
+    CHECK(T->p[c].newids && T->p[c].ids_late && pt_newids(T, 0, &ppid, &pg, &o) == -1 && pt_check(T));
+    CHECK(pt_setpgrp(T, a, 4, 2) == 0 && !T->p[c].ids_late && pt_newids(T, 0, &ppid, &pg, &o) == c && pg == 2);
+    /* (a setpgid that changes nothing is told too, and tried at once) */
+    pt_newids_failed(T, c, 4);
+    CHECK(T->p[c].ids_late && pt_setpgrp(T, a, 4, 2) == 0 && !T->p[c].ids_late && T->p[c].newids &&
+          pt_newids(T, 0, &ppid, &pg, &o) == c && pg == 2);
+    pt_newids_failed(T, c, 4);
+    CHECK(pt_newids(T, 0, &ppid, &pg, &o) == -1 && pt_set_msgport(T, c) == 0 && pt_newids(T, 0, &ppid, &pg, &o) == c);
+    /* A fresh process's (in an exec) waits by being fresh: its failed
+     * notice needs no mark, and the exec forgets one. */
+    pt_notice_failed(T, a, 2, 4, PT_CLD_STOPPED, 20);
+    CHECK(T->p[a].late && pt_reassign(T, a, 9) == 0 && !T->p[a].late && T->p[a].notice && pt_check(T));
+    CHECK(pt_notice(T, 0, &pid, &code, &st) == -1);
+    pt_newids_failed(T, a, 2);
+    CHECK(T->p[a].newids && !T->p[a].ids_late && pt_newids(T, 0, &ppid, &pg, &o) == -1 && pt_check(T));
+    CHECK(pt_set_msgport(T, a) == 0 && pt_notice(T, 0, &pid, &code, &st) == a && pt_newids(T, 0, &ppid, &pg, &o) == a);
+    /* Dead: nothing kept. */
+    pt_newids_failed(T, c, 4);
+    pt_notice_failed(T, c, 4, 3, PT_CLD_EXITED, 0);
+    CHECK(T->p[c].late && T->p[c].ids_late);
+    pt_died(T, c, gone, &ng);
+    CHECK(T->p[c].zombie && !T->p[c].late && !T->p[c].ids_late && !T->p[c].notice && pt_check(T));
+}
+
 static void test_setpgrp(void)
 {
     fresh();
@@ -517,6 +683,9 @@ static void test_setpgrp(void)
     CHECK(pt_child(T, a, 1, &b) == 0 && pt_task2proc(T, a, 1, &q) == 0);
     CHECK(pt_child(T, a, 2, &c) == 0 && pt_task2proc(T, a, 2, &q) == 0);
     CHECK(pt_child(T, b, 3, &d) == 0 && pt_task2proc(T, b, 3, &q) == 0);
+    /* (each has started and set its message port: until then what is to be
+     * told it is kept, Phase 7 step 7; test_reassign, test_failed) */
+    CHECK(pt_set_msgport(T, b) == 0 && pt_set_msgport(T, c) == 0 && pt_set_msgport(T, d) == 0);
     CHECK(T->p[b].pgrp == 2 && T->p[d].pgrp == 2 && !T->p[b].newids);
     /* Bad callers, bad groups. */
     for (unsigned k = 0; k < NBAD; k++) {
@@ -629,6 +798,8 @@ struct model {
     int32_t n_pid;
     uint64_t task;
     int newids;
+    /* Phase 7 step 7 */
+    int execd, late, ids_late;
 };
 
 static struct model m[PROCSTUB_PROCS];
@@ -646,6 +817,7 @@ static int m_by_pid(int32_t pid)
 static void m_notify(int par, int32_t pid, int code, int status)
 {
     if (!m[par].zombie) {
+        m[par].late = 0;
         m[par].notice = 1;
         m[par].n_pid = pid;
         m[par].n_code = code;
@@ -687,6 +859,7 @@ static void m_ids_after(void)
         if (m[k].used && !m[k].zombie && m_was[k].used && m_was[k].pid == m[k].pid &&
             (m[k].ppid != m_was[k].ppid || m[k].pgrp != m_was[k].pgrp || m_orphaned((int)k) != m_was_orph[k])) {
             m[k].newids = 1;
+            m[k].ids_late = 0;
         }
     }
 }
@@ -700,7 +873,7 @@ static void test_random(unsigned seed)
     for (unsigned step = 0; step < 400; step++) {
         int i = (int)(rnd() % (PROCSTUB_PROCS + 2)) - 1; /* -1 .. PROCS */
         int good = i >= 0 && (uint32_t)i < PROCSTUB_PROCS && m[i].used;
-        switch (rnd() % 20) {
+        switch (rnd() % 24) {
         case 0: {
             int parent = rnd() % 4 == 0 ? -1 : i;
             int okp = parent == -1 || (good && !m[i].zombie);
@@ -733,7 +906,7 @@ static void test_random(unsigned seed)
                     d->status = 9;
                 }
                 d->exited = 1;
-                d->stopped = d->fresh = d->notice = d->newids = 0;
+                d->stopped = d->fresh = d->notice = d->newids = d->late = d->ids_late = 0;
                 int par = m_by_pid(d->ppid);
                 if (par < 0) {
                     *d = (struct model){0};
@@ -971,7 +1144,7 @@ static void test_random(unsigned seed)
             int code = -7, st = -7, want = -1;
             for (unsigned n = 0; n < PROCSTUB_PROCS && want < 0; n++) {
                 unsigned k = (from + n) % PROCSTUB_PROCS;
-                if (m[k].used && m[k].notice) {
+                if (m[k].used && m[k].notice && !m[k].fresh && !m[k].late) {
                     want = (int)k;
                 }
             }
@@ -987,11 +1160,13 @@ static void test_random(unsigned seed)
         }
         case 17: {
             int doit = (int)(rnd() % 2);
-            int r = rnd() % 2 ? pt_mod_stopchild(T, i, doit) : pt_set_msgport(T, i);
+            int stopchild = (int)(rnd() % 2);
+            int r = stopchild ? pt_mod_stopchild(T, i, doit) : pt_set_msgport(T, i);
             CHECK(good ? r == 0 : r == EINVAL_);
-            if (r == 0) {
-                /* (which one it was: both are written; the model takes
-                 * the table's word only for these two flags, below) */
+            if (r == 0 && stopchild) {
+                m[i].nostop = !doit;
+            } else if (r == 0) {
+                m[i].fresh = m[i].late = m[i].ids_late = 0;
             }
             break;
         }
@@ -1009,6 +1184,10 @@ static void test_random(unsigned seed)
                 CHECK(r == ESRCH_);
                 break;
             }
+            if (q != i && m[q].execd) {
+                CHECK(r == EACCES_);
+                break;
+            }
             int32_t gr = pgid == 0 ? m[q].pid : pgid;
             int there = gr == m[q].pid;
             for (unsigned k = 0; k < PROCSTUB_PROCS; k++) {
@@ -1022,6 +1201,7 @@ static void test_random(unsigned seed)
             m_ids_before();
             m[q].pgrp = gr;
             m[q].newids = 1;
+            m[q].ids_late = 0;
             m_ids_after();
             break;
         }
@@ -1031,7 +1211,7 @@ static void test_random(unsigned seed)
             int o = -7, want = -1;
             for (unsigned n = 0; n < PROCSTUB_PROCS && want < 0; n++) {
                 unsigned k = (from + n) % PROCSTUB_PROCS;
-                if (m[k].used && m[k].newids) {
+                if (m[k].used && m[k].newids && !m[k].fresh && !m[k].ids_late) {
                     want = (int)k;
                 }
             }
@@ -1042,6 +1222,62 @@ static void test_random(unsigned seed)
                 m[want].newids = 0;
             } else {
                 CHECK(ppid == -7 && pg == -7 && o == -7);
+            }
+            break;
+        }
+        case 20: {
+            /* proc_reassign: an identity among the few proc_child uses. */
+            uint64_t task = rnd() % 7;
+            int busy = 0;
+            for (unsigned k = 0; k < PROCSTUB_PROCS; k++) {
+                busy |= m[k].used && !m[k].zombie && m[k].task == task;
+            }
+            int r = pt_reassign(T, i, task);
+            CHECK(!good || task == 0 ? r == EINVAL_ : m[i].exited ? r == ESRCH_ : busy ? r == EBUSY_ : r == 0);
+            if (r == 0) {
+                m[i].task = task;
+                m[i].fresh = 1;
+                m[i].stopped = m[i].reported = m[i].nostop = m[i].late = m[i].ids_late = 0;
+                m[i].status = 0;
+                m[i].execd = 1;
+                uint64_t u = 7, v = 7;
+                CHECK(pt_get_arg_locations(T, i, &u, &v) == 0 && u == 0 && v == 0);
+            }
+            break;
+        }
+        case 21: {
+            int r = pt_mark_exec(T, i);
+            CHECK(!good ? r == EINVAL_ : m[i].exited ? r == ESRCH_ : r == 0);
+            if (r == 0) {
+                m[i].execd = 1;
+            }
+            break;
+        }
+        case 22: {
+            /* A notice that failed: for the process there, or another
+             * pid; a notice pt_notice gives, or not. */
+            int32_t whose = good && rnd() % 4 != 0 ? m[i].pid : any32(0, next + 1);
+            int32_t pid = any32(PT_FIRST_PID, next);
+            int code = rnd() % 4 == 0 ? any32(0, 7) : (int)(PT_CLD_EXITED + rnd() % 3);
+            int st = (int)(rnd() % 64);
+            pt_notice_failed(T, i, whose, pid, code, st);
+            int okn = code >= PT_CLD_EXITED && code <= PT_CLD_STOPPED && code != PT_CLD_TRAPPED && pid >= PT_FIRST_PID &&
+                      pid < next;
+            if (good && whose == m[i].pid && !m[i].zombie && !m[i].notice && okn) {
+                m[i].notice = 1;
+                m[i].n_pid = pid;
+                m[i].n_code = code;
+                m[i].n_status = st;
+                m[i].late = !m[i].fresh;
+            }
+            break;
+        }
+        case 23: {
+            int32_t whose = good && rnd() % 4 != 0 ? m[i].pid : any32(0, next + 1);
+            pt_newids_failed(T, i, whose);
+            if (good && whose == m[i].pid && !m[i].zombie && !m[i].newids) {
+                m[i].newids = 1;
+                m[i].ids_late = !m[i].fresh;
             }
             break;
         }
@@ -1063,11 +1299,10 @@ static void test_random(unsigned seed)
                                  !p->exited == !m[k].exited && !p->stopped == !m[k].stopped &&
                                  !p->zombie == !m[k].zombie && !p->given == !m[k].given && !p->notice == !m[k].notice && !p->newids == !m[k].newids &&
                                  p->task == m[k].task && (!p->exited && !p->stopped ? 1 : p->status == m[k].status) &&
+                                 !p->fresh == !m[k].fresh && !p->nostopchild == !m[k].nostop && !p->execd == !m[k].execd &&
+                                 !p->late == !m[k].late && !p->ids_late == !m[k].ids_late &&
+                                 !p->reported == !m[k].reported &&
                                  (!p->notice || (p->n_pid == m[k].n_pid && p->n_code == m[k].n_code && p->n_status == m[k].n_status))));
-            if (m[k].used) {
-                m[k].fresh = p->fresh;      /* case 17's two flags, and */
-                m[k].nostop = p->nostopchild; /* every other change of them, checked in the directed tests */
-            }
         }
         if (failed > 20) {
             return;
@@ -1091,6 +1326,8 @@ int main(int argc, char **argv)
     test_died();
     test_notice();
     test_setpgrp();
+    test_reassign();
+    test_failed();
     for (unsigned s = 0; s < seeds && failed <= 20; s++) {
         test_random(s);
     }

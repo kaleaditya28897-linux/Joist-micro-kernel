@@ -4,7 +4,7 @@
  * (registers, the IPC buffer copied whole, capabilities moved to other
  * slots: +1000 on the way in, +2000 on the way back) and hands it to the
  * interfaces' demuxers; the runtime's memory is malloc. Then every carried
- * routine of io, fs and fsys, once per seed, and a few messages spoilt on
+ * routine of io, fs, fsys and exec, once per seed, and a few messages spoilt on
  * the way (jt_tamper) that the demuxers must refuse.
  *
  * Decision 0032's windows as the kernel keeps them (Phase 5 step 9): the
@@ -151,20 +151,23 @@ void jt_check_windows(const char *routine)
 int io_server(struct joist_mig_msg *in, struct joist_mig_msg *out);
 int fs_server(struct joist_mig_msg *in, struct joist_mig_msg *out);
 int fsys_server(struct joist_mig_msg *in, struct joist_mig_msg *out);
+int exec_server(struct joist_mig_msg *in, struct joist_mig_msg *out);
 int jt_io(uint64_t seed, unsigned *calls);
 int jt_fs(uint64_t seed, unsigned *calls);
 int jt_fsys(uint64_t seed, unsigned *calls);
+int jt_exec(uint64_t seed, unsigned *calls);
 
 static int (*const demux[])(struct joist_mig_msg *, struct joist_mig_msg *) = {io_server, fs_server,
-                                                                               fsys_server};
+                                                                               fsys_server, exec_server};
 joist_mig_routine_t io_server_routine(const struct joist_mig_msg *in);
 joist_mig_routine_t fs_server_routine(const struct joist_mig_msg *in);
 joist_mig_routine_t fsys_server_routine(const struct joist_mig_msg *in);
+joist_mig_routine_t exec_server_routine(const struct joist_mig_msg *in);
 /* MIG's other entry (<demuxer>_routine: the routine for an id, or none),
  * taken on every other call that isn't spoilt, so both are checked by the
  * same calls. */
 static joist_mig_routine_t (*const lookup[])(const struct joist_mig_msg *) = {
-    io_server_routine, fs_server_routine, fsys_server_routine};
+    io_server_routine, fs_server_routine, fsys_server_routine, exec_server_routine};
 static unsigned long jt_calls;
 
 int joist_mig_call(uint32_t port, struct joist_mig_msg *m)
@@ -300,6 +303,34 @@ kern_return_t io_read(io_t io_object, data_t *data, mach_msg_type_number_t *data
 kern_return_t dir_lookup(file_t start_dir, const_string_t file_name, int flags, mode_t mode,
                          retry_type *do_retry, string_t retry_name, mach_port_t *result);
 
+kern_return_t exec_exec_paths(file_t execserver, mach_port_t file, mach_msg_type_name_t filePoly,
+                              mach_port_t oldtask, int flags, const_string_t path, const_string_t abspath,
+                              const_data_t argv, mach_msg_type_number_t argvCnt, const_data_t envp,
+                              mach_msg_type_number_t envpCnt, const_portarray_t dtable,
+                              mach_msg_type_name_t dtablePoly, mach_msg_type_number_t dtableCnt,
+                              const_portarray_t portarray, mach_msg_type_name_t portarrayPoly,
+                              mach_msg_type_number_t portarrayCnt, const_intarray_t intarray,
+                              mach_msg_type_number_t intarrayCnt, const_mach_port_name_array_t deallocnames,
+                              mach_msg_type_number_t deallocnamesCnt, const_mach_port_name_array_t destroynames,
+                              mach_msg_type_number_t destroynamesCnt);
+kern_return_t file_exec_paths(file_t exec_file, mach_port_t exec_task, int flags, const_string_t path,
+                              const_string_t abspath, const_data_t argv, mach_msg_type_number_t argvCnt,
+                              const_data_t envp, mach_msg_type_number_t envpCnt, const_portarray_t fdarray,
+                              mach_msg_type_name_t fdarrayPoly, mach_msg_type_number_t fdarrayCnt,
+                              const_portarray_t portarray, mach_msg_type_name_t portarrayPoly,
+                              mach_msg_type_number_t portarrayCnt, const_intarray_t intarray,
+                              mach_msg_type_number_t intarrayCnt, const_mach_port_name_array_t deallocnames,
+                              mach_msg_type_number_t deallocnamesCnt, const_mach_port_name_array_t destroynames,
+                              mach_msg_type_number_t destroynamesCnt);
+kern_return_t file_exec(file_t exec_file, mach_port_t exec_task, int flags, const_data_t argv,
+                        mach_msg_type_number_t argvCnt, const_data_t envp, mach_msg_type_number_t envpCnt,
+                        const_portarray_t fdarray, mach_msg_type_name_t fdarrayPoly,
+                        mach_msg_type_number_t fdarrayCnt, const_portarray_t portarray,
+                        mach_msg_type_name_t portarrayPoly, mach_msg_type_number_t portarrayCnt,
+                        const_intarray_t intarray, mach_msg_type_number_t intarrayCnt,
+                        const_mach_port_name_array_t deallocnames, mach_msg_type_number_t deallocnamesCnt,
+                        const_mach_port_name_array_t destroynames, mach_msg_type_number_t destroynamesCnt);
+
 static void expect(const char *what, int got, int want)
 {
     if (got != want) {
@@ -309,6 +340,7 @@ static void expect(const char *what, int got, int want)
 }
 
 static void windows(void);
+static void exec_arrays(int big);
 
 kern_return_t io_select(io_t io_object, mach_port_t reply, natural_t timeout, int *select_type);
 
@@ -360,6 +392,93 @@ static void directed(void)
     static char big[JOIST_MIG_WINDOW_MAX + 1u];
     expect("io_write, past what a call carries", io_write(7, big, sizeof big, 0, &amount), JOIST_MIG_ARRAY_TOO_LARGE);
     windows();
+    exec_arrays(0);
+    exec_arrays(1);
+}
+
+/* The two calls that start a program (Phase 7 step 7): their arrays of ports
+ * are carried, as numbers (the new task's slots: nothing renames them, as
+ * the transport renames a right), and the arrays that don't fit in line go
+ * through the one read window together. BIG: argv and the descriptors past
+ * the IPC buffer. */
+static uint64_t mix_arr(uint64_t h, const void *p, uint64_t n, size_t each)
+{
+    h = jt_mix(h, &n, 8);
+    return jt_mix(h, p, n * each);
+}
+
+static void exec_arrays(int big)
+{
+    static char argv[70000];
+    static mach_port_t fds[3000];
+    static const char env[] = "A=1\0B=22";
+    static const mach_port_t ports[6] = {9, 10, 0, 11, 0, 3};
+    static const int ints[5] = {022, 0, 0, 0, 0};
+    static const mach_port_t dealloc[2] = {40, 41};
+    static const mach_port_t destroy[1] = {50};
+    mach_msg_type_number_t nargv = big ? sizeof argv : 12u;
+    mach_msg_type_number_t nfds = big ? 3000u : 3u;
+    for (size_t i = 0; i < sizeof argv; i++) {
+        argv[i] = (char)(i % 7u == 6u ? 0 : 'a' + i % 7u);
+    }
+    for (size_t i = 0; i < 3000u; i++) {
+        fds[i] = (mach_port_t)(5u + i);
+    }
+    for (int which = 0; which < 2; which++) {
+        /* (the transport renames a right +1000 on the way in) */
+        uint32_t req = 7;
+        uint32_t file = 9u + 1000u;
+        uint32_t task = 11u + 1000u;
+        int flags = 3;
+        uint64_t h = jt_mix(JT_H0, &req, 4);
+        if (which == 0) {
+            h = jt_mix(h, &file, 4);
+        }
+        h = jt_mix(h, &task, 4);
+        h = jt_mix(h, &flags, sizeof flags);
+        h = jt_mix(h, "prog", 5);
+        h = jt_mix(h, "/bin/prog", 10);
+        h = mix_arr(h, argv, nargv, 1);
+        h = mix_arr(h, env, sizeof env, 1);
+        h = mix_arr(h, fds, nfds, sizeof fds[0]);
+        h = mix_arr(h, ports, 6, sizeof ports[0]);
+        h = mix_arr(h, ints, 5, sizeof ints[0]);
+        h = mix_arr(h, dealloc, 2, sizeof dealloc[0]);
+        h = mix_arr(h, destroy, 1, sizeof destroy[0]);
+        unsigned long set0 = wins_set;
+        unsigned long reads0 = copies[JOIST_MIG_WIN_READ];
+        jt_out_seed = 1;
+        jt_seen = 0;
+        int r = which == 0
+                    ? exec_exec_paths(7, 9, MACH_MSG_TYPE_COPY_SEND, 11, flags, "prog", "/bin/prog", argv, nargv, env,
+                                      sizeof env, fds, MACH_MSG_TYPE_COPY_SEND, nfds, ports, MACH_MSG_TYPE_COPY_SEND, 6,
+                                      ints, 5, dealloc, 2, destroy, 1)
+                    : file_exec_paths(7, 11, flags, "prog", "/bin/prog", argv, nargv, env, sizeof env, fds,
+                                      MACH_MSG_TYPE_COPY_SEND, nfds, ports, MACH_MSG_TYPE_COPY_SEND, 6, ints, 5,
+                                      dealloc, 2, destroy, 1);
+        const char *name = which == 0 ? "exec_exec_paths" : "file_exec_paths";
+        expect(name, r, KERN_SUCCESS);
+        expect("the server saw the arrays of ports as the numbers sent", jt_seen == h, 1);
+        if (big) {
+            /* One window for the call, set once (and cleared after it:
+             * check_windows), and both arrays read through it: argv in two
+             * copies. */
+            expect("the arrays past the buffer: one read window", (int)(wins_set - set0), 1);
+            expect("the arrays past the buffer: three copies", (int)(copies[JOIST_MIG_WIN_READ] - reads0), 3);
+        } else {
+            expect("arrays that fit in line: no window", (int)(wins_set - set0), 0);
+        }
+        jt_check_windows(name);
+    }
+    /* Nowhere else is an array of rights carried: the older call, with the
+     * same parameters by the same names, is refused before anything is
+     * sent. */
+    unsigned long calls0 = jt_calls;
+    expect("file_exec: an array of rights, not carried",
+           file_exec(7, 11, 3, argv, 12, env, sizeof env, fds, MACH_MSG_TYPE_COPY_SEND, 3, ports,
+                     MACH_MSG_TYPE_COPY_SEND, 6, ints, 5, dealloc, 2, destroy, 1),
+           JOIST_MIG_BAD_ARGUMENTS);
+    expect("file_exec: nothing sent", (int)(jt_calls - calls0), 0);
 }
 
 /* A reply's data, windowed or in line, from io_read with seed s: its count
@@ -450,6 +569,7 @@ int main(int argc, char **argv)
         (void)jt_io(s, &calls);
         (void)jt_fs(s, &calls);
         (void)jt_fsys(s, &calls);
+        (void)jt_exec(s, &calls);
     }
     /* The round trip must have used both windows, and copies of the most a
      * call moves (its loops). */

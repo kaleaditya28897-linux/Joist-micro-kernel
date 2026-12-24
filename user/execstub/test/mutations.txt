@@ -1,0 +1,351 @@
+# Injected bugs in ../execlay.c that the host test must catch (make mutate).
+# Each block: '== name FILE' (FILE relative to user/execstub/), then
+# '-- find' and the text (found exactly once), then '-- replace' and its
+# replacement. (The validator's own rules have their mutations in
+# kernel/test/mutations.txt.)
+
+== head-script-not-named execlay.c
+-- find
+    if (have >= 2u && head[0] == '#' && head[1] == '!') {
+        return EXL_ENOEXEC;
+    }
+    if (elf_validate_part(head, have, size, EXL_USER_LO, EXL_USER_HI, img) != KERR_OK) {
+        return EXL_ENOEXEC;
+    }
+-- replace
+    if (have >= 2u && head[0] == '#' && head[1] == '!') {
+        return EXL_ENOEXEC;
+    }
+    if (0) {
+        return EXL_ENOEXEC;
+    }
+
+== head-size-is-the-bytes-read execlay.c
+-- find
+    if (elf_validate_part(head, have, size, EXL_USER_LO, EXL_USER_HI, img) != KERR_OK) {
+-- replace
+    if (elf_validate_part(head, have, have, EXL_USER_LO, EXL_USER_HI, img) != KERR_OK) {
+
+== head-any-size-taken execlay.c
+-- find
+    if (elf_validate_part(head, have, size, EXL_USER_LO, EXL_USER_HI, img) != KERR_OK) {
+-- replace
+    if (elf_validate_part(head, have, ~0ull, EXL_USER_LO, EXL_USER_HI, img) != KERR_OK) {
+
+== head-segments-up-to-the-stack execlay.c
+-- find
+    if (elf_validate_part(head, have, size, EXL_USER_LO, EXL_USER_HI, img) != KERR_OK) {
+-- replace
+    if (elf_validate_part(head, have, size, EXL_USER_LO, EXL_STACK_LO, img) != KERR_OK) {
+
+== head-segments-over-the-stack execlay.c
+-- find
+    if (elf_validate_part(head, have, size, EXL_USER_LO, EXL_USER_HI, img) != KERR_OK) {
+-- replace
+    if (elf_validate_part(head, have, size, EXL_USER_LO, 0x100000000ull, img) != KERR_OK) {
+
+== head-segments-from-zero execlay.c
+-- find
+    if (elf_validate_part(head, have, size, EXL_USER_LO, EXL_USER_HI, img) != KERR_OK) {
+-- replace
+    if (elf_validate_part(head, have, size, 0, EXL_USER_HI, img) != KERR_OK) {
+
+== head-short-read-taken execlay.c
+-- find
+    if (have < size && have != EXL_HEAD) {
+-- replace
+    if (0) {
+
+== phdr-in-no-segment-taken execlay.c
+-- find
+            return EXL_OK;
+        }
+    }
+    return EXL_ENOEXEC;
+-- replace
+            return EXL_OK;
+        }
+    }
+    *phdr = EXL_USER_LO + phoff;
+    *phdrsz = phnum * 56u;
+    return EXL_OK;
+
+== phdr-end-unchecked execlay.c
+-- find
+        if (s->offset <= phoff && phoff + phnum * 56u <= s->offset + s->filesz) {
+-- replace
+        if (s->offset <= phoff && phoff <= s->offset + s->filesz) {
+
+== phdr-start-unchecked execlay.c
+-- find
+        if (s->offset <= phoff && phoff + phnum * 56u <= s->offset + s->filesz) {
+-- replace
+        if (phoff + phnum * 56u <= s->offset + s->filesz) {
+
+== phdr-address-is-the-segment's execlay.c
+-- find
+            *phdr = s->vaddr + (phoff - s->offset);
+-- replace
+            *phdr = s->vaddr + phoff;
+
+== phdr-size-of-one execlay.c
+-- find
+            *phdrsz = phnum * 56u;
+            return EXL_OK;
+-- replace
+            *phdrsz = 56u;
+            return EXL_OK;
+
+== seg-file-page-counted-without-the-lead execlay.c
+-- find
+    uint64_t full = s->filesz == 0 ? 0 : (lead + s->filesz) / EXL_PAGE;
+-- replace
+    uint64_t full = s->filesz == 0 ? 0 : s->filesz / EXL_PAGE;
+
+== seg-part-page-mapped-from-the-file execlay.c
+-- find
+    uint64_t full = s->filesz == 0 ? 0 : (lead + s->filesz) / EXL_PAGE;
+    uint64_t rest = s->filesz == 0 ? 0 : (lead + s->filesz) % EXL_PAGE;
+-- replace
+    uint64_t full = s->filesz == 0 ? 0 : (lead + s->filesz + EXL_PAGE - 1u) / EXL_PAGE;
+    uint64_t rest = 0;
+
+== seg-rest-without-the-lead execlay.c
+-- find
+    uint64_t rest = s->filesz == 0 ? 0 : (lead + s->filesz) % EXL_PAGE;
+-- replace
+    uint64_t rest = s->filesz == 0 ? 0 : s->filesz % EXL_PAGE;
+
+== seg-bss-only-takes-the-file's-lead execlay.c
+-- find
+    uint64_t rest = s->filesz == 0 ? 0 : (lead + s->filesz) % EXL_PAGE;
+-- replace
+    uint64_t rest = (lead + s->filesz) % EXL_PAGE;
+
+== seg-end-not-rounded-up execlay.c
+-- find
+    uint64_t end = (s->vaddr + s->memsz + EXL_PAGE - 1u) / EXL_PAGE; /* the page past its last */
+-- replace
+    uint64_t end = (s->vaddr + s->memsz) / EXL_PAGE; /* the page past its last */
+
+== seg-end-a-page-more execlay.c
+-- find
+    uint64_t end = (s->vaddr + s->memsz + EXL_PAGE - 1u) / EXL_PAGE; /* the page past its last */
+-- replace
+    uint64_t end = (s->vaddr + s->memsz) / EXL_PAGE + 1u; /* the page past its last */
+
+== seg-writable-lost execlay.c
+-- find
+    out->perms = (s->flags & ELF_SEG_W ? EXL_W : 0u) | (s->flags & ELF_SEG_X ? EXL_X : 0u);
+-- replace
+    out->perms = (s->flags & ELF_SEG_X ? EXL_X : 0u);
+
+== seg-readable-is-writable execlay.c
+-- find
+    out->perms = (s->flags & ELF_SEG_W ? EXL_W : 0u) | (s->flags & ELF_SEG_X ? EXL_X : 0u);
+-- replace
+    out->perms = (s->flags & (ELF_SEG_W | ELF_SEG_R) ? EXL_W : 0u) | (s->flags & ELF_SEG_X ? EXL_X : 0u);
+
+== seg-executable-lost execlay.c
+-- find
+    out->perms = (s->flags & ELF_SEG_W ? EXL_W : 0u) | (s->flags & ELF_SEG_X ? EXL_X : 0u);
+-- replace
+    out->perms = (s->flags & ELF_SEG_W ? EXL_W : 0u);
+
+== seg-file-first-page-is-the-offset execlay.c
+-- find
+    out->file_first = s->offset / EXL_PAGE;
+-- replace
+    out->file_first = s->offset;
+
+== seg-part-read-from-the-segment's-start execlay.c
+-- find
+        out->part_off = (s->offset / EXL_PAGE + full) * EXL_PAGE;
+-- replace
+        out->part_off = s->offset;
+
+== seg-part-read-from-the-file's-page-before execlay.c
+-- find
+        out->part_off = (s->offset / EXL_PAGE + full) * EXL_PAGE;
+-- replace
+        out->part_off = (s->offset / EXL_PAGE) * EXL_PAGE;
+
+== seg-anon-over-the-part execlay.c
+-- find
+        out->part_len = (uint32_t)rest;
+        va++;
+-- replace
+        out->part_len = (uint32_t)rest;
+
+== arrays-ports-unbounded execlay.c
+-- find
+    if (nports > EXL_PORTS_MAX || nints > EXL_INTS_MAX || ndtable > EXL_DTABLE_MAX) {
+-- replace
+    if (nints > EXL_INTS_MAX || ndtable > EXL_DTABLE_MAX) {
+
+== arrays-ints-unbounded execlay.c
+-- find
+    if (nports > EXL_PORTS_MAX || nints > EXL_INTS_MAX || ndtable > EXL_DTABLE_MAX) {
+-- replace
+    if (nports > EXL_PORTS_MAX || ndtable > EXL_DTABLE_MAX) {
+
+== arrays-dtable-unbounded execlay.c
+-- find
+    if (nports > EXL_PORTS_MAX || nints > EXL_INTS_MAX || ndtable > EXL_DTABLE_MAX) {
+-- replace
+    if (nports > EXL_PORTS_MAX || nints > EXL_INTS_MAX) {
+
+== arrays-bound-off-by-one execlay.c
+-- find
+    if (nports > EXL_PORTS_MAX || nints > EXL_INTS_MAX || ndtable > EXL_DTABLE_MAX) {
+-- replace
+    if (nports >= EXL_PORTS_MAX || nints >= EXL_INTS_MAX || ndtable >= EXL_DTABLE_MAX) {
+
+== arrays-in-one-page execlay.c
+-- find
+    at += (uint64_t)out->ports_pages * EXL_PAGE;
+-- replace
+    at += (uint64_t)nports * 4u;
+
+== arrays-ints-over-the-dtable execlay.c
+-- find
+    at += (uint64_t)out->ints_pages * EXL_PAGE;
+-- replace
+
+== arrays-pages-rounded-down execlay.c
+-- find
+    return (uint32_t)(((uint64_t)n * 4u + EXL_PAGE - 1u) / EXL_PAGE);
+-- replace
+    return (uint32_t)(((uint64_t)n * 4u) / EXL_PAGE);
+
+== arrays-a-page-per-name execlay.c
+-- find
+    return (uint32_t)(((uint64_t)n * 4u + EXL_PAGE - 1u) / EXL_PAGE);
+-- replace
+    return (uint32_t)(((uint64_t)n * 8u + EXL_PAGE - 1u) / EXL_PAGE);
+
+== arrays-empty-has-an-address execlay.c
+-- find
+    out->dtable = ndtable != 0 ? at : 0;
+-- replace
+    out->dtable = at;
+
+== block-e2big-argv-alone execlay.c
+-- find
+    if (st->argv_len > EXL_ARGS_MAX || st->envp_len > EXL_ARGS_MAX - st->argv_len) {
+-- replace
+    if (st->argv_len > EXL_ARGS_MAX || st->envp_len > EXL_ARGS_MAX) {
+
+== block-e2big-sum-wraps execlay.c
+-- find
+    if (st->argv_len > EXL_ARGS_MAX || st->envp_len > EXL_ARGS_MAX - st->argv_len) {
+-- replace
+    if (st->argv_len + st->envp_len > EXL_ARGS_MAX) {
+
+== block-e2big-a-byte-early execlay.c
+-- find
+    if (st->argv_len > EXL_ARGS_MAX || st->envp_len > EXL_ARGS_MAX - st->argv_len) {
+-- replace
+    if (st->argv_len >= EXL_ARGS_MAX || st->envp_len >= EXL_ARGS_MAX - st->argv_len) {
+
+== block-unended-string-taken execlay.c
+-- find
+    if (n != 0 && s[n - 1u] != '\0') {
+        return -1;
+    }
+-- replace
+
+== block-sp-not-aligned execlay.c
+-- find
+    uint64_t at = (EXL_STACK_HI - need) & ~15ull;
+-- replace
+    uint64_t at = (EXL_STACK_HI - need) & ~7ull;
+
+== block-no-room-for-the-data execlay.c
+-- find
+    uint64_t need = 8u * (3u + (uint64_t)argc + (uint64_t)envc + HSD_WORDS) + st->argv_len + st->envp_len;
+-- replace
+    uint64_t need = 8u * (3u + (uint64_t)argc + (uint64_t)envc) + st->argv_len + st->envp_len;
+
+== block-no-room-for-the-nulls execlay.c
+-- find
+    uint64_t need = 8u * (3u + (uint64_t)argc + (uint64_t)envc + HSD_WORDS) + st->argv_len + st->envp_len;
+-- replace
+    uint64_t need = 8u * (1u + (uint64_t)argc + (uint64_t)envc + HSD_WORDS) + st->argv_len + st->envp_len;
+
+== block-pages-miss-the-first execlay.c
+-- find
+    *bytes = (size_t)(EXL_STACK_HI - at / EXL_PAGE * EXL_PAGE);
+-- replace
+    *bytes = (size_t)(EXL_STACK_HI - (at + EXL_PAGE - 1u) / EXL_PAGE * EXL_PAGE);
+
+== block-not-cleared execlay.c
+-- find
+    for (size_t i = 0; i < bytes; i++) {
+        out[i] = 0;
+    }
+-- replace
+
+== block-argc-counts-env execlay.c
+-- find
+    put64(w, (uint64_t)count(st->argv, st->argv_len));
+-- replace
+    put64(w, (uint64_t)count(st->argv, st->argv_len) + (uint64_t)count(st->envp, st->envp_len));
+
+== block-env-pointers-into-argv execlay.c
+-- find
+    w = pointers(w, st->envp, st->envp_len, strings + st->argv_len);
+-- replace
+    w = pointers(w, st->envp, st->envp_len, strings);
+
+== block-no-null-after-argv execlay.c
+-- find
+    put64(w, 0);
+    return w + 8;
+-- replace
+    return w;
+
+== block-empty-string-skipped execlay.c
+-- find
+        if (i == 0 || s[i - 1u] == '\0') {
+-- replace
+        if ((i == 0 || s[i - 1u] == '\0') && s[i] != '\0') {
+
+== block-dtable-and-ports-swapped execlay.c
+-- find
+                                   st->arrays.dtable,
+                                   st->ndtable,
+                                   st->arrays.ports,
+                                   st->nports,
+-- replace
+                                   st->arrays.ports,
+                                   st->nports,
+                                   st->arrays.dtable,
+                                   st->ndtable,
+
+== block-stack-base-is-its-top execlay.c
+-- find
+                                   EXL_STACK_LO,
+                                   EXL_STACK_SIZE,
+-- replace
+                                   EXL_STACK_HI,
+                                   EXL_STACK_SIZE,
+
+== block-entry-not-given execlay.c
+-- find
+                                   st->entry};
+-- replace
+                                   0};
+
+== block-env-strings-not-copied execlay.c
+-- find
+    for (size_t i = 0; i < st->envp_len; i++) {
+        s[st->argv_len + i] = (uint8_t)st->envp[i];
+    }
+-- replace
+
+== block-strings-a-byte-low execlay.c
+-- find
+    uint64_t strings = EXL_STACK_HI - st->argv_len - st->envp_len;
+-- replace
+    uint64_t strings = EXL_STACK_HI - st->argv_len - st->envp_len - 1u;

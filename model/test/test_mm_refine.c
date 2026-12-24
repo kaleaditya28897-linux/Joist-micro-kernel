@@ -344,9 +344,14 @@ static int start_task(unsigned i, unsigned parent)
         return 0;
     }
     /* An adopted tree: mostly the whole pool; now and then small limits
-     * (0028), so that its ceiling and the others' reservations refuse. */
+     * (0028), so that its ceiling and the others' reservations refuse. The
+     * whole pool: a ceiling whose last pages, kept for files' cached pages
+     * (the amendment of 2026-12-23), lie past it, so that one tree's
+     * anonymous pages can still spend the pool; one time in three the
+     * pool's size, whose last 64 pages are then for files only; a small
+     * ceiling keeps a quarter. */
     uint64_t reserve = pick(6) == 0 ? pick(16) : 0;
-    uint64_t ceil = pick(6) == 0 ? 8u + pick(40) : POOL_PAGES;
+    uint64_t ceil = pick(6) == 0 ? 8u + pick(40) : pick(3) == 0 ? POOL_PAGES : POOL_PAGES + 64u;
     uint32_t tasks = pick(6) == 0 ? 2u + pick(3) : MM_MAX_TASKS;
     if (parent < NT ? mm_task_add_child(&m, TSLOT(i), at[parent].mt, &at[i].mt) != MM_OK
                     : mm_task_add(&m, TSLOT(i), &at[i].mt) != MM_OK ||
@@ -458,6 +463,8 @@ static struct {
     unsigned long clones, shares, unmaps, protects, exits, refused;
     unsigned long rnew, rgrow, rmaps, rrefused, runmaps, rprotects, rreads, rwrites, rfrees, rclones;
     unsigned long trefused, tclones_refused; /* refused by a tree's limits (or a full pool) */
+    unsigned long trefused_reserve; /* an anonymous page refused where a file's had room: the reserve */
+    unsigned long treserve_used;    /* checks that found a tree's pages among its ceiling's last */
     /* Files (0033). */
     unsigned long fmaps, fmaps_waited, fwaits, fresumes, freads, fshared_writes, fprivate_writes;
     unsigned long fsyncs, pgsyncs, pgflushes, fsizes, fdeaths, frestarts, fobjerr, fadrerr;
@@ -524,12 +531,25 @@ static uint64_t pick_used(unsigned i, int w)
     return pick(WN);
 }
 
-/* Whether task i's tree has room for one more page, by 0028's rule, on
- * mm's records (mm_check checks those records against the pages). */
-static int tree_room1(unsigned i)
+/* The abstract machine's rule for a tree's pages (0028, as amended
+ * 2026-12-23): the last pages of its ceiling, 64 or a quarter of it if that
+ * is fewer, are for cached pages of files; everything else it is charged
+ * (an anonymous page, however made; its tasks' table runs) stays below
+ * them. Written out here, not taken from mmlib. */
+static uint64_t abs_reserve(uint64_t ceil)
+{
+    return ceil / 4u < 64u ? ceil / 4u : 64u;
+}
+
+/* Whether task i's tree has room for one more page of that kind (an
+ * anonymous one, or a file's cached page), by that rule, on mm's records
+ * (mm_check checks those records against the pages). */
+enum { ANON_PAGE = 0, FILE_PAGE = 1 };
+static int tree_room1(unsigned i, int kind)
 {
     const struct mm_tree *g = &m.tree[m.task[at[i].mt].tree];
-    if (m.nfree == 0 || g->pages >= g->ceil) {
+    uint64_t top = kind == FILE_PAGE ? g->ceil : g->ceil - abs_reserve(g->ceil);
+    if (m.nfree == 0 || g->pages + g->tables >= top) {
         return 0;
     }
     uint64_t unused = 0;
@@ -550,9 +570,17 @@ static uint32_t token_for(unsigned owner)
     return ++token_seq << 8 | owner;
 }
 
+/* For which kinds of page task i's tree has no room now: NO_ANON, NO_FILE
+ * (no room for a file's page is no room for an anonymous one). */
+enum { NO_ANON = 1, NO_FILE = 2 };
+static int no_room(unsigned i)
+{
+    return (tree_room1(i, ANON_PAGE) ? 0 : NO_ANON) | (tree_room1(i, FILE_PAGE) ? 0 : NO_FILE);
+}
+
 /* Answers as mm gives them, handled in order after each call into mm. For
- * a pass with BUS_ADRERR, whether the waiter's tree had no room then (an
- * honest refusal: 0028). */
+ * a pass with BUS_ADRERR, for which kinds of page the waiter's tree had no
+ * room then (no_room; an honest refusal: 0028). */
 struct answered {
     uint32_t token;
     unsigned kind;
@@ -565,7 +593,7 @@ static void r_answer(void *ctx, uint32_t token, unsigned kind, uint64_t value)
 {
     (void)ctx;
     unsigned owner = token & 0xffu;
-    int noroom = owner < NT && at[owner].live && !tree_room1(owner);
+    int noroom = owner < NT && at[owner].live ? no_room(owner) : 0;
     if (naq < 512u) {
         aq[naq++] = (struct answered){token, kind, value, noroom};
     }
@@ -765,9 +793,16 @@ static int pass_ok(unsigned i, uint64_t a, int write, uint64_t code, int noroom)
             return 1; /* a dead server's size is its last known */
         }
     }
-    if (code == MM_BUS_ADRERR && noroom) {
+    /* The pool spent, or the tree's limits: an honest refusal, if the tree
+     * has no room for the kind of page the access needs. A file's page read,
+     * or written through a shared mapping, needs at most a cached page,
+     * which may be among the ceiling's last; anonymous memory, and a private
+     * mapping's write (its copy), an anonymous page, which may not. */
+    int needs = p->fobj != 0 && (!write || p->shared) ? NO_FILE : NO_ANON;
+    if (code == MM_BUS_ADRERR && (noroom & needs) != 0) {
         cov.trefused++;
-        return 1; /* the pool spent, or the tree's limits: an honest refusal */
+        cov.trefused_reserve += needs == NO_ANON && (noroom & NO_FILE) == 0;
+        return 1;
     }
     WRONG("%s of task %u page 0x%llx (region %u, file %u page %llu) passed 0x%llx", write ? "write" : "read", i,
           (unsigned long long)va, p->region, p->fobj, (unsigned long long)p->fp, (unsigned long long)code);
@@ -797,7 +832,7 @@ static int access_go(unsigned i, uint64_t a, int write, uint64_t v, unsigned tri
             return 1;
         }
         if (r == MM_FAULT_PASS) {
-            return pass_ok(i, a, write, code, !tree_room1(i));
+            return pass_ok(i, a, write, code, no_room(i));
         }
         cov.cow_copies += write && e != 0 && m.nfree < before;
         int back = e == 0 && p->absent; /* was of no access: mapped back */
@@ -1890,7 +1925,7 @@ static int builder_step(void)
         }
         int e = mm_build_page(&m, t, WLO + a, perms, send);
         if (e != want && !(want == MM_OK && e == MM_E_NOMEM &&
-                           (!tree_room1(i) || (p->region == 0 && used == MM_REGIONS)))) {
+                           (!tree_room1(i, ANON_PAGE) || (p->region == 0 && used == MM_REGIONS)))) {
             WRONG("page(task %u, 0x%llx, %u): %d, expected %d", i, (unsigned long long)(WLO + a), perms, e, want);
         }
         cov.brefused += e == MM_E_RANGE || e == MM_E_STATE;
@@ -2348,8 +2383,46 @@ static int step(void)
 
 /* mm's records and the kernel's mappings agree, task by task; and its
  * trees are the abstract machine's. */
+/* The reserve (0028's amendment of 2026-12-23), on mm's pages: no tree's
+ * anonymous pages (every page charged to it that is not a file's cached
+ * page: its tasks' own, their region capabilities') and table runs reach
+ * into the last pages of its ceiling. (A tree's limits are set here when it
+ * is made, with nothing charged, and never after.) */
+static int reserve_kept(void)
+{
+    static uint64_t anon[MM_MAX_TASKS];
+    memset(anon, 0, sizeof anon);
+    for (uint32_t p = 0; p < m.npages; p++) {
+        const struct mm_page *g = &m.pg[p];
+        if (g->tree != 0 && g->tree != MM_TREE_MM && g->file == 0) {
+            anon[g->tree - 1u]++;
+        }
+    }
+    for (uint32_t r = 0; r < MM_MAX_TASKS; r++) {
+        const struct mm_tree *g = &m.tree[r];
+        if (!g->live) {
+            continue;
+        }
+        uint64_t top = g->ceil - abs_reserve(g->ceil);
+        if (anon[r] + g->tables > top) {
+            WRONG("tree %u: %llu anonymous pages and %llu of tables, its ceiling %llu: more than %llu", r,
+                  (unsigned long long)anon[r], (unsigned long long)g->tables, (unsigned long long)g->ceil,
+                  (unsigned long long)top);
+        }
+        if (g->pages + g->tables > g->ceil) {
+            WRONG("tree %u: %llu pages and %llu of tables, past its ceiling %llu", r, (unsigned long long)g->pages,
+                  (unsigned long long)g->tables, (unsigned long long)g->ceil);
+        }
+        cov.treserve_used += g->pages + g->tables > top;
+    }
+    return 1;
+}
+
 static int covered(void)
 {
+    if (!reserve_kept()) {
+        return 0;
+    }
     for (unsigned i = 0; i < NT; i++) {
         for (unsigned j = i + 1u; at[i].live && j < NT; j++) {
             if (at[j].live && (at[i].tree == at[j].tree) != (m.task[at[i].mt].tree == m.task[at[j].mt].tree)) {
@@ -2532,6 +2605,9 @@ JT_TEST(mm_refines_the_abstract_machine)
     JT_CHECK(cov.fwl_reads > FWL_READS && cov.fwl_unlocks0 > FWL_UNLOCKS && cov.fwl_unlocks1 > FWL_UNLOCKS &&
              cov.fwl_at_once > FWL_AT_ONCE);
     JT_CHECK(cov.trefused > 50 && cov.tclones_refused > 20);
+    fprintf(stderr, "  coverage mm reserve: %lu anonymous pages refused where a file's page had room, %lu checks with a tree's pages among its ceiling's last\n",
+            cov.trefused_reserve, cov.treserve_used);
+    JT_CHECK(cov.trefused_reserve > 20 && cov.treserve_used > 20);
     /* Forks of file mappings (Phase 7 step 6): pages of every kind cloned, each end of a pending
      * child, and each step on a page parent and child both have. */
     JT_CHECK(cov.kshared > 200 && cov.kdirty > 100 && cov.kprivate > 150 && cov.kcopied > 150);

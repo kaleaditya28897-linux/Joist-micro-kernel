@@ -63,6 +63,35 @@ static int is_port(const ipc_type_t *it)
            it->itInName == (u_int)MACH_MSG_TYPE_POLYMORPHIC || it->itInName == MACH_MSG_TYPE_PORT_NAME;
 }
 
+/* Arrays of ports carried as numbers (Phase 7 step 7, the design's item 1):
+ * the two calls that start a program name the ports of the *new* task, by
+ * their slots there, which the caller filled itself (0034's builder); no
+ * right travels in the message, and the receiver holds nothing by them.
+ * Nowhere else is an array of rights carried. */
+static const struct {
+    const char *routine;
+    const char *param;
+} names_arrays[] = {
+    {"file_exec_paths", "fdarray"},      {"file_exec_paths", "portarray"},
+    {"file_exec_paths", "deallocnames"}, {"file_exec_paths", "destroynames"},
+    {"exec_exec_paths", "dtable"},       {"exec_exec_paths", "portarray"},
+    {"exec_exec_paths", "deallocnames"}, {"exec_exec_paths", "destroynames"},
+};
+
+static int names_array(const argument_t *a)
+{
+    if (a->argRoutine == rtNULL) {
+        return 0;
+    }
+    for (size_t i = 0; i < sizeof names_arrays / sizeof names_arrays[0]; i++) {
+        if (strcmp(a->argRoutine->rtName, names_arrays[i].routine) == 0 &&
+            strcmp(a->argName, names_arrays[i].param) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static enum wire wire_of(const argument_t *a)
 {
     const ipc_type_t *it = a->argType;
@@ -77,7 +106,7 @@ static enum wire wire_of(const argument_t *a)
         return W_STRING;
     }
     if (it->itVarArray || it->itIndefinite) {
-        if (it->itElement != NULL && is_port(it->itElement)) {
+        if (it->itElement != NULL && is_port(it->itElement) && !names_array(a)) {
             return W_BAD; /* an array of rights */
         }
         if (a->argCount == NULL || a->argCount->argMultiplier > 1) {
@@ -1290,6 +1319,11 @@ static void write_test_client_routine(FILE *f, const routine_t *rt)
                     fprintf(f, "\tif (jt_%sCnt > %uu)\n\t\tjt_%sCnt = %uu;\n", n, it->itNumber, n, it->itNumber);
                 }
                 fprintf(f, "\tjt_fill(jt_%s, jt_%sCnt * sizeof jt_%s[0]);\n", n, n, n);
+                if (a->argPoly != argNULL && akCheck(a->argPoly->argKind, akbUserArg)) {
+                    /* an array of names (names_arrays): the disposition says
+                     * nothing, no right moves */
+                    fprintf(f, "\tmach_msg_type_name_t jt_%sPoly = MACH_MSG_TYPE_COPY_SEND;\n", n);
+                }
             } else {
                 /* A small buffer: replies past it take the runtime's memory. */
                 fprintf(f, "\tmach_msg_type_number_t jt_%sCnt = 16u / sizeof jt_%s[0];\n", n, n);

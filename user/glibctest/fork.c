@@ -227,6 +227,24 @@ static void test_basic(void)
     pid_t w = reap(p, &st, 0);
     check(p > 0 && w == p && WIFEXITED(st) && WEXITSTATUS(st) == 42, "fork, _exit (42), waitpid: the child's pid and status");
 
+    /* The child's standard descriptors: the root gives this program its
+     * console with GRANT (p7-exec3; SEND alone until then), so fork can
+     * give the child the three, and a child's first write to its standard
+     * output is no longer its end (SIGLOST: no descriptor behind it). */
+    p = fork();
+    if (p == 0) {
+        static const char l1[] = "fork: (a child's write to its standard output)\n";
+        static const char l2[] = "fork: (a child's write to its standard error)\n";
+        ccheck(fcntl(0, F_GETFD) == 0 && fcntl(1, F_GETFD) == 0 && fcntl(2, F_GETFD) == 0, "descriptors 0, 1 and 2 open");
+        ccheck(write(1, l1, sizeof l1 - 1u) == (ssize_t)(sizeof l1 - 1u), "write to descriptor 1");
+        ccheck(write(2, l2, sizeof l2 - 1u) == (ssize_t)(sizeof l2 - 1u), "write to descriptor 2");
+        ccheck(printf("fork: (a child's printf)\n") > 0 && fflush(stdout) == 0, "printf and fflush (stdout)");
+        child_exit(43);
+    }
+    w = reap(p, &st, 0);
+    check(p > 0 && w == p && WIFEXITED(st) && WEXITSTATUS(st) == 43,
+          "a child writes to its standard output and error (the root's console, passed on by fork): it lives, its status");
+
     p = fork();
     if (p == 0) {
         ms(300);

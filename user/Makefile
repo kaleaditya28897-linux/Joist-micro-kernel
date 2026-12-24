@@ -126,6 +126,16 @@ $(BUILD)/stubfs.elf: $(STUBS)/$(STUBFS_ELF).elf
 $(BUILD)/procstub.elf: $(STUBS)/procstub.elf
 	@mkdir -p $(@D)
 	cp $< $@
+# Phase 7 step 7: execstub, through which glibcroot starts the program in
+# images that have it (the design's item 8), from the archive's
+# /bin/program: GLIBCTEST's ELF again, with its execute bit (what
+# glibctest's "exec" mode runs as its second program too).
+# EXECSTUB_ELF: which execstub (execstub-slow: built with
+# EXECSTUB_TEST_DELAYS, the execlimits selftest's).
+EXECSTUB_ELF ?= execstub
+$(BUILD)/execstub.elf: $(STUBS)/$(EXECSTUB_ELF).elf
+	@mkdir -p $(@D)
+	cp $< $@
 # /big.bin: more than a window carries (JOIST_MIG_WINDOW_MAX, 8 MiB), for
 # the read in one call that fd-read.c must loop for. FSARCHIVE names
 # another archive to use instead (tools/phase5/glibc-tests-run.sh: a
@@ -137,9 +147,10 @@ $(BUILD)/fsarchive.elf: $(FSARCHIVE)
 	@mkdir -p $(@D)
 	cp $< $@
 else
-$(BUILD)/fsarchive.elf:
+$(BUILD)/fsarchive.elf: $(GLIBCTEST)
 	@mkdir -p $(@D)
-	rm -rf $(BUILD)/fsarchive && mkdir -p $(BUILD)/fsarchive/etc $(BUILD)/fsarchive/data/sub
+	rm -rf $(BUILD)/fsarchive && mkdir -p $(BUILD)/fsarchive/etc $(BUILD)/fsarchive/data/sub $(BUILD)/fsarchive/bin
+	[ -z "$(GLIBCTEST)" ] || { cp $(GLIBCTEST) $(BUILD)/fsarchive/bin/program && chmod 755 $(BUILD)/fsarchive/bin/program; }
 	printf 'Hello from the archive.\n' > $(BUILD)/fsarchive/hello.txt
 	printf 'joist\n' > $(BUILD)/fsarchive/etc/hostname
 	printf 'one\ntwo\nthree\n' > $(BUILD)/fsarchive/data/sub/lines.txt
@@ -149,9 +160,9 @@ $(BUILD)/fsarchive.elf:
 	    $(FSARCHIVE_BIG_BYTES) > $(BUILD)/fsarchive/big.bin
 	chmod 644 $(BUILD)/fsarchive/hello.txt $(BUILD)/fsarchive/etc/hostname $(BUILD)/fsarchive/big.bin \
 	    $(BUILD)/fsarchive/data/sub/lines.txt $(BUILD)/fsarchive/data/pattern.bin
-	chmod 755 $(BUILD)/fsarchive/etc $(BUILD)/fsarchive/data $(BUILD)/fsarchive/data/sub
+	chmod 755 $(BUILD)/fsarchive/etc $(BUILD)/fsarchive/data $(BUILD)/fsarchive/data/sub $(BUILD)/fsarchive/bin
 	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-	    -C $(BUILD)/fsarchive -cf $@ big.bin data etc hello.txt
+	    -C $(BUILD)/fsarchive -cf $@ big.bin bin data etc hello.txt
 endif
 
 # glibctest, the first glibc program (Phase 5 step 7): built outside, with

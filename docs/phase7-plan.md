@@ -2147,3 +2147,144 @@ Built by one P53 hand-off (p7-exec1). The kernel changed only as decision
   accounts waits for Phase 8, when its servers fill the table; `smp4-sched`'s
   chance failures (about 3% of boots, on main too) are looked into later,
   its bounds untouched.
+
+### Step 7, items 1, 4-8, 11 and 12, and the fixes after review: joistmig's port arrays, `execstub`, `file_exec_paths`, `execve`, `posix_spawn`, the start through `execstub`; a tree's last pages kept for its files (0028's amendment), stubfs's limits tested, the console passed on (2026-12-21 to 2026-12-24)
+
+Built as designed but for the points p7-exec2's findings list under "Where the build
+differs", of which the review closed four (below). `kernel check` exit 0.
+
+- **Item 1, joistmig.** The two port arrays of `file_exec_paths` and
+  `exec_exec_paths` travel as numbers, by a table of routine and parameter
+  names; every other array of rights is refused as before. `tools/mig-test`:
+  round trip (77 000 calls), a directed test with 70 000 bytes of arguments
+  and 3 000 descriptors, four demuxers fuzzed, 3 new mutations.
+- **Item 4, `execstub`** (`user/execstub/`). `exec_exec_paths` with the file
+  and the builder: the head checked by the kernel's validator (now
+  `elf_validate_part`, the file's size apart from the bytes read;
+  `elf_validate` is it with the two equal; the file shared with the kernel,
+  accepted by the owner), the file mapped through its pager, the page where
+  a segment's bytes end as a `PAGE`, anonymous memory after, a stack of 8
+  MiB, the start-up block as `hurdstartup.c` reads it. It keeps nothing
+  between requests. Host test with 52 mutations.
+- **Item 5, stubfs.** `file_exec_paths`: a regular file with an execute bit
+  (EACCES), opened for reading for `execstub`, the reply held; one thread
+  makes the calls to `execstub`, 10 s each at most, 8 waiting at most
+  (EAGAIN past them). **The limits are tested** (the review): the selftest
+  `execlimits` with an `execstub` built to answer late or never
+  (`EXECSTUB_TEST_DELAYS`, in that build alone): a ninth exec refused at
+  once, a late answer ETIMEDOUT after 10 s with the caller whole, the
+  eighth of 8 unanswered after 80 s, every place free again; six mutants.
+- **Item 6, `execve`.** `_hurd_exec_paths` on Joist: the new task from `mm`,
+  its capabilities given by the caller, the names it will hold told as
+  numbers; `proc_reassign` is the point of no return (the task changed, the
+  message port and any stop forgotten; a process that marked its exit is
+  refused), `proc_mark_exec` and `setpgid`'s EACCES after it. The signal
+  thread is held from before the signal state is read until the exec has
+  failed or the task is gone. The new program counts the names it inherits
+  as send rights (`__jn_inherit`, called by `hurdstartup.c`). `procstub`
+  keeps what it must tell a process while that process has no message port.
+- **Item 7, `posix_spawn`.** Joist's `spawni.c`, the Hurd's with three faults
+  of its mended in the copy (told to the owner, not upstream).
+  `POSIX_SPAWN_SETSID` is refused (tested): `procstub` has no `proc_setsid`;
+  left to Phase 8's `proc`.
+- **Item 8, the start.** In images with stubfs glibcroot starts the program
+  from the archive's `/bin/program` through `execstub`; `GT_MM_IMAGE` and
+  its stage are gone. **The root gives the test programs their console with
+  GRANT** (the review), so it is passed on: a fork's child writes to its
+  standard output, a program made by `exec` has descriptors 0 to 2.
+- **The owner's answers.** (a) `procstub` prints no "forked" and no "gone";
+  "marked its exit" only for a program the root started. (b) `mm`'s
+  `run_take` stops at the last page it takes: a model test and two
+  mutations.
+- **A program at its page ceiling (the review; 0028's amendment of
+  2026-12-23).** A program's text is `mm`'s cache of its file since item 4,
+  and at the ceiling those pages gave way first: the threads that would
+  deliver SIGBUS faulted on their own code and the program hung (`sigoom`
+  failed). Now the last pages of a tree's ceiling (`MM_FILE_RESERVE`, 64;
+  a quarter of the ceiling at most) are for cached pages of files alone:
+  an anonymous page however made (a fault, a copy on write, `REGION_GROW`,
+  SHARE, a builder's `PAGE`) and a run of page tables are refused where
+  they would leave fewer below the ceiling; a file's page may use them, the
+  tree's other clean cached pages giving way first. A fault makes room for
+  the kind of page it will charge, none if it charges nothing, and again
+  when it is served after waiting. Model first: 8 unit tests, the
+  refinement test's abstract machine with the reserve, 23 mutations.
+  Measured: SIGBUS at its default action took 29 of the 64 pages (25 of
+  code, 4 of read-only data). The `exec` mode has "`mm` out of pages":
+  ENOMEM, the caller whole.
+- **Item 11, tests.** glibctest's `exec` mode (every relative of `execve`,
+  each failure before the point of no return leaving the caller whole,
+  `mm` out of pages among them, signals at 22 moments of an exec,
+  descriptors and close-on-exec, 700 execs with the kernel's and `mm`'s
+  counts level, **`mm`'s free pages to the page** (the review: the page
+  that was not back was a page of the program's own file read at its first
+  touch; the test reads the whole file in first), then 1300 chained execs
+  and 1100 children for the badge accounts, `mm` out of tasks, `execstub`
+  killed) in `kernel check` on 1, 2 and 4 CPUs, emulated and under KVM;
+  `execlimits` under KVM on 1 CPU (the other three, emulated on 1 CPU and
+  under KVM on 2 and 4, with `SELFTEST_LONG=1`: the owner, to keep
+  `kernel check` 6 minutes shorter). The model's
+  `names_inherited` tests and 15 mutations; the kernel's ELF tests and 3;
+  18 mutants in `tools/phase7/mutants.sh` for the step.
+- **glibc, found by the way (the review).** `setitimer`'s "no alarm after it
+  has returned" did not hold for a thread that was in a page fault as the
+  alarm came (the signal is left for it, and the timer thread took its
+  answer for the delivery). The timer thread now waits until a left alarm
+  is gone (`hurdsig.c`, `setitimer.c`); a test with the thread in page
+  faults, which failed before on 2 and 4 CPUs, and two mutants.
+- **Item 12, measured** (KVM, 1 CPU, medians of 10 boots, the P53 quiet,
+  2026-12-23): `posix_spawn`, `_exit` and `waitpid` **1.80 ms**; `fork`,
+  `exec`, `_exit` and `waitpid` **2.82 ms**; `fork`, `_exit` and `waitpid`
+  **0.97 ms** with 1 MiB touched and **2.90 ms** with 64 MiB (7.21 and 8.96
+  on main the same hour). Linux in joist-dev2 (one level of KVM less): 193,
+  228, 75 and 101 us. GNU Mach: not measured. filesbench: `munmap` and
+  "mmap again" 4% and 8% above main's since item 4 (cause not shown); a
+  first touch of a page `mm` has moves by 20% with where the compiler puts
+  `cache_find`'s loop, which walks the pool.
+- **The owner's answers to the review's questions (2026-12-24).** The
+  three readings of the amendment kept: a run of page tables keeps out of
+  the reserve; a fault makes room only for the kind of page it charges;
+  a fault that waited makes its room again when served. 64 kept; a handler
+  and a dynamic program measured at step 10. `mm`'s diagnostics taken out.
+  The unit tests' helper loops bounded (`drain`, `s_drain`: a failed check
+  after a million rounds; with `MM_FRESH` ignored a fault at the ceiling
+  livelocks, a mutant's fault, now caught). `setitimer`'s mend taken; its
+  cost recorded: `setitimer` now waits while another thread's page fault
+  that an alarm was left for is unserved (a stuck pager), to be revisited
+  in Phase 9. An index (file, page) to cached page in place of
+  `cache_find`'s walk, at a later step. `malloc/tst-trim1`,
+  `tst-trim1-threaded-main` and `signal/tst-minsigstksz-5` die of SIGBUS at
+  their ceiling of 64 MiB, which is right.
+- **Left open:** on 2 and 4 CPUs the `exec` mode sometimes stalls for a
+  minute at "the caller killed after the point of no return" and, rarely,
+  hangs (2 boots of the 60 in two runs of 30 from the final programs; 1 of
+  20 with p7-exec2's programs in its tree). **Found since by the kernel's
+  trace (hand-off p7-trace, 2026-12-24); not the kernel:** the exec's pending
+  new task holds the process port's last sender, and only `mm` destroys
+  it; `mm` hears of the old task's death only at its next message from
+  anyone (0023's amendment of 2026-10-28), so every such exec waits for an
+  unrelated fault or Call: up to a second in the test, and a minute when
+  the watchdog thread has just made its last fault. A fix in `mm` (its
+  endpoint's no-senders bound to its watcher's notification) waits for an
+  amendment of 0023; the hangs are still being hunted. `POSIX_SPAWN_SETSID` and a
+  direct check of badge accounts (Phase 8). A handler's first write to a
+  new page at the ceiling is still refused (the reserve is for files'
+  pages). `fork-reused-tcb-kept` is still not caught.
+- **Verified** (2026-12-23 and 24): `kernel check` **exit 0**: 175 selftests, the
+  IPC bench in its gate (444, 1920, 1440 cycles); after the owner's edits
+  again **exit 0**, 172 selftests (three `execlimits` now with
+  `SELFTEST_LONG`), the four `execlimits` boots ok with it, and the model's
+  check exit 0; the model's check (446
+  tests in six builds), refinement (10 000 seeds) and 595
+  mutations; `kernel test` 71 of 71; `glibc/test`'s 62, `procstub`'s 92,
+  stubfs's 38 and `execstub`'s 52 mutations; every mutant of `mutants.sh`
+  that touches a file the review changed (16), and by chance in 30 boots
+  `fork-turn-wakes-one` 22, `sig-state-for-ending` 7,
+  `sig-queued-poll-marked` 16; `exec` 30 of 30 (28 of 30 in the run
+  before: the two hangs above), `fork` 30 of 30, `forkfill`, `signals` and
+  `stacks` 6 of 6 each; glibc's signal, posix, rt and htl tests 185 and 240
+  (236 before: four passes by the console, one hang at the ceiling now a
+  SIGBUS), io, dirent and stdio-common 125 and 166 as before. p7-exec2's
+  runs of what the review did not touch stand (mig-test's 39 mutations,
+  the ELF mutations, libports 7 of 7, `mutants.sh` 66 of 67).
+

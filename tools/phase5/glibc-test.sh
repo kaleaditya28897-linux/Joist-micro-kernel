@@ -41,7 +41,7 @@ trap 'rm -rf "$obj"' EXIT
 # Phase 7 step 5: signals.c ("glibctest signals", "sigvictim", "sigbomb",
 # "sigbench"). Phase 7 step 6: fork.c ("glibctest fork", "forkanon",
 # "forkfill", "forkbench1", "forkbench64").
-for f in glibctest abort abortbench files signals stacks fork; do
+for f in glibctest abort abortbench files signals stacks fork exec; do
     # shellcheck disable=SC2086
     "$W/bin/x86_64-gnu-clang" -O2 -g -std=gnu11 -Wall -Wextra -Werror -fno-stack-protector \
         -nostdinc -isystem "$RES/include" -isystem "$SR/usr/include" -isystem "$W/headers/include" \
@@ -55,7 +55,7 @@ L=$SR/usr/lib
 # crt0.o, a static program's start on the Hurd (gcc's spec for the gnu
 # target: static-start.S, then _hurd_stack_setup and _hurd_startup).
 ld.lld -static -m elf_x86_64 -e _start --image-base=0x400000 -z max-page-size=0x1000 -z norelro -L "$L" -o "$obj/glibctest.elf" \
-    "$L/crt0.o" "$L/crti.o" "$RT/clang_rt.crtbegin-x86_64.o" "$obj/glibctest.o" "$obj/abort.o" "$obj/abortbench.o" "$obj/files.o" "$obj/signals.o" "$obj/stacks.o" "$obj/fork.o" \
+    "$L/crt0.o" "$L/crti.o" "$RT/clang_rt.crtbegin-x86_64.o" "$obj/glibctest.o" "$obj/abort.o" "$obj/abortbench.o" "$obj/files.o" "$obj/signals.o" "$obj/stacks.o" "$obj/fork.o" "$obj/exec.o" \
     --start-group "$L/libpthread.a" "$L/libc.a" "$L/libhurduser.a" "$L/libmachuser.a" \
     "$UNW" "$RES/lib/linux/libclang_rt.builtins-x86_64.a" --end-group \
     "$RT/clang_rt.crtend-x86_64.o" "$L/crtn.o"

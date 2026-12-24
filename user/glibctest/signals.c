@@ -2464,6 +2464,50 @@ static void test_timers(void)
     }
     check(bad == 0 && late == 0, "200 timers stopped at about the time an alarm is due: no alarm after setitimer has returned");
     note("stops with an alarm after them, stops that an alarm came before", late, seen);
+    /* The same with the thread in page faults when the alarm comes: a
+     * signal for a thread in its fault's Call waits for it (hurdsig.c's
+     * JOIST_SIG_WAIT), the signal thread looking again a millisecond
+     * later, and the timer thread had its answer meanwhile: the stop then
+     * returned and the alarm came after it (seen when the code setitimer
+     * waits in was itself a page of the program's file not yet read: 1 of
+     * the 200 stops above, every boot on 4 CPUs).  setitimer waits for
+     * such an alarm as for one on its way.  Fresh pages are written from
+     * 9.5 ms on, each a fault mm serves, and the timer stopped after the
+     * first that returns past the round's time. */
+    enum { FRESH = 1024 };
+    long touched = 0;
+    late = bad = seen = 0;
+    for (int i = 0; i < 200; i++) {
+        volatile char *fresh = mmap(NULL, FRESH * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (fresh == MAP_FAILED) {
+            bad++;
+            break;
+        }
+        alarms = 0;
+        struct itimerval ten = {{0, 10000}, {0, 10000}};
+        bad += setitimer(ITIMER_REAL, &ten, NULL) != 0;
+        t0 = now_ns();
+        while (now_ns() - t0 < 9500000ull) {
+        }
+        int k = 0;
+        do {
+            if (k < FRESH) {
+                fresh[(size_t)k++ * PG] = 1;
+                touched++;
+            }
+        } while (now_ns() - t0 < 9800000ull + (uint64_t)(i % 32) * 25000ull);
+        bad += setitimer(ITIMER_REAL, &off, NULL) != 0;
+        at_stop = alarms;
+        t0 = now_ns();
+        while (now_ns() - t0 < 2500000ull) {
+        }
+        late += alarms != at_stop;
+        seen += at_stop != 0;
+        bad += munmap((void *)fresh, FRESH * PG) != 0;
+    }
+    check(bad == 0 && late == 0, "200 timers stopped so with the thread in page faults as the alarm comes: no alarm after setitimer has returned");
+    note("stops with an alarm after them, stops that an alarm came before", late, seen);
+    note("fresh pages written", touched, 0);
     /* An interval timer ends a sleep (EINTR) at its time. */
     alarms = 0;
     struct itimerval once = {{0, 0}, {0, 50000}};

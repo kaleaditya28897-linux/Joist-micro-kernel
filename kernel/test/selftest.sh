@@ -150,7 +150,10 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     # built (stubfs.elf, stubfs-extra.elf, fsroot.o); glibcroot built with
     # GT_FS starts stubfs with the archive (user/Makefile's fsarchive, with
     # its /big.bin of more than 8 MiB) and gives the program its root, with
-    # GT_FS_VICTIM a second client as well. The pool and mm's sizes are for
+    # GT_FS_VICTIM a second client as well. Since Phase 7 step 7 execstub
+    # is a module too (before procstub, where there is one), and the
+    # program is started through it from the archive's /bin/program (the
+    # design's item 8), not by the root's loader. The pool and mm's sizes are for
     # the read of all of /big.bin in one call (the bytes and the window);
     # the kernel's sizes the large ones ($big: 8192 objects, the root's
     # quota 16384): the root loads three glibc programs (the program,
@@ -159,7 +162,7 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     # stubfs-extra: the stubfs with the first one's 8 other routines
     # (STUBFS_EXTRA), "filesextra".
     stubfs|stubfs-extra) kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=20480u"; root=glibcroot
-        mods="$gmods stubfs fsarchive"; uextra="-DGT_FS -DGT_FS_VICTIM -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=16384u -DGT_MM_TABLES=80u"
+        mods="$gmods stubfs fsarchive execstub"; uextra="-DGT_FS -DGT_FS_VICTIM -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=16384u -DGT_MM_TABLES=80u"
         mmflags="-DMM_MAX_TASKS=4u -DMM_TASK_PAGES=16384u -DMM_PAGES=16384u"; ubuild=build/stubfs; tmo=1500
         ksizes=$big
         [ -n "${STUBFS:-}" ] && [ -n "${GLIBCTEST:-}" ] ||
@@ -178,7 +181,7 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     # ("glibctest sigoom": more pages written than mm lets a task have;
     # the program ends by SIGBUS).
     signals|sigbomb|sigoom) kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=20480u"; root=glibcroot
-        mods="$gmods stubfs fsarchive procstub"
+        mods="$gmods stubfs fsarchive execstub procstub"
         uextra="-DGT_FS -DGT_PROC -DGT_FS_VICTIM -DGT_SIGV -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=16384u -DGT_MM_TABLES=64u"
         # MM_REGIONS and GT_MM_TABLES: 768 and 240 until Phase 7 step 5,
         # part 2 (the program makes about 240 threads in its life, and
@@ -187,7 +190,7 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
         # (few of its threads live at once; the idle stacks are unmapped
         # when mm has no room), and mm starts with 44 pages for its own
         # tables and not with 40: 64 of each.
-        mmflags="-DMM_MAX_TASKS=4u -DMM_TASK_PAGES=16384u -DMM_PAGES=16384u -DMM_REGIONS=64u"; ubuild=build/signals; tmo=1500
+        mmflags="-DMM_MAX_TASKS=5u -DMM_TASK_PAGES=16384u -DMM_PAGES=16384u -DMM_REGIONS=64u"; ubuild=build/signals; tmo=1500
         ksizes=$big
         [ -n "${STUBFS:-}" ] && [ -n "${GLIBCTEST:-}" ] ||
             { echo "selftest $full: SKIPPED (STUBFS or GLIBCTEST unset: tools/phase7/stubs.sh)"; return; }
@@ -203,7 +206,7 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     # stacksmain: the same image alone again ("glibctest stacksmain": the
     # first thread ends by pthread_exit and is joined).
     stacks|stacksmain) kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=20480u"; root=glibcroot
-        mods="$gmods stubfs fsarchive procstub"
+        mods="$gmods stubfs fsarchive execstub procstub"
         uextra="-DGT_FS -DGT_PROC -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=16384u -DGT_MM_TABLES=80u"
         mmflags="-DMM_MAX_TASKS=4u -DMM_TASK_PAGES=16384u -DMM_PAGES=16384u"; ubuild=build/$n; tmo=1500
         ksizes=$big
@@ -223,10 +226,10 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     # kernel's threads 256 (a child has three) and its badge accounts 1024
     # (the default since step 7, over all tasks: a glibc child mints its receive
     # rights' send capabilities again, and the seventh live child found
-    # the table full). GT_MM_IMAGE: the program's
-    # pages moved into mm before it starts, so that a clone copies them
-    # (glibcroot.c: the loader maps them, and mm knows nothing of them; the
-    # plan's execstub builds an image in mm's memory). forkanon: MAP_SHARED anonymous memory across a fork, which
+    # the table full). The program's pages are mm's from its start, so
+    # that a clone copies them: glibcroot starts it through execstub (step
+    # 7, the design's item 8; GT_MM_IMAGE and its stage did it before).
+    # forkanon: MAP_SHARED anonymous memory across a fork, which
     # mm keeps private (findings: it fails). forkbench1 and forkbench64: the
     # measurement (item 8), a pool for a parent of 64 MiB and its tree's
     # ceiling (half the pool): the pool comes from one root frame (two of
@@ -242,21 +245,29 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     # pages for page tables (each child takes a run of 16 for its kernel
     # regions' maps, of mm's 64: HOST_TABLE_SHARED; findings 2026-12-17),
     # before the tree's 36 tasks or its pages' ceiling.
-    fork|forkanon|forkfill|forkbench1|forkbench64) kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=40960u"; root=glibcroot; mem=512M
-        mods="$gmods stubfs fsarchive procstub"
-        uextra="-DGT_FS -DGT_PROC -DGT_MM_IMAGE -DGT_TREE_TASKS=36u -DLD_LOG=8192u -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=32768u -DGT_MM_TABLES=160u"
+    # Phase 7 step 7: "exec" (user/glibctest/exec.c): the forkfill image, a
+    # tree of 12 tasks ("execve with mm out of tasks" counts 11 children);
+    # "execbench" its measurement.
+    # p7-exec3: "execlimits" (exec.c's limits_mode): stubfs's limits for
+    # file_exec_paths, with execstub-slow as the exec server
+    # (EXECSTUB_ELF); the fork image (a tree of 36 tasks: 9 children and
+    # their new tasks at once).
+    fork|forkanon|forkfill|forkbench1|forkbench64|exec|execbench|execlimits) kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=40960u"; root=glibcroot; mem=512M
+        mods="$gmods stubfs fsarchive execstub procstub"
+        uextra="-DGT_FS -DGT_PROC -DGT_TREE_TASKS=36u -DLD_LOG=8192u -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=32768u -DGT_MM_TABLES=160u"
         mmflags="-DMM_MAX_TASKS=48u -DMM_TASK_PAGES=16384u -DMM_PAGES=32768u -DMM_CHILD_QUOTA=128u"; ubuild=build/$n; tmo=1500
         ksizes="-DJOIST_MAX_OBJECTS=8192u -DJOIST_MAX_CSPACES=64u -DJOIST_MAX_THREADS=256u -DJOIST_MAX_LEAVES=512u -DJOIST_MAX_REGIONS=128u -DJOIST_MAX_BADGE_ACCTS=1024u -DROOT_BUDGET=16384u"
-        case $n in forkfill)
-            uextra="-DGT_FS -DGT_PROC -DGT_MM_IMAGE -DGT_TREE_TASKS=12u -DLD_LOG=8192u -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=32768u -DGT_MM_TABLES=160u" ;;
+        case $n in forkfill|exec|execbench)
+            uextra="-DGT_FS -DGT_PROC -DGT_TREE_TASKS=12u -DLD_LOG=8192u -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=32768u -DGT_MM_TABLES=160u" ;;
         forkbench*)
             kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=81920u"; mem=1024M
-            uextra="-DGT_FS -DGT_PROC -DGT_MM_IMAGE -DGT_TREE_TASKS=12u -DLD_LOG=8192u -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=65536u -DGT_MM_TABLES=320u"
+            uextra="-DGT_FS -DGT_PROC -DGT_TREE_TASKS=12u -DLD_LOG=8192u -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=65536u -DGT_MM_TABLES=320u"
             mmflags="-DMM_MAX_TASKS=16u -DMM_TASK_PAGES=32768u -DMM_PAGES=65536u -DMM_CHILD_QUOTA=128u" ;;
         esac
         [ -n "${STUBFS:-}" ] && [ -n "${GLIBCTEST:-}" ] ||
             { echo "selftest $full: SKIPPED (STUBFS or GLIBCTEST unset: tools/phase7/stubs.sh)"; return; }
-        xmake="GLIBC_MODE=$n STUBS=$STUBFS" ;;
+        xmake="GLIBC_MODE=$n STUBS=$STUBFS"
+        [ "$n" != execlimits ] || xmake="$xmake EXECSTUB_ELF=execstub-slow" ;;
     [0-9]*) kextra="-DJOIST_SELFTEST=$n"; root=hello ;;
     ubsan-[0-9]*) kextra="$ub -DJOIST_SELFTEST=${n#ubsan-}"; root=hello ;;
     ubsan-*) kextra="$ub"; root=${n#ubsan-} ;;
@@ -809,6 +820,7 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
         "signals: after them a fault is the handler's again ok" \
         "signals: setitimer(ITIMER_REAL), an interval of 20 ms: SIGALRM again and again, no oftener than that; getitimer; stopped, no more come ok" \
         "signals: 200 timers stopped at about the time an alarm is due: no alarm after setitimer has returned ok" \
+        "signals: 200 timers stopped so with the thread in page faults as the alarm comes: no alarm after setitimer has returned ok" \
         "signals: a one-shot timer of 50 ms ends a sleep at its time, once ok" \
         "signals: alarm: the time left of the one before; SIGALRM after a second ends pause ok" \
         "signals: the FPU: XMM0-15, MXCSR, the x87 control word and st(0) as they were after a handler that overwrote them all, 100 times ok" \
@@ -959,6 +971,10 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
     run ${cpus}fork 1 \
         "glibcroot: stubfs and procstub started, their ports given" \
         "fork: fork, _exit (42), waitpid: the child's pid and status ok" \
+        "fork: (a child's write to its standard output)" \
+        "fork: (a child's write to its standard error)" \
+        "fork: (a child's printf)" \
+        "fork: a child writes to its standard output and error (the root's console, passed on by fork): it lives, its status ok" \
         "fork: the child's first state: its TLS (a __thread variable's address and value), its thread, the FPU's control words (MXCSR, x87) the parent's ok" \
         "fork: 500 children one after another: each one's status ok" \
         "fork: 30 children at once: wait gives each one's status once, then ECHILD ok" \
@@ -996,6 +1012,97 @@ for cpus in "" kvm-smp1- kvm-smp4-; do
         "forkfill: all ok" \
         "procstub: pid 2 marked its exit, status 0" \
         "glibcroot: exit status 0, code 0" \
+        "glibcroot: all ok" \
+        "root task exited with code 0"
+done
+# Phase 7 step 7: exec and posix_spawn (glibctest's "exec" mode,
+# user/glibctest/exec.c; the plan's design of step 7, item 11): execve of a
+# second program from stubfs's archive (/bin/program, built by execstub:
+# arguments, environment, working directory, umask, pid, parent, children),
+# descriptors, signals and a kill during an exec, other threads busy, 200
+# execs in a chain and 500 children that each exec with mm's and the
+# kernel's counts level after, every failure with the caller whole, the
+# caller killed before and after the point of no return, a builder past
+# its use, posix_spawn's attributes, file actions and errors, setpgid of a
+# child that has called exec, execvp, fexecve, execstub destroyed. 1, 2 and
+# 4 CPUs, emulated and under KVM. (Not among the lines: whether execstub
+# was destroyed inside a request or between two, which the run says: on
+# one CPU it is never found inside one.) Skipped where STUBFS or GLIBCTEST
+# is unset.
+for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
+    run ${cpus}exec 1 \
+        "glibcroot: the program built by execstub from /bin/program (stubfs's archive)" \
+        "exec: execve of a second program from stubfs: its arguments, environment, working directory and umask; the same pid and parent; the old program's child still waitable ok" \
+        "exec: descriptors: kept with their offsets, FD_CLOEXEC ones closed, a dup'ed one closed only with the last (the server sees the last sender go), 200 open at once ok" \
+        "exec: signals: the mask and the ignored kept, handlers reset, a pending one delivered ok" \
+        "exec: a kill sent during an exec, the caller held just before the point of no return: delivered to the new program ok" \
+        "exec: a kill sent just after the point of no return (the old threads stopped, the new task pending): delivered to the new program ok" \
+        "exec: a kill sent at 20 other moments of an exec: never lost ok" \
+        "exec: the old program's message port forgotten at the point of no return: a proc_getmsgport asked then waits for the new program's, and gets that one ok" \
+        "exec: at the point of no return, before the new task is started, the old program's other threads stand still (10 times, 20 ms each) ok" \
+        "exec: execve with other threads busy at malloc, stdio and RPCs, 10 times: none is seen again ok" \
+        "exec: 200 execs in a chain, each the same process: the last one's status ok" \
+        "exec: 500 children that each exec: each one's status ok" \
+        "exec: after them mm's tasks and its free pages as they were (to the page), its records sound ok" \
+        "exec: and the kernel's objects, threads, spaces, leaves and page-table pages as they were ok" \
+        "exec: 1100 more execs in a chain and 600 more children (more of each than the kernel has badge accounts, 1024): none refused, and the counts still as they were ok" \
+        "exec: of a file with no execute bit: EACCES, the caller whole ok" \
+        "exec: of a file opened for execution whose execute bit went since (file_exec_paths' own check): EACCES, the caller whole ok" \
+        "exec: of a program with an interpreter (PT_INTERP: step 10's): ENOEXEC, the caller whole ok" \
+        "exec: with 130 KiB of arguments: E2BIG, the caller whole ok" \
+        "exec: execve with mm out of tasks (a tree of 12, full): EAGAIN, the caller whole ok" \
+        "exec: execve with mm out of pages (its tree at its ceiling, a build of more pages than are left): ENOMEM, the caller whole ok" \
+        "exec: and once the pages are given back another process's kill reaches it, and a child execs again ok" \
+        "exec: the caller killed during an exec, before the point of no return: its parent's wait ends (killed), no child left ok" \
+        "exec: the caller killed after the point of no return, the new task still pending: its parent's wait ends (killed), no child left ok" \
+        "exec: a builder used after BUILT (a mapping asked for): refused, MM_E_STATE ok" \
+        "exec: a builder asked to cancel another task, or to keep its own: refused, MM_E_RANGE; the other task's builder still good ok" \
+        "exec: posix_spawn: addopen, adddup2, addclose, addchdir_np; SETSIGMASK, SETSIGDEF, SETPGROUP; the child's pid and status ok" \
+        "exec: posix_spawnp by PATH: addfchdir_np, addclosefrom_np; the spawner's group and session ok" \
+        "exec: posix_spawn's errors in the parent: ENOENT, EACCES, ENOEXEC, a file action's ENOENT and EBADF, posix_spawnp's ENOENT; no pid written ok" \
+        "exec: setpgid of a fork's child: done before its exec, EACCES once it has called exec ok" \
+        "exec: fexecve: the program by its descriptor ok" \
+        "exec: (a new program's write to its standard output)" \
+        "exec: descriptors 0, 1 and 2 open in a new program, and its write to its standard output (the root's console, passed on by execve) ok" \
+        "exec: execve with execstub gone: an error, the caller whole ok" \
+        "exec: with execstub gone posix_spawn fails in the parent and leaves no child and no task ok" \
+        "exec: all ok" \
+        "procstub: pid 2 marked its exit, status 0" \
+        "glibcroot: exit status 0, code 0" \
+        "glibcroot: all ok" \
+        "root task exited with code 0"
+done
+# p7-exec3: stubfs's limits for file_exec_paths (glibctest's "execlimits"
+# mode, exec.c's limits_mode; user/stubfs/stubfs.c's EXEC_WAITING and the
+# 10 s its call to the exec server may take), with an exec server that is
+# late or silent on request (execstub-slow.elf: user/execstub built with
+# EXECSTUB_TEST_DELAYS): an answer 3 s late is waited for; with 8 execs
+# unanswered a ninth is refused (EAGAIN) and the 8 are served; an answer 13
+# s late is ETIMEDOUT after 10 s with the caller whole, and changes nothing
+# when it comes; of 8 callers of a server that never answers the k-th has
+# its ETIMEDOUT after 10 k seconds, a ninth EAGAIN. About two minutes a
+# boot, by the clock. Under KVM on 1 CPU; with SELFTEST_LONG set (Phase 7's
+# longer runs; the owner, 2026-12-24, to keep kernel check short) also
+# emulated on 1 CPU and under KVM on 2 and 4. Skipped where STUBFS or
+# GLIBCTEST is unset.
+for cpus in kvm-smp1- ${SELFTEST_LONG:+emu kvm-smp2- kvm-smp4-}; do
+    [ "$cpus" != emu ] || cpus=
+    run ${cpus}execlimits 1 \
+        "glibcroot: the program built by execstub from /bin/program (stubfs's archive)" \
+        "exec: a child execs through execstub-slow; a failed execve leaves the caller whole ok" \
+        "exec: an exec server 3 s late with its answer: the exec waits for it, and the new program runs ok" \
+        "exec: with 8 execs unanswered (one held by the exec server, 7 waiting in stubfs) a ninth is refused at once: EAGAIN ok" \
+        "exec: the 8 are all served, each new program's status its own ok" \
+        "exec: and then a ninth runs ok" \
+        "exec: an exec server later than 10 s with its answer: execve fails with ETIMEDOUT after 10 s, the caller whole ok" \
+        "exec: its late answer changes nothing: mm's tasks, the kernel's threads and spaces as before, mm's records sound ok" \
+        "exec: and the next exec runs ok" \
+        "exec: with 8 execs waiting for an exec server that never answers, a ninth is refused: EAGAIN ok" \
+        "exec: each of the 8 fails with ETIMEDOUT, its caller alive to say so ok" \
+        "exec: the k-th after 10 k seconds (one call at a time, 10 s each): the last after 80 s ok" \
+        "exec: after them mm's tasks as before (each caller cancelled its new task), its records sound ok" \
+        "exec: and 8 more execs run, one after another: nothing of stubfs's 8 is left taken ok" \
+        "execlimits: all ok" \
         "glibcroot: all ok" \
         "root task exited with code 0"
 done

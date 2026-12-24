@@ -40,6 +40,28 @@ static uint64_t mem[MEM_PAGES][JOIST_PAGE_SIZE / 8u];
 #define POOL_BASE 0x9000u
 #define POOL_PAGES 48u
 static uint8_t pool[POOL_PAGES][JOIST_PAGE_SIZE];
+/* A ceiling under which a tree may fill the whole pool with anonymous
+ * pages: the pages kept for its files' cached pages (0028's amendment of
+ * 2026-12-23; file_reserve) lie past the pool. And that rule as the tests
+ * work it out: what a tree with that ceiling may hold in anonymous pages
+ * and page tables. */
+#define WHOLE_POOL (POOL_PAGES + MM_FILE_RESERVE)
+static uint64_t anon_top(uint64_t ceil)
+{
+    return ceil - (MM_FILE_RESERVE < ceil / 4u ? MM_FILE_RESERVE : ceil / 4u);
+}
+
+/* The ceiling under which a tree may hold exactly `top` anonymous pages and
+ * page tables: what the older tests of the ceiling set, each to meet it
+ * where it did before the last pages were kept for files. */
+static uint64_t ceil_with(uint64_t top)
+{
+    uint64_t ceil = top;
+    while (anon_top(ceil) < top) {
+        ceil++;
+    }
+    return ceil;
+}
 
 static void *page(void *ctx, uint64_t pfn)
 {
@@ -271,7 +293,7 @@ static void setup(void)
     /* T's tree may have the whole pool (the trees' limits have tests of
      * their own: 0028). */
     if (mm_add_frame(&m, POOL, POOL_PAGES) != MM_OK || mm_task_add(&m, TK, &t) != MM_OK ||
-        mm_set_limit(&m, t, 0, POOL_PAGES, MM_MAX_TASKS) != MM_OK) {
+        mm_set_limit(&m, t, 0, WHOLE_POOL, MM_MAX_TASKS) != MM_OK) {
         jt_fail(__FILE__, __LINE__, "mm could not be set up as written", 0);
     }
 }
@@ -283,7 +305,7 @@ static void more_tasks(void)
     if (joist_task_create(&k, root, 20, TC) != JOIST_OK || joist_space_donate(&k, root, TC, MEMC) != JOIST_OK ||
         joist_task_create(&k, root, 20, TD) != JOIST_OK || joist_space_donate(&k, root, TD, MEMD) != JOIST_OK ||
         mm_task_add_child(&m, TC, t, &c) != MM_OK || mm_task_add(&m, TD, &d) != MM_OK ||
-        mm_set_limit(&m, d, 0, POOL_PAGES, MM_MAX_TASKS) != MM_OK) {
+        mm_set_limit(&m, d, 0, WHOLE_POOL, MM_MAX_TASKS) != MM_OK) {
         jt_fail(__FILE__, __LINE__, "the test's world could not be set up as written", 0);
         return;
     }
@@ -678,7 +700,7 @@ static void two_frames(uint64_t first)
     if (joist_frame_split(&k, root, POOL, first, POOL2) != JOIST_OK ||
         mm_add_frame(&m, POOL, first) != MM_OK ||
         mm_add_frame(&m, POOL2, POOL_PAGES - first) != MM_OK || mm_task_add(&m, TK, &t) != MM_OK ||
-        mm_set_limit(&m, t, 0, POOL_PAGES, MM_MAX_TASKS) != MM_OK) {
+        mm_set_limit(&m, t, 0, WHOLE_POOL, MM_MAX_TASKS) != MM_OK) {
         jt_fail(__FILE__, __LINE__, "mm could not be set up as written", 0);
         return;
     }
@@ -1001,6 +1023,73 @@ JT_TEST(mm_region_grow_runs_stay_in_one_frame)
     JT_CHECK(clean());
 }
 
+/* The free list after a run is taken (Phase 7 step 7: run_take stops at the
+ * last page it takes): the pages of the run, wherever they were on the
+ * list (its head, its middle, its end), are off it, every other page is on
+ * it still, in the order it had. */
+static unsigned free_list(uint32_t *out, unsigned max)
+{
+    unsigned n = 0;
+    for (uint32_t p = m.free; p != 0 && n < max; p = m.pg[p - 1u].next) {
+        out[n++] = p - 1u;
+    }
+    return n;
+}
+
+JT_TEST(mm_region_grow_takes_its_run_off_the_free_list_and_no_other_page)
+{
+    static uint32_t before[POOL_PAGES + 1u];
+    static uint32_t after[POOL_PAGES + 1u];
+    /* Where the run's pages lie on the list: at its head (the pool as
+     * made), then scattered with the last page of the run the list's last
+     * (the pool taken whole and given back in an order that puts them so),
+     * and in its middle. */
+    for (unsigned shape = 0; shape < 3u; shape++) {
+        setup();
+        if (shape != 0) {
+            JT_REQUIRE(mm_map_anon(&m, t, 0x400, POOL_PAGES, MM_W) == MM_OK);
+            for (uint64_t i = 0; i < POOL_PAGES; i++) {
+                JT_REQUIRE(mm_fault(&m, t, 0x400 + i, MM_ACCESS_WRITE) == 1);
+            }
+            /* Given back one at a time, each goes to the list's head: the
+             * first given back is the list's last. */
+            for (uint64_t i = 0; i < POOL_PAGES; i++) {
+                uint64_t at = shape == 1u ? i : (i + POOL_PAGES / 2u) % POOL_PAGES;
+                JT_REQUIRE(mm_unmap(&m, t, 0x400 + at, 1) == MM_OK);
+            }
+        }
+        JT_REQUIRE(m.nfree == POOL_PAGES && free_list(before, POOL_PAGES + 1u) == POOL_PAGES);
+        JT_REQUIRE(mm_region_new(&m, t, LO, 1, MM_W, RS) == MM_OK);
+        uint32_t x;
+        JT_REQUIRE(mm_region_grow(&m, t, RS, 5, &x) == MM_OK);
+        uint32_t first = m.kreg[0].ext[0].page;
+        JT_CHECK(m.kreg[0].ext[0].n == 5u && m.nfree == POOL_PAGES - 5u);
+        unsigned n = free_list(after, POOL_PAGES + 1u);
+        JT_CHECK(n == POOL_PAGES - 5u);
+        unsigned a = 0;
+        unsigned taken = 0;
+        for (unsigned b = 0; b < POOL_PAGES; b++) {
+            if (before[b] >= first && before[b] < first + 5u) {
+                taken++; /* the run's: not on the list, and marked */
+                JT_CHECK(m.pg[before[b]].kreg == 1u && m.pg[before[b]].next == 0);
+                continue;
+            }
+            JT_CHECK(a < n && after[a] == before[b] && m.pg[before[b]].kreg == 0);
+            a++;
+        }
+        JT_CHECK(taken == 5u && a == n);
+        if (shape == 1u) {
+            /* The run's last page was the list's last: the walk went to
+             * the end, and took it off there. */
+            JT_CHECK(before[POOL_PAGES - 1u] >= first && before[POOL_PAGES - 1u] < first + 5u);
+        }
+        /* A second run, and the pages left are handed out still. */
+        JT_REQUIRE(mm_region_grow(&m, t, RS, 3, &x) == MM_OK);
+        JT_CHECK(free_list(after, POOL_PAGES + 1u) == POOL_PAGES - 8u && m.nfree == POOL_PAGES - 8u);
+        JT_CHECK(clean());
+    }
+}
+
 JT_TEST(mm_region_free_unmaps_then_gives_the_pages_back)
 {
     setup();
@@ -1122,9 +1211,10 @@ JT_TEST(mm_tree_ceiling_holds_on_every_path_that_makes_a_page)
 {
     setup();
     more_tasks(); /* C in T's tree, D a tree of its own */
-    JT_REQUIRE(mm_set_limit(&m, t, 0, 6, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(mm_set_limit(&m, t, 0, ceil_with(6), MM_MAX_TASKS) == MM_OK);
     JT_REQUIRE(mm_map_anon(&m, t, 0x400, 16, MM_W) == MM_OK);
-    /* Demand-zero: six pages, then the ceiling. */
+    /* Demand-zero: six pages, then the ceiling (its pages for anonymous
+     * memory: the last of it is kept for files' pages). */
     for (uint64_t i = 0; i < 6; i++) {
         JT_REQUIRE(mm_fault(&m, t, 0x400 + i, MM_ACCESS_WRITE) == 1);
     }
@@ -1317,10 +1407,10 @@ JT_TEST(mm_tables_held_to_the_tree_ceiling)
     JT_REQUIRE(span_fault(0) == 1);
     /* Room for one more page but not a run: no run is asked for. */
     const struct mm_tree *g = &m.tree[m.task[e].tree];
-    JT_REQUIRE(mm_set_limit(&m, e, 0, g->pages + g->tables + MM_TABLE_GROW - 1u, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(mm_set_limit(&m, e, 0, ceil_with(g->pages + g->tables + MM_TABLE_GROW - 1u), MM_MAX_TASKS) == MM_OK);
     JT_CHECK(span_fault(1) == 0 && donates == 0 && m.task[e].ngrow == 0 && g->tables == 0);
     /* With room for it, it is lent. */
-    JT_REQUIRE(mm_set_limit(&m, e, 0, g->pages + g->tables + MM_TABLE_GROW + 1u, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(mm_set_limit(&m, e, 0, ceil_with(g->pages + g->tables + MM_TABLE_GROW + 1u), MM_MAX_TASKS) == MM_OK);
     JT_CHECK(span_fault(1) == 1 && m.task[e].ngrow == 1 && g->tables == MM_TABLE_GROW);
     JT_CHECK(clean());
 }
@@ -1550,12 +1640,25 @@ static int helper(unsigned h)
     return 1;
 }
 
+/* The helpers run until none has work. Bounded, far above any test's need
+ * (a round is at least one job done; the longest drain here is a few
+ * thousand): a mm that never runs out of work fails a check instead of
+ * keeping the tests from ending. That is what happens to a fault at its
+ * tree's ceiling when the page just read in for it may be evicted (MM_FRESH
+ * ignored): served again it makes its room again (work_step), of that very
+ * page, and has it read again, for ever. */
+#define DRAIN_ROUNDS 1000000u
 static void drain(void)
 {
+    unsigned rounds = 0;
     for (int any = 1; any;) {
         any = 0;
         for (unsigned h = 0; h < MM_HELPERS; h++) {
             any |= helper(h);
+        }
+        if (any && ++rounds > DRAIN_ROUNDS) {
+            JT_CHECK(rounds <= DRAIN_ROUNDS); /* the helpers never ran out of work */
+            return;
         }
     }
 }
@@ -2387,9 +2490,9 @@ JT_TEST(mm_clone_in_a_tree_full_of_its_own_cache)
     }
     const struct mm_tree *g = &m.tree[m.task[e].tree];
     JT_REQUIRE(m.task[e].ngrow == 1 && g->tables == MM_TABLE_GROW && g->pages == 3u + 24u);
-    JT_REQUIRE(mm_set_limit(&m, e, 0, g->pages + g->tables, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(mm_set_limit(&m, e, 0, ceil_with(g->pages + g->tables), MM_MAX_TASKS) == MM_OK);
     JT_CHECK(mm_clone(&m, e, c) == MM_OK);
-    JT_CHECK(m.task[c].ngrow == 1 && g->tables == 2u * MM_TABLE_GROW && g->pages + g->tables <= g->ceil);
+    JT_CHECK(m.task[c].ngrow == 1 && g->tables == 2u * MM_TABLE_GROW && g->pages + g->tables <= anon_top(g->ceil));
     JT_CHECK(m.evicted == MM_TABLE_GROW && clean()); /* no more than the tables took */
     for (uint64_t p = 0; p < 6; p++) {
         JT_CHECK(cached(5, p) >= 0 && pte(0x400 + p) != 0); /* T's untouched */
@@ -2476,7 +2579,7 @@ static void own_cache_world(uint64_t slack)
     }
     const struct mm_tree *g = &m.tree[m.task[e].tree];
     JT_REQUIRE(m.task[e].ngrow == 1 && g->tables == MM_TABLE_GROW && g->pages == 8u + 24u);
-    JT_REQUIRE(mm_set_limit(&m, e, 0, g->pages + g->tables + slack, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(mm_set_limit(&m, e, 0, ceil_with(g->pages + g->tables + slack), MM_MAX_TASKS) == MM_OK);
     JT_REQUIRE(m.evicted == 0 && clean());
 }
 
@@ -2492,7 +2595,7 @@ JT_TEST(mm_tables_for_a_fault_in_a_tree_full_of_its_own_cache)
     own_cache_world(1); /* (the page itself fits) */
     const struct mm_tree *g = &m.tree[m.task[e].tree];
     JT_CHECK(span_fault(8) == 1);
-    JT_CHECK(m.task[e].ngrow == 2 && g->tables == 2u * MM_TABLE_GROW && g->pages + g->tables <= g->ceil);
+    JT_CHECK(m.task[e].ngrow == 2 && g->tables == 2u * MM_TABLE_GROW && g->pages + g->tables <= anon_top(g->ceil));
     JT_CHECK(pte_in(E, 0x400 + 8u * JOIST_PT_ENTRIES) != 0);
     JT_CHECK(m.evicted == MM_TABLE_GROW && clean()); /* no more than the run took */
     for (uint64_t p = 0; p < 6; p++) {
@@ -2520,7 +2623,7 @@ JT_TEST(mm_tables_for_a_fault_keep_the_page_it_maps)
     unsigned reads = sim.calls[MM_PG_READ];
     uint64_t code;
     JT_CHECK(fault_f(e, 0x6600, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
-    JT_CHECK(m.task[e].ngrow == 2 && g->tables == 2u * MM_TABLE_GROW && g->pages + g->tables <= g->ceil);
+    JT_CHECK(m.task[e].ngrow == 2 && g->tables == 2u * MM_TABLE_GROW && g->pages + g->tables <= anon_top(g->ceil));
     JT_CHECK(cached(0, 0) == p && sim.calls[MM_PG_READ] == reads && m.pg[p].refs == 2);
     JT_CHECK(seen_in(E, 0x6600) != NULL && seen_in(E, 0x6600)[3] == pattern(0, 0, 3));
     JT_CHECK(m.evicted == MM_TABLE_GROW - 1u && cached(0, 1) < 0 && clean());
@@ -3243,9 +3346,9 @@ JT_TEST(mm_build_page_refusals_change_nothing)
     JT_CHECK(mm_build_page(&m, c, 0x802, MM_W, sent) == MM_E_NOMEM && same() && pte_in(C, 0x802) == 0);
     map_fail = 0;
     /* The tree at its ceiling of pages (what T has counts): no page. */
-    JT_REQUIRE(mm_set_limit(&m, t, 0, m.tree[m.task[t].tree].pages, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(mm_set_limit(&m, t, 0, ceil_with(m.tree[m.task[t].tree].pages), MM_MAX_TASKS) == MM_OK);
     JT_CHECK(mm_build_page(&m, c, 0x700, MM_W, sent) == MM_E_NOMEM && same());
-    JT_REQUIRE(mm_set_limit(&m, t, 0, POOL_PAGES, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(mm_set_limit(&m, t, 0, WHOLE_POOL, MM_MAX_TASKS) == MM_OK);
     JT_CHECK(mm_build_page(&m, c, 0x700, MM_W, sent) == MM_OK && clean());
 }
 
@@ -3260,7 +3363,7 @@ JT_TEST(mm_build_page_evicts_its_trees_own_cache)
     }
     m.fresh = 0;
     fill_sent(5);
-    JT_REQUIRE(mm_set_limit(&m, t, 0, m.tree[m.task[t].tree].pages, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(mm_set_limit(&m, t, 0, ceil_with(m.tree[m.task[t].tree].pages), MM_MAX_TASKS) == MM_OK);
     uint64_t was = m.evicted;
     JT_CHECK(mm_build_page(&m, c, 0x700, MM_W, sent) == MM_OK && m.evicted == was + 1u && clean());
 }
@@ -3283,7 +3386,7 @@ JT_TEST(mm_build_page_grows_its_tables)
     }
     const struct mm_tree *g = &m.tree[m.task[e].tree];
     uint32_t nmap = m.task[e].nmap, nfree = m.nfree;
-    JT_REQUIRE(mm_set_limit(&m, e, 0, g->pages + g->tables + MM_TABLE_GROW - 1u, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(mm_set_limit(&m, e, 0, ceil_with(g->pages + g->tables + MM_TABLE_GROW - 1u), MM_MAX_TASKS) == MM_OK);
     uint64_t far = 0x400 + 9u * JOIST_PT_ENTRIES;
     JT_CHECK(mm_build_page(&m, e, far, MM_W, sent) == MM_E_NOMEM && m.task[e].nmap == nmap && m.nfree == nfree);
     JT_CHECK(region_at(e, far) < 0 && clean());
@@ -3295,7 +3398,7 @@ JT_TEST(mm_build_page_grows_its_tables)
         JT_REQUIRE(fault_f(e, 0x500 + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
     }
     m.fresh = 0;
-    JT_REQUIRE(mm_set_limit(&m, e, 0, g->pages + g->tables + MM_TABLE_GROW - 2u, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(mm_set_limit(&m, e, 0, ceil_with(g->pages + g->tables + MM_TABLE_GROW - 2u), MM_MAX_TASKS) == MM_OK);
     JT_CHECK(mm_build_page(&m, e, far, MM_W, sent) == MM_OK && m.task[e].ngrow == 2 && clean());
 }
 
@@ -3509,4 +3612,304 @@ JT_TEST(mm_roots_builder_cancelled_while_it_waits_for_a_pager)
         JT_CHECK(region_at(d, 0x600) < 0 && nans == 1 && m.nwork == 0 && clean());
         JT_CHECK(inhand || no_file());
     }
+}
+
+/* ---- room for a program's code at its ceiling (0028's amendment of
+ * 2026-12-23): the last pages of a tree's ceiling are for cached pages of
+ * files only ----
+ *
+ * Since Phase 7 step 7 a program's text is mm's cache of its file. A tree
+ * whose anonymous pages had pushed that out and filled the ceiling could
+ * not bring it back: the threads that deliver the refused fault's signal
+ * faulted on their own code, and the program hung (the sigoom selftest). */
+
+/* D's tree with a ceiling of 24 (6 kept for files' pages, 18 for the rest),
+ * D's program two files of 6 pages (0 and 1, read-only at 0x800 and 0x810),
+ * all 12 read; and 32 pages of anonymous memory at 0xa00, none there yet. */
+static void reserve_world_with(uint64_t file1_pages)
+{
+    file_world();
+    sim.size[1] = file1_pages * JOIST_PAGE_SIZE;
+    more_tasks();
+    m.low = 0;   /* (only the ceiling evicts here) */
+    m.fresh = 0; /* (and any page read in may go: the counts below are exact) */
+    uint64_t code;
+    JT_REQUIRE(mm_set_limit(&m, d, 0, 24, MM_MAX_TASKS) == MM_OK && anon_top(24) == 18u);
+    JT_REQUIRE(mapf(d, 0x800, 6, 0, 0, 0) == MM_OK && mapf(d, 0x810, 6, 0, 0, 1) == MM_OK);
+    for (uint64_t p = 0; p < 6; p++) {
+        JT_REQUIRE(fault_f(d, 0x800 + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+        JT_REQUIRE(fault_f(d, 0x810 + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    }
+    JT_REQUIRE(mm_map_anon(&m, d, 0xa00, 32, MM_W) == MM_OK);
+    JT_REQUIRE(m.tree[m.task[d].tree].pages == 12u && m.evicted == 0 && clean());
+}
+static void reserve_world(void)
+{
+    reserve_world_with(6);
+}
+
+/* D writes its anonymous pages from 0xa00 on until one is refused: how many
+ * it got. Each holds its number. */
+static unsigned fill_anon(void)
+{
+    unsigned n = 0;
+    uint64_t code;
+    while (n < 32u && fault_f(d, 0xa00 + n, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME) {
+        seen_in(D, 0xa00 + n)[0] = (uint8_t)(n + 1u);
+        n++;
+    }
+    return n;
+}
+
+/* The amendment's test: a tree filled with anonymous pages to its reserve,
+ * its file pages (all evicted on the way) then faulted back. */
+JT_TEST(mm_file_reserve_brings_a_trees_code_back_at_its_ceiling)
+{
+    reserve_world();
+    const struct mm_tree *g = &m.tree[m.task[d].tree];
+    uint64_t code;
+    /* 18 anonymous pages, its 12 cached pages giving way to the last 12 of
+     * them; the 19th is refused, 6 pages below the ceiling. */
+    JT_CHECK(fill_anon() == 18u && g->pages == 18u && g->ceil == 24u && m.evicted == 12u);
+    JT_CHECK(fault_f(d, 0xa00 + 18u, MM_ACCESS_WRITE, &code) == MM_FAULT_PASS && code == MM_BUS_ADRERR);
+    JT_CHECK(fault_f(d, 0xa00 + 18u, MM_ACCESS_READ, &code) == MM_FAULT_PASS && code == MM_BUS_ADRERR);
+    for (uint64_t p = 0; p < 6; p++) {
+        JT_CHECK(cached(0, p) < 0 && cached(1, p) < 0 && pte_in(D, 0x800 + p) == 0 && pte_in(D, 0x810 + p) == 0);
+    }
+    /* Its code comes back, into the last 6 pages: read again from its file,
+     * nothing evicted for it. */
+    unsigned reads = sim.calls[MM_PG_READ];
+    for (uint64_t p = 0; p < 6; p++) {
+        JT_CHECK(fault_f(d, 0x800 + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+        JT_CHECK(seen_in(D, 0x800 + p) != NULL && seen_in(D, 0x800 + p)[3] == pattern(0, p, 3));
+        JT_CHECK(g->pages == 19u + p);
+    }
+    JT_CHECK(g->pages == g->ceil && m.evicted == 12u && sim.calls[MM_PG_READ] == reads + 6u && clean());
+    /* More of it than the 6: each page takes the place of the oldest of the
+     * tree's cached pages, never of an anonymous one, never past the ceiling. */
+    for (uint64_t p = 0; p < 6; p++) {
+        JT_CHECK(fault_f(d, 0x810 + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+        JT_CHECK(seen_in(D, 0x810 + p) != NULL && seen_in(D, 0x810 + p)[3] == pattern(1, p, 3));
+        JT_CHECK(cached(0, p) < 0 && pte_in(D, 0x800 + p) == 0 && g->pages == g->ceil);
+    }
+    JT_CHECK(m.evicted == 18u);
+    for (unsigned i = 0; i < 18u; i++) {
+        JT_CHECK(seen_in(D, 0xa00 + i) != NULL && seen_in(D, 0xa00 + i)[0] == i + 1u);
+    }
+    /* And an anonymous page is refused still. */
+    JT_CHECK(fault_f(d, 0xa00 + 18u, MM_ACCESS_WRITE, &code) == MM_FAULT_PASS && code == MM_BUS_ADRERR);
+    JT_CHECK(g->pages <= g->ceil && clean());
+    /* One given back: one may be made, and no more. */
+    JT_REQUIRE(mm_unmap(&m, d, 0xa00, 1) == MM_OK);
+    JT_CHECK(fault_f(d, 0xa00 + 18u, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    JT_CHECK(fault_f(d, 0xa00 + 19u, MM_ACCESS_WRITE, &code) == MM_FAULT_PASS && code == MM_BUS_ADRERR && clean());
+}
+
+/* Every way an anonymous page is charged to a tree stops the reserve short
+ * of the ceiling: a demand-zero fault (a write's page, a read's pages
+ * around), a copy on write, SHARE's pages, a region capability's extent
+ * (REGION_GROW; a clone's copy of one), a builder's PAGE. T and its child C
+ * are one tree, its ceiling 24: 18 pages for all of these, at most. */
+JT_TEST(mm_file_reserve_holds_on_every_path_that_makes_an_anonymous_page)
+{
+    file_world();
+    (void)new_child(); /* C: T's child, empty, its builder open; D a tree of its own */
+    const struct mm_tree *g = &m.tree[m.task[t].tree];
+    JT_REQUIRE(mm_set_limit(&m, t, 0, 24, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(mm_map_anon(&m, t, 0x400, 32, MM_W) == MM_OK);
+    /* A read's pages around stop at the reserve: 16, then 2 of the next 16. */
+    JT_CHECK(mm_fault(&m, t, 0x400, MM_ACCESS_READ) == 1 && g->pages == 16u);
+    JT_CHECK(mm_fault(&m, t, 0x410, MM_ACCESS_READ) == 1 && g->pages == 18u && pte(0x411) != 0 && pte(0x412) == 0);
+    JT_CHECK(mm_fault(&m, t, 0x412, MM_ACCESS_READ) == 0 && mm_fault(&m, t, 0x412, MM_ACCESS_WRITE) == 0);
+    JT_CHECK(g->pages == 18u && g->ceil - g->pages == 6u);
+    /* A builder's PAGE, for C. */
+    fill_sent(3);
+    JT_CHECK(mm_build_page(&m, c, 0x700, MM_W, sent) == MM_E_NOMEM && region_at(c, 0x700) < 0);
+    /* SHARE that must make a page: refused before it changes anything. */
+    struct mm_region regs[MM_REGIONS];
+    memcpy(regs, m.task[t].reg, sizeof regs);
+    JT_CHECK(mm_share(&m, t, 0x418, 2, d, 0x900) == MM_E_NOMEM);
+    JT_CHECK(memcmp(regs, m.task[t].reg, sizeof regs) == 0 && region_at(d, 0x900) < 0);
+    /* A region capability's extent. */
+    JT_REQUIRE(mm_region_new(&m, t, LO, 1, MM_W, RS) == MM_OK);
+    uint32_t x;
+    JT_CHECK(mm_region_grow(&m, t, RS, 1, &x) == MM_E_NOMEM && g->pages == 18u && clean());
+    /* With two pages given back, each of them takes one and the next is
+     * refused: the PAGE ... */
+    JT_REQUIRE(mm_unmap(&m, t, 0x410, 2) == MM_OK && g->pages == 16u);
+    JT_CHECK(mm_build_page(&m, c, 0x700, MM_W, sent) == MM_OK && g->pages == 17u);
+    JT_CHECK(mm_build_page(&m, c, 0x701, MM_W, sent) == MM_OK && g->pages == 18u);
+    JT_CHECK(mm_build_page(&m, c, 0x702, MM_W, sent) == MM_E_NOMEM && g->pages == 18u);
+    /* ... the extent (two pages asked for with one to be had: none) ... */
+    JT_REQUIRE(mm_unmap(&m, c, 0x701, 1) == MM_OK && g->pages == 17u);
+    JT_CHECK(mm_region_grow(&m, t, RS, 2, &x) == MM_E_NOMEM && g->pages == 17u);
+    JT_CHECK(mm_region_grow(&m, t, RS, 1, &x) == MM_OK && g->pages == 18u);
+    JT_CHECK(mm_region_grow(&m, t, RS, 1, &x) == MM_E_NOMEM && g->pages == 18u);
+    /* ... and SHARE's page. */
+    JT_REQUIRE(mm_unmap(&m, c, 0x700, 1) == MM_OK && g->pages == 17u);
+    JT_CHECK(mm_share(&m, t, 0x418, 2, d, 0x900) == MM_E_NOMEM && g->pages == 17u);
+    JT_CHECK(mm_share(&m, t, 0x418, 1, d, 0x900) == MM_OK && g->pages == 18u && clean());
+    /* The 6 pages left are a file's to have: all 6 of file 0, and nothing
+     * gives way to them. */
+    uint64_t code;
+    JT_REQUIRE(mapf(t, 0x1000, 6, 0, 0, 0) == MM_OK);
+    for (uint64_t p = 0; p < 6; p++) {
+        JT_CHECK(fault_f(t, 0x1000 + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    }
+    JT_CHECK(g->pages == g->ceil && m.evicted == 0 && clean());
+}
+
+/* A copy on write, in a tree of a parent and its fork; and the fork itself,
+ * whose region capabilities' pages are copies charged to the tree. */
+JT_TEST(mm_file_reserve_holds_for_a_copy_on_write_and_a_clones_regions)
+{
+    setup();
+    more_tasks(); /* C in T's tree */
+    const struct mm_tree *g = &m.tree[m.task[t].tree];
+    JT_REQUIRE(mm_set_limit(&m, t, 0, 24, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(mm_map_anon(&m, t, 0x400, 32, MM_W) == MM_OK);
+    for (uint64_t i = 0; i < 15; i++) {
+        JT_REQUIRE(mm_fault(&m, t, 0x400 + i, MM_ACCESS_WRITE) == 1);
+    }
+    /* T's region capability of 2 pages: 17. Its clone's copy would be 19. */
+    JT_REQUIRE(mm_region_new(&m, t, LO, 1, MM_W, RS) == MM_OK);
+    uint32_t x;
+    JT_REQUIRE(mm_region_grow(&m, t, RS, 2, &x) == MM_OK && g->pages == 17u);
+    JT_CHECK(mm_clone(&m, t, c) == MM_E_NOMEM && g->pages == 17u);
+    /* (As the server does with a clone that failed: the child ended.) */
+    end_c();
+    JT_REQUIRE(g->pages == 17u && clean());
+    /* One page fewer and it fits: 16, and the copy's 2. */
+    JT_REQUIRE(mm_unmap(&m, t, 0x40e, 1) == MM_OK && g->pages == 16u);
+    JT_REQUIRE(task_made(TC, MEMC) && mm_task_add_child(&m, TC, t, &c) == MM_OK);
+    C = k.obj[k.cs[root].slot[TC].obj - 1u].target - 1u;
+    JT_CHECK(mm_clone(&m, t, c) == MM_OK && g->pages == 18u && clean());
+    /* A copy on write, in either: refused at the reserve; made once a page
+     * is given back, and then no second. */
+    JT_CHECK(mm_fault(&m, c, 0x400, MM_ACCESS_WRITE | MM_ACCESS_PRESENT) == 0);
+    JT_CHECK(mm_fault(&m, t, 0x401, MM_ACCESS_WRITE | MM_ACCESS_PRESENT) == 0 && g->pages == 18u);
+    JT_REQUIRE(mm_unmap(&m, t, 0x40d, 1) == MM_OK && mm_unmap(&m, c, 0x40d, 1) == MM_OK && g->pages == 17u);
+    JT_CHECK(mm_fault(&m, c, 0x400, MM_ACCESS_WRITE | MM_ACCESS_PRESENT) == 1 && g->pages == 18u);
+    JT_CHECK(mm_fault(&m, t, 0x401, MM_ACCESS_WRITE | MM_ACCESS_PRESENT) == 0 && g->pages == 18u);
+    JT_CHECK(g->ceil == 24u && clean());
+}
+
+/* A write to a private page of a file, in a tree at its reserve: the file's
+ * page is read in among the ceiling's last pages, and the copy the write
+ * makes is an anonymous page, for which the tree's cached pages give way;
+ * with none to give way it is refused, the file's page staying. */
+JT_TEST(mm_file_reserve_a_private_write_reads_into_it_and_copies_below_it)
+{
+    /* (Its data the second half of file 1, 12 pages here: a third file's
+     * badge is more than the small build's kernel has accounts for.) */
+    reserve_world_with(12);
+    m.fresh = 1; /* (the page a fault has just had read in is its to use: MM_FRESH) */
+    const struct mm_tree *g = &m.tree[m.task[d].tree];
+    uint64_t code;
+    JT_REQUIRE(mapf(d, 0x820, 6, 6, MM_W, 1) == MM_OK); /* its data: private, writable */
+    for (unsigned i = 0; i < 6u; i++) {
+        JT_REQUIRE(fault_f(d, 0xa00 + i, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    }
+    JT_REQUIRE(g->pages == 18u && m.evicted == 0);
+    /* The page read in (19, past the reserve's line, no eviction for it);
+     * then the copy: two cached pages, the oldest, go for it (17), and it
+     * is made (18). */
+    JT_CHECK(fault_f(d, 0x820, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    JT_CHECK(g->pages == 18u && m.evicted == 2u && cached(0, 0) < 0 && cached(1, 0) < 0 && cached(1, 6) >= 0);
+    JT_CHECK(seen_in(D, 0x820) != NULL && seen_in(D, 0x820)[3] == pattern(1, 6, 3) &&
+             (pte_in(D, 0x820) & JOIST_PTE_W) != 0 && seen_in(D, 0x820) != pool[cached(1, 6)]);
+    JT_CHECK(clean());
+    /* Anonymous pages until one is refused: 17 of them, and the newest
+     * cached page (the copy's file page), which eviction leaves. */
+    JT_CHECK(fill_anon() == 16u && g->pages == 18u && cached(1, 6) >= 0 && m.evicted == 12u);
+    /* Another page of its data: read in among the last pages and mapped (a
+     * read works); the write's copy is refused, and the page it would have
+     * copied stays, read-only (the older cached page went for nothing). */
+    JT_CHECK(fault_f(d, 0x821, MM_ACCESS_READ, &code) == MM_FAULT_RESUME && g->pages == 19u);
+    JT_CHECK(fault_f(d, 0x821, MM_ACCESS_WRITE | MM_ACCESS_PRESENT, &code) == MM_FAULT_PASS &&
+             code == MM_BUS_ADRERR);
+    JT_CHECK(cached(1, 7) >= 0 && pte_in(D, 0x821) != 0 && (pte_in(D, 0x821) & JOIST_PTE_W) == 0 &&
+             seen_in(D, 0x821)[3] == pattern(1, 7, 3) && cached(1, 6) < 0 && g->pages == 18u);
+    /* And one not read in yet: read, mapped, the copy refused. */
+    JT_CHECK(fault_f(d, 0x822, MM_ACCESS_WRITE, &code) == MM_FAULT_PASS && code == MM_BUS_ADRERR);
+    JT_CHECK(cached(1, 8) >= 0 && pte_in(D, 0x822) != 0 && (pte_in(D, 0x822) & JOIST_PTE_W) == 0);
+    JT_CHECK(g->pages <= g->ceil && clean());
+}
+
+/* A region capability's extent at the ceiling: room for it is made below
+ * the last pages, of the tree's own cached pages, as for a fault's page
+ * (to the ceiling alone, its pages would fit and still be refused). */
+JT_TEST(mm_file_reserve_a_region_grows_into_room_made_below_it)
+{
+    reserve_world();
+    const struct mm_tree *g = &m.tree[m.task[d].tree];
+    uint64_t code;
+    for (uint64_t i = 0; i < 8; i++) {
+        JT_REQUIRE(fault_f(d, 0xa00 + i, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    }
+    /* 8 anonymous pages and 10 of the 12 cached: 18. */
+    JT_REQUIRE(g->pages == 18u && m.evicted == 2u);
+    JT_REQUIRE(mm_region_new(&m, d, 2u * LO, 1, MM_W, RS) == MM_OK);
+    uint32_t x;
+    /* 4 more: 4 cached pages give way, and no more than 4. */
+    JT_CHECK(mm_region_grow(&m, d, RS, 4, &x) == MM_OK && x == 0);
+    JT_CHECK(g->pages == 18u && m.evicted == 6u && clean());
+    /* 6 more: the last 6 cached pages; then 18 anonymous pages, and the
+     * next page is refused with the 6 last pages free for a file's. */
+    JT_CHECK(mm_region_grow(&m, d, RS, 6, &x) == MM_OK && g->pages == 18u && m.evicted == 12u);
+    JT_CHECK(mm_region_grow(&m, d, RS, 1, &x) == MM_E_NOMEM && g->pages == 18u && m.evicted == 12u && clean());
+    JT_CHECK(fault_f(d, 0x800, MM_ACCESS_READ, &code) == MM_FAULT_RESUME && g->pages == 19u && clean());
+}
+
+/* The room for a write's copy is not made of the page it copies: that page,
+ * the oldest of the tree's cached pages here, stays (the next oldest goes),
+ * and is not read a second time. */
+JT_TEST(mm_file_reserve_a_copys_room_is_not_the_page_it_copies)
+{
+    reserve_world();
+    m.fresh = 1;
+    const struct mm_tree *g = &m.tree[m.task[d].tree];
+    uint64_t code;
+    JT_REQUIRE(mapf(d, 0x840, 6, 0, MM_W, 0) == MM_OK); /* file 0 again: private, writable */
+    for (unsigned i = 0; i < 6u; i++) {
+        JT_REQUIRE(fault_f(d, 0xa00 + i, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    }
+    JT_REQUIRE(g->pages == 18u && m.evicted == 0);
+    unsigned reads = sim.calls[MM_PG_READ];
+    JT_CHECK(fault_f(d, 0x840, MM_ACCESS_WRITE, &code) == MM_FAULT_RESUME);
+    JT_CHECK(sim.calls[MM_PG_READ] == reads && m.evicted == 1u && cached(0, 0) >= 0 && cached(1, 0) < 0);
+    JT_CHECK(g->pages == 18u && (pte_in(D, 0x840) & JOIST_PTE_W) != 0 && seen_in(D, 0x840)[3] == pattern(0, 0, 3));
+    JT_CHECK(seen_in(D, 0x840) != pool[cached(0, 0)] && pte_in(D, 0x800) != 0 && clean());
+}
+
+/* Two threads' faults on two pages of the tree's code, both waiting for
+ * their pages at once, the tree at its ceiling (sigoom on two CPUs: the
+ * signal thread and the fault thread): each is served, the room for the
+ * second made when its turn comes. And a fault that charges the tree
+ * nothing (a page mm has, mapped again) takes no page's place. */
+JT_TEST(mm_file_reserve_serves_two_faults_waiting_at_the_ceiling)
+{
+    reserve_world();
+    const struct mm_tree *g = &m.tree[m.task[d].tree];
+    uint64_t code;
+    JT_REQUIRE(fill_anon() == 18u);
+    for (uint64_t p = 0; p < 6; p++) {
+        JT_REQUIRE(fault_f(d, 0x800 + p, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    }
+    JT_REQUIRE(g->pages == g->ceil && m.evicted == 12u);
+    uint32_t t1 = next_token++, t2 = next_token++;
+    uint64_t c1 = 0, c2 = 0;
+    JT_REQUIRE(mm_fault_at(&m, d, 0x810, MM_ACCESS_READ, t1, &c1) == MM_FAULT_WAIT);
+    JT_REQUIRE(mm_fault_at(&m, d, 0x811, MM_ACCESS_READ, t2, &c2) == MM_FAULT_WAIT);
+    JT_CHECK(m.evicted == 13u); /* (room for one: the first's) */
+    drain();
+    JT_CHECK(answer_of(t1, &c1) == MM_ANS_RESUME && answer_of(t2, &c2) == MM_ANS_RESUME);
+    JT_CHECK(seen_in(D, 0x810) != NULL && seen_in(D, 0x810)[3] == pattern(1, 0, 3) && seen_in(D, 0x811) != NULL &&
+             seen_in(D, 0x811)[3] == pattern(1, 1, 3));
+    JT_CHECK(g->pages == g->ceil && m.evicted == 14u && clean());
+    /* File 0's page 5 again, at another address: mm has it. */
+    JT_REQUIRE(mapf(d, 0x830, 6, 0, 0, 0) == MM_OK && cached(0, 5) >= 0);
+    unsigned reads = sim.calls[MM_PG_READ];
+    JT_CHECK(fault_f(d, 0x835, MM_ACCESS_READ, &code) == MM_FAULT_RESUME);
+    JT_CHECK(m.evicted == 14u && sim.calls[MM_PG_READ] == reads && g->pages == g->ceil && clean());
 }

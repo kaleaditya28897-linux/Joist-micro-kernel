@@ -97,14 +97,24 @@ ld.lld -static -m elf_x86_64 -e _start --image-base=0x400000 -z max-page-size=0x
     "$RT/clang_rt.crtend-x86_64.o" "$L/crtn.o"
 llvm-objcopy --strip-all "$G/lpt-client.full" "$OUT/client/stubfs.elf"
 # The root's side (GLIBC_FS): stubreg.defs' server, as tools/phase7/stubs.sh
-# builds it.
+# builds it, and with it, since Phase 7 step 7, fs.defs' user stubs
+# (prefixed root_): glibcroot built with GT_FS has the calls by which it
+# starts a program through execstub, though this image has no execstub and
+# the root's own loader starts the test.
 clang -E -x c -nostdinc -I"$W/headers/include" -I"$SR/usr/include" -D__x86_64__ \
     "$repo/user/glibcroot/stubreg.defs" -o "$G/stubreg.defsi"
 (cd "$G" && "$MIGCOM" -server stubregServer.c -sheader stubreg_S.h -user /dev/null \
     -header /dev/null < stubreg.defsi)
-"$CC" -O2 -g -std=gnu11 -fno-stack-protector -fno-pic -mgeneral-regs-only -ffreestanding \
-    -nostdinc -I"$repo/user/lib" -isystem "$RES/include" -isystem "$SR/usr/include" \
-    -isystem "$W/headers/include" -c "$G/stubregServer.c" -o "$OUT/client/fsroot.o"
+clang -E -x c -nostdinc -I"$W/headers/include" -I"$SR/usr/include" -D__x86_64__ \
+    "$W/headers/include/hurd/fs.defs" -o "$G/fs.defsi"
+(cd "$G" && "$MIGCOM" -prefix root_ -user fsUser.c -header fs_U.h -server /dev/null \
+    -sheader /dev/null < fs.defsi)
+for c in stubregServer fsUser; do
+    "$CC" -O2 -g -std=gnu11 -fno-stack-protector -fno-pic -mgeneral-regs-only -ffreestanding \
+        -nostdinc -I"$repo/user/lib" -isystem "$RES/include" -isystem "$SR/usr/include" \
+        -isystem "$W/headers/include" -c "$G/$c.c" -o "$G/$c.root.o"
+done
+ld.lld -r -o "$OUT/client/fsroot.o" "$G/stubregServer.root.o" "$G/fsUser.root.o"
 : > "$OUT/tests/link.txt"
 for s in $SEEDS; do
     cp "$G/tst-libports" "$OUT/tests/libports/tst-libports-s$s"

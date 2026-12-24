@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* fuzz_demux.c - libFuzzer over the demuxers MIG's Joist mode generates for
- * io, fs and fsys (Phase 5 step 6): any message a client could send (any
+ * io, fs, fsys and exec (Phase 5 step 6; exec: Phase 7 step 7): any message a client could send (any
  * id, length, words, capabilities, badge) is either refused or served, and
  * never makes a demuxer read past what arrived or write past the reply.
  * The routines it reaches are the round-trip test's servers. Run under
@@ -18,6 +18,7 @@ uint64_t jt_out_seed;
 int io_server(struct joist_mig_msg *in, struct joist_mig_msg *out);
 int fs_server(struct joist_mig_msg *in, struct joist_mig_msg *out);
 int fsys_server(struct joist_mig_msg *in, struct joist_mig_msg *out);
+int exec_server(struct joist_mig_msg *in, struct joist_mig_msg *out);
 
 int joist_mig_call(uint32_t port, struct joist_mig_msg *m)
 {
@@ -133,7 +134,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     static int (*const demux[])(struct joist_mig_msg *, struct joist_mig_msg *) = {io_server, fs_server,
-                                                                                   fsys_server};
+                                                                                   fsys_server, exec_server};
     /* The buffers as the kernel gives them: one page each, whatever len
      * says (a len past it is the kernel's to refuse; the demuxer must
      * refuse it too, never read beyond). */
@@ -142,7 +143,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     struct joist_mig_msg in;
     memset(&in, 0, sizeof in);
     memset(inbuf, 0, sizeof inbuf);
-    unsigned which = (unsigned)take(&data, &size, 1) % 3u;
+    unsigned which = (unsigned)take(&data, &size, 1) % (unsigned)(sizeof demux / sizeof demux[0]);
     /* Mostly a real routine's id, with a length that fits. */
     uint64_t sel = take(&data, &size, 1);
     uint32_t base = which == 0 ? 21000u : which == 1 ? 20000u : 22000u;

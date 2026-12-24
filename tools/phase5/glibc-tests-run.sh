@@ -42,11 +42,13 @@
 #   before.
 #   GT_FORK (with GT_PROC; Phase 7 step 6): not empty, the image of
 #   kernel/test/selftest.sh's fork runs, so that a test's fork works: the
-#   program's pages moved into mm before it starts (GT_MM_IMAGE), mm's 48
-#   task records and a child's quota of 128, the kernel's threads, leaves
-#   and badge accounts as there, mm's pool 32768 pages (GT_MMFLAGS, if
-#   set, still wins), and glibcroot's own stack (32 pages: GT_MM_IMAGE's
-#   stage is placed for it), not the 768 pages given otherwise.
+#   program's pages mm's from its start (execstub builds it: Phase 7 step
+#   7), mm's 48 task records and a child's quota of 128, the kernel's
+#   threads, leaves and badge accounts as there, mm's pool 32768 pages
+#   (GT_MMFLAGS, if set, still wins).
+#   With execstub.elf in GT_STUBFS the test is started through execstub
+#   from its archive's /bin/program; its stack is then execstub's (8 MiB
+#   of anonymous memory), whatever GT_STACK_PAGES says.
 # Run from anywhere; it builds the kernel and glibcroot here first.
 set -eu
 TESTS=$(cd "$1" && pwd)
@@ -90,11 +92,17 @@ if [ -n "${GT_STUBFS:-}" ]; then
     # stdin always there (2 and 3), then stubfs and its archive (4 and 5).
     b=build/glibc-tests-fs
     mods="mm glibctest glibcargs glibcstdin stubfs fsarchive"
+    # execstub, where GT_STUBFS has one (Phase 7 step 7, the design's item
+    # 8): glibcroot then starts the test through it, from /bin/program of
+    # the test's archive (archive, below), and not with its loader.
+    byexec=""
+    [ -f "$GT_STUBFS/execstub.elf" ] && { byexec=1; mods="$mods execstub"; }
     fsmake="STUBS=$GT_STUBFS"
     GT_UEXTRA="-DGT_FS ${GT_UEXTRA:-}"
     if [ -n "${GT_PROC:-}" ]; then
         [ -f "$GT_STUBFS/procstub.elf" ] || { echo "no procstub.elf in $GT_STUBFS"; exit 1; }
-        # procstub after the archive (glibcroot's seventh module).
+        # procstub after execstub (glibcroot's eighth module).
+        [ -n "$byexec" ] || { echo "GT_PROC needs execstub.elf in $GT_STUBFS"; exit 1; }
         b=build/glibc-tests-proc
         mods="$mods procstub"
         GT_UEXTRA="-DGT_PROC $GT_UEXTRA"
@@ -104,7 +112,7 @@ if [ -n "${GT_STUBFS:-}" ]; then
         if [ -n "${GT_FORK:-}" ]; then
             b=build/glibc-tests-fork
             pool="-DGT_POOL_PAGES=32768u -DGT_MM_TABLES=160u"
-            GT_UEXTRA="-DGT_MM_IMAGE -DGT_TREE_TASKS=36u -DLD_LOG=8192u $GT_UEXTRA"
+            GT_UEXTRA="-DGT_TREE_TASKS=36u -DLD_LOG=8192u $GT_UEXTRA"
             GT_MMFLAGS=${GT_MMFLAGS:--DMM_MAX_TASKS=48u -DMM_TASK_PAGES=16384u -DMM_PAGES=32768u -DMM_CHILD_QUOTA=128u}
             GT_KSIZES=-DJOIST_MAX_OBJECTS=8192u\ -DJOIST_MAX_CSPACES=64u\ -DJOIST_MAX_THREADS=256u\ -DJOIST_MAX_LEAVES=512u\ -DJOIST_MAX_REGIONS=128u\ -DJOIST_MAX_BADGE_ACCTS=1024u\ -DROOT_BUDGET=16384u
             GT_KEXTRA="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=40960u ${GT_KEXTRA:-}"
@@ -139,6 +147,10 @@ archive() { # W SUBDIR/TEST ARGSFILE
         [ -f "$GT_SRC/$d/$arg" ] && cp "$GT_SRC/$d/$arg" "$1/ar/"
     done
     find "$1/ar" -type f -exec chmod 644 {} +
+    # The test itself, which execstub loads (glibcroot's GT_PROGRAM).
+    if [ -n "$byexec" ]; then
+        mkdir -p "$1/ar/bin" && cp "$1/iso/boot/glibctest.elf" "$1/ar/bin/program" && chmod 755 "$1/ar/bin/program"
+    fi
     # (No more than stubfs's table: 128 nodes, /tmp and the root among them.)
     [ "$(find "$1/ar" -type f | wc -l)" -le 100 ] || return 1
     (cd "$1/ar" && find . -mindepth 1 -maxdepth 1 | sed 's#^\./##' | sort > ../ar.list)

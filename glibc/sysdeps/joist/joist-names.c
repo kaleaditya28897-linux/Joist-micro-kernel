@@ -225,6 +225,60 @@ __jn_init (struct jn_table *t, uint32_t fixed)
     }
 }
 
+int
+__jn_inherit (struct jn_table *t, uint32_t *names, uint32_t n)
+{
+  int result = JN_OK;
+  for (uint32_t i = 0; i < n; i++)
+    {
+      uint32_t name = names[i];
+      if (name == ~0u || name < t->fixed)
+	continue;		/* dead, or a start-up name (null among them) */
+      if (name >= JN_NAMES)
+	{
+	  names[i] = 0;
+	  continue;
+	}
+      struct jn_entry *e = &t->e[name];
+      if (e->kind == JN_SEND)
+	{
+	  /* Named again: one more reference (a descriptor opened twice).  */
+	  if (e->refs != JN_MAX_REFS)
+	    e->refs++;
+	  else
+	    names[i] = 0;
+	  continue;
+	}
+      if (e->kind != JN_FREE)
+	{
+	  result = JN_FAILURE;
+	  names[i] = 0;
+	  continue;
+	}
+      uint32_t type = 0, rights = 0;
+      uint64_t badge = 0, ident = 0;
+      if (__joist_names_read (name, &type, &rights, &badge, &ident) != 0)
+	{
+	  names[i] = 0;		/* nothing there */
+	  continue;
+	}
+      /* The leaf is in the space: its starter grew it.  */
+      t->leaves |= 1ull << (name / JN_LEAF);
+      rights &= JN_CAP_RIGHTS;
+      /* Its key, by __jn_arrived's rule.  */
+      if (rights != (JN_CAP_SEND | JN_CAP_GRANT) || type != JN_CAP_ENDPOINT)
+	ident = 0;
+      e->kind = JN_SEND;	/* an ordinary right, counted */
+      e->refs = 1;
+      e->badge = badge;
+      e->ident = ident;
+      if (ident != 0)
+	key_enter (t, name, 0);	/* its name; or a spare (a start-up name's
+				   port, or a port given in two slots) */
+    }
+  return result;
+}
+
 static int
 kern (int e)
 {

@@ -54,6 +54,11 @@
 #ifndef MM_TREE_RESERVE
 #define MM_TREE_RESERVE 32u /* a new tree's reservation, in pages (0028) */
 #endif
+#ifndef MM_FILE_RESERVE
+#define MM_FILE_RESERVE 64u /* the last pages of a tree's ceiling, for cached file pages
+                             * only: a quarter of the ceiling at most (0028's amendment
+                             * of 2026-12-23) */
+#endif
 #define MM_SPAN 512u   /* the kernel's JOIST_MAP_SPAN: one call's pages */
 #define MM_AROUND 16u  /* pages a read fault maps at most (0023) */
 
@@ -189,8 +194,13 @@ struct mm_map {
 /* A tree (0028): an adopted task and the tasks forked from it. Every page
  * is charged to the tree of the task that made it, for as long as it is
  * mm's; a tree past its reservation takes pages only from what no tree has
- * reserved, and never past its ceiling. A tree lasts until it has neither
- * tasks nor pages; with no tasks its reservation is given back. */
+ * reserved, and never past its ceiling. The ceiling's last pages
+ * (MM_FILE_RESERVE, a quarter of it at most) are for cached pages of files
+ * only: an anonymous page or a run of page tables that would leave fewer
+ * below the ceiling is refused (0028's amendment of 2026-12-23), so a tree
+ * at its ceiling can still bring back its program's code. A tree lasts
+ * until it has neither tasks nor pages; with no tasks its reservation is
+ * given back. */
 struct mm_tree {
     uint8_t live;
     uint32_t tasks;

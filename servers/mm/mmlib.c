@@ -43,12 +43,34 @@ static uint64_t unused_all(const struct mm *m)
     return u;
 }
 
-/* Whether tree r may take n more pages: within its ceiling, and, past its
- * reservation, from pages no tree has reserved. */
-static int tree_room(const struct mm *m, uint32_t r, uint64_t n)
+/* The last pages of a tree's ceiling, kept for cached file pages (0028's
+ * amendment of 2026-12-23): MM_FILE_RESERVE, a quarter of the ceiling at
+ * most. Since a program's text is mm's cache of its file (Phase 7 step 7),
+ * a tree whose anonymous pages filled its ceiling could not bring its own
+ * code back, to take the signal of the fault mm refused it. */
+static uint64_t file_reserve(const struct mm_tree *g)
+{
+    uint64_t quarter = g->ceil / 4u;
+    return MM_FILE_RESERVE < quarter ? MM_FILE_RESERVE : quarter;
+}
+
+/* What tree g may hold once it has taken pages of that kind: its ceiling
+ * for a cached page of a file (MM_FOR_FILE), the ceiling less the reserve
+ * for everything else (MM_FOR_ANON: an anonymous page, however it is made,
+ * and a run of page tables). */
+enum { MM_FOR_ANON = 0, MM_FOR_FILE = 1 };
+static uint64_t tree_top(const struct mm_tree *g, int kind)
+{
+    return kind == MM_FOR_FILE ? g->ceil : g->ceil - file_reserve(g);
+}
+
+/* Whether tree r may take n more pages of that kind: within its ceiling
+ * (tree_top), and, past its reservation, from pages no tree has reserved. */
+static int tree_room(const struct mm *m, uint32_t r, uint64_t n, int kind)
 {
     const struct mm_tree *g = &m->tree[r];
-    if (n > m->nfree || n > g->ceil || g->pages + g->tables > g->ceil - n) {
+    uint64_t top = tree_top(g, kind);
+    if (n > m->nfree || n > top || g->pages + g->tables > top - n) {
         return 0;
     }
     uint64_t below = g->reserve > g->pages ? g->reserve - g->pages : 0;
@@ -74,23 +96,34 @@ static uint64_t room_needed(const struct mm *m, uint32_t r, uint64_t n)
     return unused_all(m) - own + n;
 }
 
-/* Room for tree r's next n pages made, as far as eviction can. Where its
- * own ceiling refuses them, its own clean cached pages go first (the owner,
- * 2026-11-27: a tree reading a large file must not be refused a page by its
- * own cache); where the pool refuses them, anyone's. */
-static void evict_for(struct mm *m, uint32_t r, uint64_t n)
+/* Whether evict_for (below) would do anything for tree r's next n pages of
+ * that kind: its ceiling or the pool refuses them as things are. */
+static int evict_wanted(const struct mm *m, uint32_t r, uint64_t n, int kind)
 {
     const struct mm_tree *g = &m->tree[r];
-    if (n > g->ceil) {
+    uint64_t top = tree_top(g, kind);
+    return n <= top && (g->pages + g->tables > top - n || !tree_room(m, r, n, kind));
+}
+
+/* Room for tree r's next n pages of that kind made, as far as eviction
+ * can. Where its own ceiling (tree_top) refuses them, its own clean cached
+ * pages go first (the owner, 2026-11-27: a tree reading a large file must
+ * not be refused a page by its own cache); where the pool refuses them,
+ * anyone's. */
+static void evict_for(struct mm *m, uint32_t r, uint64_t n, int kind)
+{
+    const struct mm_tree *g = &m->tree[r];
+    uint64_t top = tree_top(g, kind);
+    if (n > top) {
         return;
     }
-    if (g->pages + g->tables > g->ceil - n) {
-        evict_n(m, r + 1u, g->pages + g->tables - (g->ceil - n));
-        if (g->pages + g->tables > g->ceil - n) {
+    if (g->pages + g->tables > top - n) {
+        evict_n(m, r + 1u, g->pages + g->tables - (top - n));
+        if (g->pages + g->tables > top - n) {
             return; /* not enough of its own clean cached pages (yet) */
         }
     }
-    if (!tree_room(m, r, n)) {
+    if (!tree_room(m, r, n, kind)) {
         evict_to(m, room_needed(m, r, n));
     }
 }
@@ -118,17 +151,20 @@ static void tree_drop(struct mm *m, uint32_t r)
  * only the ceiling holds them); and tries the map once more. The runs come
  * back when the task is gone (mm_task_gone). Where the ceiling alone
  * refuses a fault's run, the tree's own clean cached pages give way to it
- * (fault_tables; the owner, 2026-12-16). */
+ * (fault_tables; the owner, 2026-12-16). A run is no cached page of a file,
+ * whatever page its map is for: it keeps out of the ceiling's last pages
+ * as an anonymous page does (0028's amendment of 2026-12-23). */
 static int grow_tables(struct mm *m, uint32_t t)
 {
     struct mm_task *tk = &m->task[t];
     struct mm_tree *g = &m->tree[tk->tree];
-    if (m->k.donate == NULL || tk->ngrow >= MM_TABLE_GROWS || MM_TABLE_GROW > g->ceil) {
+    uint64_t top = tree_top(g, MM_FOR_ANON); /* (below the last pages: a file's alone) */
+    if (m->k.donate == NULL || tk->ngrow >= MM_TABLE_GROWS || MM_TABLE_GROW > top) {
         return 0;
     }
-    if (g->pages + g->tables > g->ceil - MM_TABLE_GROW) {
+    if (g->pages + g->tables > top - MM_TABLE_GROW) {
         /* The ceiling alone refuses it: a fault makes room (fault_tables). */
-        m->tables_short = g->pages + g->tables - (g->ceil - MM_TABLE_GROW);
+        m->tables_short = g->pages + g->tables - (top - MM_TABLE_GROW);
         return 0;
     }
     uint32_t run = 0;
@@ -183,10 +219,12 @@ static void work_free(struct mm *m, uint32_t i);
 static void files_tidy(struct mm *m);
 
 /* A free page, zeroed, with one reference, charged to tree r; -1 if none
- * is left, or r may not take it. */
+ * is left, or r may not take it. Every anonymous page a tree is charged but
+ * a region capability's (mm_region_grow) is made here: a demand-zero
+ * fault's, a copy-on-write copy, a share's, a builder's PAGE. */
 static int64_t page_new(struct mm *m, uint32_t r)
 {
-    if (m->free == 0 || !tree_room(m, r, 1)) {
+    if (m->free == 0 || !tree_room(m, r, 1, MM_FOR_ANON)) {
         return -1;
     }
     uint32_t p = m->free - 1u;
@@ -341,11 +379,15 @@ static int64_t run_take(struct mm *m, uint32_t n, uint32_t i, uint32_t r)
             m->pg[q].tree = r + 1u;
         }
         m->tree[r].pages += n;
-        for (uint32_t *at = &m->free; *at != 0;) {
+        /* Off the free list, and no further along it than the last of
+         * them (the list is the whole pool's: Phase 7 step 7). */
+        uint32_t left = n;
+        for (uint32_t *at = &m->free; *at != 0 && left != 0;) {
             struct mm_page *g = &m->pg[*at - 1u];
             if (g->kreg != 0) {
                 *at = g->next;
                 g->next = 0;
+                left--;
             } else {
                 at = &g->next;
             }
@@ -1045,11 +1087,11 @@ int mm_region_grow(struct mm *m, uint32_t t, uint32_t tslot, uint64_t n, uint32_
     if (n == 0 || n > MM_PAGES) {
         return MM_E_RANGE;
     }
-    evict_for(m, m->task[t].tree, n);
+    evict_for(m, m->task[t].tree, n, MM_FOR_ANON);
     struct mm_kregion *r = &m->kreg[i];
     struct mm_task *tk = &m->task[t];
     if (r->next == MM_REGION_EXTENTS || n > MM_TASK_PAGES - tk->nmap - tk->rpages ||
-        !tree_room(m, tk->tree, n)) {
+        !tree_room(m, tk->tree, n, MM_FOR_ANON)) {
         return MM_E_NOMEM;
     }
     int64_t p = run_take(m, (uint32_t)n, (uint32_t)i, tk->tree);
@@ -1250,8 +1292,9 @@ int mm_clone(struct mm *m, uint32_t parent, uint32_t child)
      * eviction's scan would change. */
     const struct mm_tree *g = &m->tree[pt->tree];
     uint64_t grow = (uint64_t)pt->ngrow * MM_TABLE_GROW;
-    if (grow != 0 && grow <= g->ceil && g->pages + g->tables > g->ceil - grow) {
-        evict_n(m, pt->tree + 1u, g->pages + g->tables - (g->ceil - grow));
+    uint64_t top = tree_top(g, MM_FOR_ANON); /* (a run of tables': grow_tables) */
+    if (grow != 0 && grow <= top && g->pages + g->tables > top - grow) {
+        evict_n(m, pt->tree + 1u, g->pages + g->tables - (top - grow));
     }
     memcpy(ct->reg, pt->reg, sizeof ct->reg);
     /* The parent's writable private pages, read-only first (0011: before
@@ -1344,7 +1387,7 @@ int mm_share(struct mm *m, uint32_t t, uint64_t va, uint64_t n, uint32_t o, uint
         cow += !r.shared && m->pg[tk->map[i].page].refs > 1u;
     }
     if (n - mapped > MM_TASK_PAGES - tk->nmap - tk->rpages || n - mapped + cow > m->nfree ||
-        !tree_room(m, tk->tree, n - mapped + cow)) {
+        !tree_room(m, tk->tree, n - mapped + cow, MM_FOR_ANON)) {
         return MM_E_NOMEM; /* the pages it makes are t's tree's (0028) */
     }
     unsigned need = 1;
@@ -1490,10 +1533,11 @@ static void cache_unmapped(struct mm *m, uint32_t p)
 }
 
 /* A page for the cache: refs 0, charged to tree r (or mm's own); -1 if none
- * is left or r may not take it. Not zeroed: a read fills it. */
+ * is left or r may not take it. Not zeroed: a read fills it. The one page
+ * that may be among the last of its tree's ceiling (file_reserve). */
 static int64_t cache_take(struct mm *m, uint32_t r, uint32_t f, uint64_t fp)
 {
-    if (m->free == 0 || (r != MM_TREE_MM && !tree_room(m, r, 1))) {
+    if (m->free == 0 || (r != MM_TREE_MM && !tree_room(m, r, 1, MM_FOR_FILE))) {
         return -1;
     }
     uint32_t p = m->free - 1u;
@@ -2006,6 +2050,52 @@ static int fault_tables(struct mm *m, uint32_t t, uint64_t va, unsigned access, 
     return r;
 }
 
+/* Room made (evict_for) for the page a fault at va of task t would charge
+ * its tree, of that page's kind, and none where it would charge nothing (a
+ * page mm has, to be mapped again or made writable). A cached page of a
+ * file where the fault reads one in: it may be among the ceiling's last
+ * pages. An anonymous one for a demand-zero page and for a copy. A write to
+ * a private page of a file needs both, one after the other: the cached
+ * page first, if mm doesn't have it, and the copy when the fault is served
+ * again with it (work_step). */
+static void fault_room(struct mm *m, uint32_t t, uint64_t va, unsigned access)
+{
+    if (!task_ok(m, t)) {
+        return;
+    }
+    const struct mm_task *tk = &m->task[t];
+    /* Nearly every fault: the tree has room for an anonymous page, so for
+     * a file's too (its line is the higher, the pool's rule the same):
+     * nothing would give way whatever this fault charges, and its page need
+     * not be looked for here and again in fault_tables (cache_find walks the
+     * pool: a first touch of a cached page took half as long again with
+     * the two, filesbench, 2026-12-23). */
+    if (!evict_wanted(m, tk->tree, 1, MM_FOR_ANON)) {
+        return;
+    }
+    if (mm_fault_refusal(m, t, va, access) != 0) {
+        return;
+    }
+    const struct mm_region *r = &tk->reg[region_of(tk, va)];
+    int write = (access & MM_ACCESS_WRITE) != 0;
+    int64_t mi = map_at(tk, va);
+    int64_t p = mi >= 0 ? (int64_t)tk->map[mi].page
+                : r->file != 0 ? cache_find(m, r->file - 1u, r->foff + (va - r->va)) : -1;
+    int kind;
+    if (p < 0) {
+        kind = r->file != 0 ? MM_FOR_FILE : MM_FOR_ANON; /* read in, or made */
+    } else if (write && !r->shared && (m->pg[p].file != 0 || m->pg[p].refs > 1u)) {
+        kind = MM_FOR_ANON; /* copied (cow_break) */
+        if (m->pg[p].file != 0 && m->pg[p].state == MM_PS_CACHED) {
+            m->pg[p].age = ++m->clock; /* the newest: not the one that gives way to its own
+                                        * copy (MM_FRESH; as fault_tables) */
+        }
+    } else {
+        return; /* it charges nothing: no page gives way */
+    }
+    evict_for(m, tk->tree, 1, kind);
+}
+
 int mm_fault_at(struct mm *m, uint32_t t, uint64_t va, unsigned access, uint32_t token,
                 uint64_t *code)
 {
@@ -2013,9 +2103,7 @@ int mm_fault_at(struct mm *m, uint32_t t, uint64_t va, unsigned access, uint32_t
     uint64_t fp = 0;
     uint32_t p = 0;
     *code = 0;
-    if (task_ok(m, t)) {
-        evict_for(m, m->task[t].tree, 1); /* (a page it may have, not one the cache holds) */
-    }
+    fault_room(m, t, va, access); /* (a page it may have, not one the cache holds) */
     int r = fault_tables(m, t, va, access, code, &f, &fp, &p);
     if (r == FC_READ || r == FC_UNLOCK || r == FC_WAIT) {
         struct mm_work w = {.kind = MM_WK_FAULT, .task = t, .va = va, .access = access, .token = token};
@@ -2348,7 +2436,7 @@ int mm_build_page(struct mm *m, uint32_t t, uint64_t va, unsigned perms, const v
                             * region has every one of its pages) */
     }
     /* Room made as for a fault (mm_fault_at, fault_tables). */
-    evict_for(m, tk->tree, 1); /* a page's */
+    evict_for(m, tk->tree, 1, MM_FOR_ANON); /* a page's */
     m->tables_short = 0;
     int e = page_put(m, t, va, perms, src);
     if (e != MM_OK && m->tables_short != 0) {
@@ -2595,6 +2683,10 @@ static int work_step(struct mm *m, uint32_t i, unsigned h, struct mm_job *job)
         uint32_t f = 0;
         uint64_t fp = 0;
         uint32_t p = 0;
+        /* Room for what it charges now, as when it came (mm_fault_at):
+         * others' faults may have taken what was made then, and a write to
+         * a private page of a file, its page read in, now wants its copy. */
+        fault_room(m, w->task, w->va, w->access);
         int r = fault_tables(m, w->task, w->va, w->access, &code, &f, &fp, &p);
         if (r == FC_RESUME || r == FC_PASS) {
             answer(m, w->token, r == FC_RESUME ? MM_ANS_RESUME : MM_ANS_PASS, code);

@@ -599,13 +599,27 @@ static uint64_t hog_parked(struct worker *k, uint64_t park, uint64_t want)
  * hogs, each its own tree with the default limits, beside a fourth tree
  * that keeps faulting and forking, and is never refused. The bomb stops at
  * its task ceiling (its children pending, counted from CLONE); the first
- * hog at its page ceiling (half the pool); the second where the pool, less
- * the other trees' reservations, runs out. */
+ * hog where its page ceiling (half the pool) leaves the last pages to cached
+ * file pages (0028's amendment of 2026-12-23: a hog's pages are anonymous,
+ * so it stops MM_FILE_RESERVE below, or a quarter of the ceiling if that is
+ * less); the second where the pool, less the other trees' reservations,
+ * runs out. The steady tree's reservation is raised by TREES_MORE first, so
+ * the pool runs out for the second hog before its own ceiling's last pages
+ * do, and the two limits stay two. */
+#define TREES_MORE 16u
+#define TREES_CEIL (POOL_PAGES / 2u)
+#define TREES_ANON (TREES_CEIL - (MM_FILE_RESERVE < TREES_CEIL / 4u ? MM_FILE_RESERVE : TREES_CEIL / 4u))
+#define TREES_LEFT (POOL_PAGES - TREES_ANON - 2u * MM_TREE_RESERVE - TREES_MORE)
+_Static_assert(TREES_LEFT < TREES_ANON, "the second hog must meet the pool's end before its ceiling's last pages");
 static void test_trees(void)
 {
     struct worker s = client(MMC_STEADY);
     uint64_t sb = last_badge;
     at_mark(&s, 1, "the steady client failed");
+    struct j_msg l = {.r = {MM_REQ_SET_LIMIT, sb, (MM_TREE_RESERVE + TREES_MORE) | (uint64_t)TREES_CEIL << 32,
+                            MM_MAX_TASKS / 2u}};
+    must(j_call(mm_root, &l, J_FOREVER), "call (mm)");
+    check(l.r[0] == MM_OK, "SET_LIMIT refused a larger reservation that fits");
     struct worker b = client(MMC_BOMB);
     at_mark(&b, 1, "the fork bomb failed");
     check(MMC_W(b.w, MMC_RES) == MM_MAX_TASKS / 2u - 1u, "the fork bomb wasn't stopped at its tree's task ceiling");
@@ -618,11 +632,11 @@ static void test_trees(void)
     next_handler_ep = park;
     next_handler_badge = 0x4061u;
     struct worker h1 = client(MMC_HOG);
-    uint64_t p1 = hog_parked(&h1, park, POOL_PAGES / 2u);
+    uint64_t p1 = hog_parked(&h1, park, TREES_ANON);
     next_handler_ep = park;
     next_handler_badge = 0x4062u;
     struct worker h2 = client(MMC_HOG);
-    uint64_t p2 = hog_parked(&h2, park, POOL_PAGES / 2u - 2u * MM_TREE_RESERVE);
+    uint64_t p2 = hog_parked(&h2, park, TREES_LEFT);
     j_puts("mm: trees: bomb ");
     j_putu(MMC_W(b.w, MMC_RES));
     j_puts(" children, hogs ");
@@ -630,7 +644,7 @@ static void test_trees(void)
     j_puts(" and ");
     j_putu(p2);
     j_puts(" pages\n");
-    check(p1 == POOL_PAGES / 2u && p2 == POOL_PAGES / 2u - 2u * MM_TREE_RESERVE,
+    check(p1 == TREES_ANON && p2 == TREES_LEFT,
           "a hog wasn't stopped where its tree's limits say");
     /* Every free page is reserved now: a fifth tree isn't admitted, and the
      * steady tree's reservation can't grow (MM_SET_LIMIT, the root's). */
@@ -640,10 +654,12 @@ static void test_trees(void)
     must(j_cap_give(mm_task, x, at, J_R_ALL), "cap_give (a fifth tree, to mm)");
     check(ask(MM_REQ_ADOPT, at).r[0] == MM_E_NOMEM, "a tree was admitted whose reservation doesn't fit");
     must(j_task_destroy(x), "task_destroy (a fifth tree)");
-    struct j_msg l = {.r = {MM_REQ_SET_LIMIT, sb, (MM_TREE_RESERVE + 1u) | (uint64_t)POOL_PAGES << 32, MM_MAX_TASKS}};
+    l = (struct j_msg){.r = {MM_REQ_SET_LIMIT, sb, (MM_TREE_RESERVE + TREES_MORE + 1u) | (uint64_t)POOL_PAGES << 32,
+                             MM_MAX_TASKS}};
     must(j_call(mm_root, &l, J_FOREVER), "call (mm)");
     check(l.r[0] == MM_E_NOMEM, "a reservation was raised past what is free");
-    l = (struct j_msg){.r = {MM_REQ_SET_LIMIT, sb, MM_TREE_RESERVE | (uint64_t)(POOL_PAGES / 2u) << 32, MM_MAX_TASKS / 2u}};
+    l = (struct j_msg){.r = {MM_REQ_SET_LIMIT, sb, (MM_TREE_RESERVE + TREES_MORE) | (uint64_t)TREES_CEIL << 32,
+                             MM_MAX_TASKS / 2u}};
     must(j_call(mm_root, &l, J_FOREVER), "call (mm)");
     check(l.r[0] == MM_OK, "SET_LIMIT refused limits that fit");
     go_on(&s, 1);

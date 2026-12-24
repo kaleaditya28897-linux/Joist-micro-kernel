@@ -42,7 +42,13 @@ static int inside(uint64_t off, uint64_t len, uint64_t size)
 kerr elf_validate(const uint8_t *file, size_t size, uint64_t user_lo, uint64_t user_hi,
                   struct elf_image *out)
 {
-    if (file == NULL || out == NULL || size < EHDR_SIZE || user_lo >= user_hi) {
+    return elf_validate_part(file, size, size, user_lo, user_hi, out);
+}
+
+kerr elf_validate_part(const uint8_t *file, size_t have, uint64_t size, uint64_t user_lo,
+                       uint64_t user_hi, struct elf_image *out)
+{
+    if (file == NULL || out == NULL || have < EHDR_SIZE || have > size || user_lo >= user_hi) {
         return KERR_INVAL;
     }
     /* e_ident: magic, ELFCLASS64, ELFDATA2LSB, EV_CURRENT. */
@@ -58,7 +64,7 @@ kerr elf_validate(const uint8_t *file, size_t size, uint64_t user_lo, uint64_t u
     uint16_t phentsize = rd16(file + 54);
     uint16_t phnum = rd16(file + 56);
     if (phentsize != PHDR_SIZE || phnum == 0 || phnum > ELF_MAX_PHDRS ||
-        !inside(phoff, (uint64_t)phnum * PHDR_SIZE, size)) {
+        !inside(phoff, (uint64_t)phnum * PHDR_SIZE, have)) {
         return KERR_INVAL;
     }
 

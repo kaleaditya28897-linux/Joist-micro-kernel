@@ -425,7 +425,7 @@ static void directories(void)
         gt_say(got);
         gt_say("\n");
     }
-    check(n == 7 && strcmp(got, "../ ./ big.bin data/ etc/ hello.txt tmp/") == 0, "directories: readdir of the root");
+    check(n == 8 && strcmp(got, "../ ./ big.bin bin/ data/ etc/ hello.txt tmp/") == 0, "directories: readdir of the root");
     /* A directory's atime: readdir moves it, but not through an open with
      * O_NOATIME (glibc's dirent/tst-fdopendir). */
     struct stat a0, a1, a2;

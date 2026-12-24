@@ -358,6 +358,8 @@ mm-anon-over-kreg @@ ../servers/mm/mmlib.c @@         return MM_E_STATE; /* a re
 mm-kreg-not-zeroed @@ ../servers/mm/mmlib.c @@         memset(bytes(m, (uint32_t)p + k), 0, PAGE_BYTES); @@         (void)bytes;
 mm-kreg-run-crosses-frames @@ ../servers/mm/mmlib.c @@         len = len != 0 && m->pg[p].frame == m->pg[p - 1u].frame ? len + 1u : 1u; @@         len = len + 1u;
 mm-kreg-run-not-unlinked @@ ../servers/mm/mmlib.c @@                 *at = g->next; @@                 at = &g->next;
+mm-kreg-run-stops-a-page-early @@ ../servers/mm/mmlib.c @@         uint32_t left = n; @@         uint32_t left = n - 1u;
+mm-kreg-run-unlinks-one-not-its-own @@ ../servers/mm/mmlib.c @@             if (g->kreg != 0) { @@             if (g->kreg != 0 || left == 1u) {
 mm-kreg-freed-before-unmapped @@ ../servers/mm/mmlib.c @@     int done = m->k.finish(m->k.ctx); @@     int done = (m->k.finish(m->k.ctx), 1);
 mm-kreg-gone-keeps-pages @@ ../servers/mm/mmlib.c @@             kreg_release(m, i); @@             (void)i;
 mm-kreg-rpages-uncounted @@ ../servers/mm/mmlib.c @@     tk->rpages += (uint32_t)n; @@     (void)tk;
@@ -366,7 +368,7 @@ mm-kreg-clone-not-copied @@ ../servers/mm/mmlib.c @@                 memcpy(byte
 mm-kreg-clone-maps-shared @@ ../servers/mm/mmlib.c @@     int e = m->k.region_map(m->k.ctx, m->kreg_slot + j, r->ext, r->page, r->n, r->va, r->perms); @@     int e = m->k.region_map(m->k.ctx, m->kreg_slot + j, r->ext, r->page, r->n, r->va, 0);
 mm-kreg-clone-run-ignores-extent @@ ../servers/mm/mmlib.c @@                 if (run.n != 0 && run.ext == y && run.page + run.n == page && @@                 if (run.n != 0 && run.page + run.n == page &&
 # Phase 5 step 4: mm's trees (0028).
-mm-tree-ceiling-ignored @@ ../servers/mm/mmlib.c @@     if (n > m->nfree || n > g->ceil || g->pages + g->tables > g->ceil - n) { @@     if (n > m->nfree) {
+mm-tree-ceiling-ignored @@ ../servers/mm/mmlib.c @@     if (n > m->nfree || n > top || g->pages + g->tables > top - n) { @@     if (n > m->nfree || (top == 0 && n != 0)) {
 mm-tree-reserve-ignored @@ ../servers/mm/mmlib.c @@     return m->nfree - n >= unused_all(m) - own; @@     return own <= n;
 mm-tree-admission-unchecked @@ ../servers/mm/mmlib.c @@     if (r == MM_MAX_TASKS || m->nfree < unused_all(m) + MM_TREE_RESERVE) { @@     if (r == MM_MAX_TASKS) {
 mm-tree-child-own-tree @@ ../servers/mm/mmlib.c @@     return task_in(m, slot, r, t); @@     return mm_task_add(m, slot, t);
@@ -374,7 +376,7 @@ mm-tree-child-ceiling-ignored @@ ../servers/mm/mmlib.c @@     if (m->tree[r].tas
 mm-tree-tasks-uncounted @@ ../servers/mm/mmlib.c @@             m->tree[r].tasks++; @@             (void)r;
 mm-tree-page-not-uncharged @@ ../servers/mm/mmlib.c @@         page_uncharge(m, p); @@         (void)p;
 mm-tree-reserve-kept-without-tasks @@ ../servers/mm/mmlib.c @@         g->reserve = 0; @@         (void)0;
-mm-tree-share-room-unchecked @@ ../servers/mm/mmlib.c @@         !tree_room(m, tk->tree, n - mapped + cow)) { @@         0) {
+mm-tree-share-room-unchecked @@ ../servers/mm/mmlib.c @@         !tree_room(m, tk->tree, n - mapped + cow, MM_FOR_ANON)) { @@         0) {
 mm-tree-set-limit-unchecked @@ ../servers/mm/mmlib.c @@     if (m->nfree < unused_all(m) - was + now) { @@     if (was > now + MM_PAGES) {
 mm-tree-lost-still-charged @@ ../servers/mm/mmlib.c @@                 page_uncharge(m, r->ext[x].page + k); @@                 (void)k;
 # glibc's port names on Joist (../glibc/sysdeps/joist/joist-names.c; Phase 5 step 7)
@@ -396,6 +398,20 @@ names fork landing kept    @@ ../glibc/sysdeps/joist/joist-names.c @@ case JN_LA
 names own task not renamed    @@ ../glibc/sysdeps/joist/joist-names.c @@ ident != 0 && JN_TASK_NAME < t->fixed @@ ident != 0 && 0
 names own task any task       @@ ../glibc/sysdeps/joist/joist-names.c @@ ttype == JN_CAP_TASK && own == ident) @@ ttype == JN_CAP_TASK)
 names own task landing named  @@ ../glibc/sysdeps/joist/joist-names.c @@ return JN_TASK_NAME; @@ return slot;
+# exec's inherited names (Phase 7 step 7, item 6): test_names.c's names_inherited
+names inherit refs once       @@ ../glibc/sysdeps/joist/joist-names.c @@ 	    e->refs++; @@ 	    (void) 0;
+names inherit fixed counted   @@ ../glibc/sysdeps/joist/joist-names.c @@ if (name == ~0u || name < t->fixed) @@ if (name == ~0u || name == 0)
+names inherit dead zeroed     @@ ../glibc/sysdeps/joist/joist-names.c @@ if (name == ~0u || name < t->fixed) @@ if (name < t->fixed)
+names inherit past the table  @@ ../glibc/sysdeps/joist/joist-names.c @@       if (name >= JN_NAMES) @@       if (name >= JN_NAMES + 8u)
+names inherit taken name      @@ ../glibc/sysdeps/joist/joist-names.c @@ 	  result = JN_FAILURE; @@ 	  e->kind = JN_SEND; e->refs = 1;
+names inherit taken unsaid    @@ ../glibc/sysdeps/joist/joist-names.c @@ 	  result = JN_FAILURE; @@ 	  (void) 0;
+names inherit empty kept      @@ ../glibc/sysdeps/joist/joist-names.c @@ 	  names[i] = 0;		/* nothing there */ @@ 	  (void) 0;
+names inherit empty named     @@ ../glibc/sysdeps/joist/joist-names.c @@ if (__joist_names_read (name, &type, &rights, &badge, &ident) != 0) @@ if (__joist_names_read (name, &type, &rights, &badge, &ident) != 0 && 0)
+names inherit no leaf         @@ ../glibc/sysdeps/joist/joist-names.c @@       t->leaves |= 1ull << (name / JN_LEAF); @@       (void) 0;
+names inherit key any rights  @@ ../glibc/sysdeps/joist/joist-names.c @@ if (rights != (JN_CAP_SEND | JN_CAP_GRANT) || type != JN_CAP_ENDPOINT) @@ if (type != JN_CAP_ENDPOINT)
+names inherit no key          @@ ../glibc/sysdeps/joist/joist-names.c @@ 	key_enter (t, name, 0);	/* its name; or a spare (a start-up name's @@ 	(void) 0;	/* its name; or a spare (a start-up name's
+names inherit fixed kind      @@ ../glibc/sysdeps/joist/joist-names.c @@ e->kind = JN_SEND;	/* an ordinary right, counted */ @@ e->kind = JN_FIXED;
+names inherit refs past max   @@ ../glibc/sysdeps/joist/joist-names.c @@ 	  if (e->refs != JN_MAX_REFS) @@ 	  if (1)
 names badge reused @@ ../glibc/sysdeps/joist/joist-names.c @@     e->badge = t->next_badge++; @@     e->badge = t->next_badge;
 names no undo      @@ ../glibc/sysdeps/joist/joist-names.c @@ undo_all (t, name, &u); @@ (void) u;
 names arrived refs @@ ../glibc/sysdeps/joist/joist-names.c @@   l->refs = 1; @@   l->refs = 2;
@@ -422,7 +438,7 @@ mm-grow-no-retry          @@ ../servers/mm/mmlib.c @@ if (e == MM_KE_NOMEM && gr
 mm-grow-not-charged       @@ ../servers/mm/mmlib.c @@ g->tables += MM_TABLE_GROW; @@ (void)g;
 mm-grow-not-returned      @@ ../servers/mm/mmlib.c @@ m->tree[r].tables -= (uint64_t)tk->ngrow * MM_TABLE_GROW; @@ (void)r;
 mm-grow-unbounded         @@ ../servers/mm/mmlib.c @@ tk->ngrow >= MM_TABLE_GROWS || @@ 0 ||
-mm-grow-past-the-ceiling  @@ ../servers/mm/mmlib.c @@ g->pages + g->tables > g->ceil - MM_TABLE_GROW @@ 0
+mm-grow-past-the-ceiling  @@ ../servers/mm/mmlib.c @@ g->pages + g->tables > top - MM_TABLE_GROW @@ 0
 ns-mint-withdraws-nothing  @@ ../kernel/core/notify.c @@         if (a->badge == b) { @@         if (0 && a->badge == b) {
 ns-withdraw-tail-stale     @@ ../kernel/core/notify.c @@ e->ns_last = prev; @@ (void)prev;
 # Decision 0032 (Phase 5 step 9): bulk data through the caller's windows.
@@ -474,8 +490,8 @@ mmf-fourth-helper-on-one-server @@ ../servers/mm/mmlib.c @@     return on_server
 mmf-old-rule-one-helper-a-server @@ ../servers/mm/mmlib.c @@     return on_server >= MM_SERVER_HELPERS; /* at most 3 of the 4 a server */ @@     return on_server >= 1u;
 mmf-newest-eligible-first @@ ../servers/mm/mmlib.c @@             if (best < 0 || w->seq < m->work[best].seq) { @@             if (best < 0 || w->seq > m->work[best].seq) {
 mmf-no-eviction-for-a-new-tree @@ ../servers/mm/mmlib.c @@         evict_to(m, unused_all(m) + MM_TREE_RESERVE); @@         (void)0;
-mmf-no-eviction-for-a-fault @@ ../servers/mm/mmlib.c @@         evict_for(m, m->task[t].tree, 1); /* (a page it may have, not one the cache holds) */ @@         (void)0;
-mmf-no-eviction-at-own-ceiling @@ ../servers/mm/mmlib.c @@         evict_n(m, r + 1u, g->pages + g->tables - (g->ceil - n)); @@         (void)0;
+mmf-no-eviction-for-a-fault @@ ../servers/mm/mmlib.c @@     fault_room(m, t, va, access); /* (a page it may have, not one the cache holds) */ @@     (void)0;
+mmf-no-eviction-at-own-ceiling @@ ../servers/mm/mmlib.c @@         evict_n(m, r + 1u, g->pages + g->tables - (top - n)); @@         (void)0;
 mmf-own-ceiling-evicts-anyones @@ ../servers/mm/mmlib.c @@     if ((only != 0 && g->tree != only) || g->file == 0 || @@     if ((only != 0 && 0) || g->file == 0 ||
 mmf-eviction-write-back-not-offered @@ ../servers/mm/mmlib.c @@         m->own_work = 1; /* a helper's to take */ @@         (void)0;
 mmf-notice-not-offered @@ ../servers/mm/mmlib.c @@             m->own_work = 1; /* a notice to send */ @@             (void)0;
@@ -562,9 +578,9 @@ stop-invariant-free-marked @@ ../kernel/core/ipc.c @@             if (r->stopped
 mmfk-truncation-keeps-an-ended-tasks-pages @@ ../servers/mm/mmlib.c @@ if (g->file == f + 1u && g->fpage >= end && g->refs != 0) { @@ if (g->file == f + 1u && g->fpage >= end && g->refs != 0 && 0) {
 mmfk-truncation-leaves-its-marks @@ ../servers/mm/mmlib.c @@ memset(mark, 0, sizeof mark); @@ (void)0;
 mmfk-truncation-unmaps-below-the-end @@ ../servers/mm/mmlib.c @@ if (g->file == f + 1u && g->fpage >= end && g->refs != 0) { @@ if (g->file == f + 1u && g->refs != 0) {
-mmfk-clone-refused-by-its-own-cache @@ ../servers/mm/mmlib.c @@ evict_n(m, pt->tree + 1u, g->pages + g->tables - (g->ceil - grow)); @@ (void)0;
-mmfk-clone-evicts-anyones @@ ../servers/mm/mmlib.c @@ evict_n(m, pt->tree + 1u, g->pages + g->tables - (g->ceil - grow)); @@ evict_n(m, 0, g->pages + g->tables - (g->ceil - grow));
-mmfk-clone-evicts-more-than-it-needs @@ ../servers/mm/mmlib.c @@ evict_n(m, pt->tree + 1u, g->pages + g->tables - (g->ceil - grow)); @@ evict_n(m, pt->tree + 1u, g->pages + g->tables);
+mmfk-clone-refused-by-its-own-cache @@ ../servers/mm/mmlib.c @@ evict_n(m, pt->tree + 1u, g->pages + g->tables - (top - grow)); @@ (void)0;
+mmfk-clone-evicts-anyones @@ ../servers/mm/mmlib.c @@ evict_n(m, pt->tree + 1u, g->pages + g->tables - (top - grow)); @@ evict_n(m, 0, g->pages + g->tables - (top - grow));
+mmfk-clone-evicts-more-than-it-needs @@ ../servers/mm/mmlib.c @@ evict_n(m, pt->tree + 1u, g->pages + g->tables - (top - grow)); @@ evict_n(m, pt->tree + 1u, g->pages + g->tables);
 mmfk-clone-file-forgotten @@ ../servers/mm/mmlib.c @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); for (unsigned q = 0; q < MM_REGIONS; q++) { ct->reg[q].file = 0; }
 mmfk-clone-offset-lost @@ ../servers/mm/mmlib.c @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); for (unsigned q = 0; q < MM_REGIONS; q++) { ct->reg[q].foff = 0; }
 mmfk-clone-shared-made-private @@ ../servers/mm/mmlib.c @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); @@ memcpy(ct->reg, pt->reg, sizeof ct->reg); for (unsigned q = 0; q < MM_REGIONS; q++) { ct->reg[q].shared = 0; }
@@ -580,7 +596,7 @@ mmft-fault-refused-by-its-own-cache @@ ../servers/mm/mmlib.c @@ evict_n(m, tk->t
 mmft-fault-evicts-anyones @@ ../servers/mm/mmlib.c @@ evict_n(m, tk->tree + 1u, m->tables_short); @@ evict_n(m, 0, m->tables_short);
 mmft-fault-evicts-more-than-it-needs @@ ../servers/mm/mmlib.c @@ evict_n(m, tk->tree + 1u, m->tables_short); @@ evict_n(m, tk->tree + 1u, m->tables_short + MM_TABLE_GROW);
 mmft-fault-evicts-its-own-page @@ ../servers/mm/mmlib.c @@ m->pg[p].age = ++m->clock; @@ (void)0;
-mmft-short-not-counted @@ ../servers/mm/mmlib.c @@ m->tables_short = g->pages + g->tables - (g->ceil - MM_TABLE_GROW); @@ (void)0;
+mmft-short-not-counted @@ ../servers/mm/mmlib.c @@ m->tables_short = g->pages + g->tables - (top - MM_TABLE_GROW); @@ (void)0;
 # A clone's region maps grow the child's tables as a page's map does (Phase 7
 # step 6; the owner, 2026-12-19: glibc's processes never forked without it).
 mmkg-region-map-not-grown @@ ../servers/mm/mmlib.c @@ if (e == MM_KE_NOMEM && grow_tables(m, m->kreg[j].task)) { @@ if (0) {
@@ -620,5 +636,41 @@ mmb-cancel-keeps-builder @@ ../servers/mm/mmlib.c @@         m->child[c].build =
 mmb-orphan-keeps-builder @@ ../servers/mm/mmlib.c @@ build_end(m, c); /* before its own end is heard of */ @@ (void)0;
 mmb-roots-cancel-leaves-the-map @@ ../servers/mm/mmlib.c @@         if (w->kind == MM_WK_MAP && w->task == t && !w->gone) { @@         if (w->kind == MM_WK_NONE && w->task != 0) {
 mmb-page-failed-leaves-the-record @@ ../servers/mm/mmlib.c @@         run_undo(m, &one); @@         (void)one;
-mmb-page-no-eviction @@ ../servers/mm/mmlib.c @@     evict_for(m, tk->tree, 1); /* a page's */ @@     (void)0;
+mmb-page-no-eviction @@ ../servers/mm/mmlib.c @@     evict_for(m, tk->tree, 1, MM_FOR_ANON); /* a page's */ @@     (void)0;
 mmb-page-no-room-for-tables @@ ../servers/mm/mmlib.c @@         evict_n(m, tk->tree + 1u, m->tables_short); /* the page's tables */ @@         (void)0;
+
+# Phase 7 step 7, the fixes after review: room for a program's code at its ceiling (0028's
+# amendment of 2026-12-23). The last pages of a tree's ceiling (MM_FILE_RESERVE, a quarter of
+# it at most) are for cached pages of files only. The amendment's three: the reserve not
+# checked; checked for file pages too; not capped at a quarter.
+mmr-reserve-not-checked @@ ../servers/mm/mmlib.c @@     return kind == MM_FOR_FILE ? g->ceil : g->ceil - file_reserve(g); @@     return kind == MM_FOR_FILE ? g->ceil : g->ceil - 0u * file_reserve(g);
+mmr-reserve-for-file-pages-too @@ ../servers/mm/mmlib.c @@     if (m->free == 0 || (r != MM_TREE_MM && !tree_room(m, r, 1, MM_FOR_FILE))) { @@     if (m->free == 0 || (r != MM_TREE_MM && !tree_room(m, r, 1, MM_FOR_ANON))) {
+mmr-reserve-not-capped-at-a-quarter @@ ../servers/mm/mmlib.c @@     return MM_FILE_RESERVE < quarter ? MM_FILE_RESERVE : quarter; @@     return MM_FILE_RESERVE < quarter ? MM_FILE_RESERVE : MM_FILE_RESERVE;
+# And what the code needs. The cap another fraction, either way; the reserve taken for the
+# larger of the two.
+mmr-reserve-capped-at-a-half @@ ../servers/mm/mmlib.c @@     uint64_t quarter = g->ceil / 4u; @@     uint64_t quarter = g->ceil / 2u;
+mmr-reserve-capped-at-an-eighth @@ ../servers/mm/mmlib.c @@     uint64_t quarter = g->ceil / 4u; @@     uint64_t quarter = g->ceil / 8u;
+mmr-reserve-the-larger-of-the-two @@ ../servers/mm/mmlib.c @@     return MM_FILE_RESERVE < quarter ? MM_FILE_RESERVE : quarter; @@     return MM_FILE_RESERVE > quarter ? MM_FILE_RESERVE : quarter;
+# Each way an anonymous page is charged, let into the reserve: page_new's (a demand-zero
+# fault, a copy on write, a builder's PAGE, SHARE's pages), SHARE's check before it changes
+# anything, a region capability's extent (REGION_GROW, a clone's copy), a run of page tables.
+mmr-anon-page-uses-the-reserve @@ ../servers/mm/mmlib.c @@     if (m->free == 0 || !tree_room(m, r, 1, MM_FOR_ANON)) { @@     if (m->free == 0 || !tree_room(m, r, 1, MM_FOR_FILE)) {
+mmr-share-check-uses-the-reserve @@ ../servers/mm/mmlib.c @@         !tree_room(m, tk->tree, n - mapped + cow, MM_FOR_ANON)) { @@         !tree_room(m, tk->tree, n - mapped + cow, MM_FOR_FILE)) {
+mmr-region-grow-uses-the-reserve @@ ../servers/mm/mmlib.c @@         !tree_room(m, tk->tree, n, MM_FOR_ANON)) { @@         !tree_room(m, tk->tree, n, MM_FOR_FILE)) {
+mmr-tables-use-the-reserve @@ ../servers/mm/mmlib.c @@     uint64_t top = tree_top(g, MM_FOR_ANON); /* (below the last pages: a file's alone) */ @@     uint64_t top = tree_top(g, MM_FOR_FILE);
+# The room made first (evict_for, fault_room) is of the page's kind: an anonymous page's
+# below the reserve (else the tree's own cache refuses it), a file's page's up to the ceiling
+# (else the code a tree brings back pushes out what it has just brought back).
+mmr-room-for-an-anonymous-page-to-the-ceiling-only @@ ../servers/mm/mmlib.c @@         kind = r->file != 0 ? MM_FOR_FILE : MM_FOR_ANON; /* read in, or made */ @@         kind = MM_FOR_FILE;
+mmr-room-for-a-file-page-below-the-reserve @@ ../servers/mm/mmlib.c @@         kind = r->file != 0 ? MM_FOR_FILE : MM_FOR_ANON; /* read in, or made */ @@         kind = MM_FOR_ANON;
+mmr-no-room-made-for-a-copy @@ ../servers/mm/mmlib.c @@         kind = MM_FOR_ANON; /* copied (cow_break) */ @@         return;
+mmr-room-for-a-copy-to-the-ceiling-only @@ ../servers/mm/mmlib.c @@         kind = MM_FOR_ANON; /* copied (cow_break) */ @@         kind = MM_FOR_FILE;
+mmr-copys-room-may-be-its-own-page @@ ../servers/mm/mmlib.c @@             m->pg[p].age = ++m->clock; /* the newest: not the one that gives way to its own @@             (void)0; /* the newest: not the one that gives way to its own
+mmr-a-fault-that-charges-nothing-evicts @@ ../servers/mm/mmlib.c @@         return; /* it charges nothing: no page gives way */ @@         kind = MM_FOR_FILE;
+mmr-queued-fault-makes-no-room @@ ../servers/mm/mmlib.c @@         fault_room(m, w->task, w->va, w->access); @@         (void)0;
+mmr-fault-room-never-made @@ ../servers/mm/mmlib.c @@     if (!evict_wanted(m, tk->tree, 1, MM_FOR_ANON)) { @@     if (evict_wanted(m, tk->tree, 1, MM_FOR_ANON)) {
+mmr-fault-room-wanted-ignores-the-ceiling @@ ../servers/mm/mmlib.c @@     return n <= top && (g->pages + g->tables > top - n || !tree_room(m, r, n, kind)); @@     return n <= top && !tree_room(m, r, n, kind) && g->pages + g->tables <= top - n;
+mmr-fault-room-wanted-ignores-the-pool @@ ../servers/mm/mmlib.c @@     return n <= top && (g->pages + g->tables > top - n || !tree_room(m, r, n, kind)); @@     return n <= top && g->pages + g->tables > top - n;
+mmr-region-grow-room-to-the-ceiling-only @@ ../servers/mm/mmlib.c @@     evict_for(m, m->task[t].tree, n, MM_FOR_ANON); @@     evict_for(m, m->task[t].tree, n, MM_FOR_FILE);
+mmr-build-page-room-to-the-ceiling-only @@ ../servers/mm/mmlib.c @@     evict_for(m, tk->tree, 1, MM_FOR_ANON); /* a page's */ @@     evict_for(m, tk->tree, 1, MM_FOR_FILE); /* a page's */
+mmr-clone-tables-room-to-the-ceiling-only @@ ../servers/mm/mmlib.c @@     uint64_t top = tree_top(g, MM_FOR_ANON); /* (a run of tables': grow_tables) */ @@     uint64_t top = tree_top(g, MM_FOR_FILE);

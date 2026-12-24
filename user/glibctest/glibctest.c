@@ -58,6 +58,7 @@ int files_mode(const char *mode);
 int signals_mode(const char *mode);
 int stacks_mode(const char *mode);
 int fork_mode(const char *mode);
+int exec_mode(int argc, char **argv);
 
 static void check(int ok, const char *what)
 {
@@ -392,6 +393,10 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && strcmp(argv[1], "tlsbench") == 0) {
         return tlsbench();
+    }
+    /* (Before "fork": a second program has arguments of its own.) */
+    if (argc >= 2 && strncmp(argv[1], "exec", 4) == 0) {
+        return exec_mode(argc, argv);
     }
     if (argc == 2 && strncmp(argv[1], "fork", 4) == 0) {
         return fork_mode(argv[1]);

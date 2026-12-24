@@ -1064,6 +1064,202 @@ kern_return_t S_io_pathconf(stubfs_open_t o, int name, int *value)
 }
 #endif /* STUBFS_EXTRA */
 
+/* ---- file_exec_paths (Phase 7 step 7, the design's item 5) ----
+ *
+ * The program in the file run in the task whose builder the request
+ * brings (where the Hurd passes the task: mm's capability for one empty
+ * task's memory, the design's item 3). stubfs checks what a filesystem
+ * checks (a regular file, opened for execution, with an execute bit:
+ * EACCES), opens the file for reading for execstub, and passes the request
+ * on (exec_exec_paths). execstub reads the file from this very server, so
+ * the serving thread can't wait for it: the reply is held and a second
+ * thread makes the call, one request at a time. At most EXEC_WAITING are
+ * unanswered at once (EAGAIN past it), and the call to execstub is bounded
+ * (its user stub is made with a waittime of 10 s, tools/phase7/stubs.sh:
+ * ETIMEDOUT), so a request waits 80 s at the very worst; a caller that
+ * gives up before cancels its task, and the builder with it, so what a
+ * late execstub still does changes nothing.
+ *
+ * The two port arrays are numbers, the new task's slots (item 1): stubfs
+ * holds none of the program's ports, and no control of its task.
+ * deallocnames and destroynames are not passed on (the old task is
+ * destroyed whole, by itself). */
+#define STUBFS_SLOT_EXEC 14u /* execstub's port, a start-up name (glibcroot gives it) */
+#define EXEC_WAITING 8u
+#define EXEC_ARGS_MAX (128u * 1024u) /* execstub's bounds (execlay.h), refused here before anything is copied */
+#define EXEC_PORTS_MAX 1024u
+#define EXEC_DTABLE_MAX 8192u
+
+#include "exec_U.h" /* stubfs_exec_exec_paths: exec.defs' user stubs, prefixed (tools/phase7/stubs.sh) */
+extern int __joist_mig_reply_hold(mach_port_t *held);
+extern int __joist_mig_reply_held(mach_port_t held, struct joist_mig_msg *out);
+
+struct exec_job {
+    struct exec_job *next;
+    mach_port_t held; /* the request's reply */
+    mach_port_t file; /* a send right to an open of the file, for reading */
+    mach_port_t task; /* the builder */
+    int flags;
+    string_t path, abspath;
+    mach_msg_type_number_t nargv, nenvp, nfds, nports, nints;
+    char *argv, *envp;
+    mach_port_t *fds, *ports;
+    int *ints;
+    char bytes[]; /* the five arrays */
+};
+static struct exec_job *exec_first, **exec_last = &exec_first;
+static unsigned exec_waiting; /* unanswered: queued, and the one being served */
+static pthread_cond_t exec_cv = PTHREAD_COND_INITIALIZER;
+static int exec_there; /* execstub's port was given */
+
+static void *exec_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&lock);
+        while (exec_first == NULL) {
+            pthread_cond_wait(&exec_cv, &lock);
+        }
+        struct exec_job *j = exec_first;
+        exec_first = j->next;
+        if (exec_first == NULL) {
+            exec_last = &exec_first;
+        }
+        pthread_mutex_unlock(&lock);
+        error_t err = stubfs_exec_exec_paths(STUBFS_SLOT_EXEC, j->file, MACH_MSG_TYPE_COPY_SEND, j->task, j->flags,
+                                             j->path, j->abspath, j->argv, j->nargv, j->envp, j->nenvp, j->fds,
+                                             MACH_MSG_TYPE_COPY_SEND, j->nfds, j->ports, MACH_MSG_TYPE_COPY_SEND,
+                                             j->nports, j->ints, j->nints, NULL, 0, NULL, 0);
+        if (err == MACH_RCV_TIMED_OUT) {
+            err = ETIMEDOUT;
+        }
+#ifdef STUBFS_EXEC_TRACE
+        printf("stubfs: file_exec_paths: argv %u envp %u fds %u ports %u ints %u: execstub's answer %#x\n",
+               (unsigned)j->nargv, (unsigned)j->nenvp, (unsigned)j->nfds, (unsigned)j->nports, (unsigned)j->nints,
+               (unsigned)err);
+#endif
+        /* Nothing of the request kept: the open made for execstub goes
+         * with its last sender (execstub's own reference, if it still has
+         * one), the builder with this reference. */
+        (void)mach_port_deallocate(mach_task_self(), j->file);
+        (void)mach_port_deallocate(mach_task_self(), j->task);
+        struct joist_mig_msg out = {.r = {(uint32_t)err}};
+        (void)__joist_mig_reply_held(j->held, &out);
+        pthread_mutex_lock(&lock);
+        exec_waiting--;
+        pthread_mutex_unlock(&lock);
+        free(j);
+    }
+    return NULL;
+}
+
+kern_return_t S_file_exec_paths(stubfs_open_t f, mach_port_t exec_task, int flags, const_string_t path,
+                                const_string_t abspath, const_data_t argv, mach_msg_type_number_t argvCnt,
+                                const_data_t envp, mach_msg_type_number_t envpCnt, const_portarray_t fdarray,
+                                mach_msg_type_number_t fdarrayCnt, const_portarray_t portarray,
+                                mach_msg_type_number_t portarrayCnt, const_intarray_t intarray,
+                                mach_msg_type_number_t intarrayCnt, const_mach_port_name_array_t deallocnames,
+                                mach_msg_type_number_t deallocnamesCnt, const_mach_port_name_array_t destroynames,
+                                mach_msg_type_number_t destroynamesCnt)
+{
+    error_t err = 0;
+    struct exec_job *j = NULL;
+    struct stubfs_open *o = NULL;
+    if (f == NULL) {
+        err = EOPNOTSUPP;
+        goto out_unlocked;
+    }
+    pthread_mutex_lock(&lock);
+    const struct fs_node *n = &nodes[f->po->node];
+    if (!MACH_PORT_VALID(exec_task)) {
+        err = EINVAL;
+    } else if (!(f->po->flags & O_EXEC)) {
+        err = EBADF; /* not opened for execution (the Hurd's) */
+    } else if (!S_ISREG(n->mode) || !(n->mode & S_IXUSR)) {
+        err = EACCES; /* a directory; a file whose execute bit went since it was opened */
+    } else if (!exec_there) {
+        err = EOPNOTSUPP; /* started without an exec server */
+    } else if (argvCnt > EXEC_ARGS_MAX || envpCnt > EXEC_ARGS_MAX - argvCnt) {
+        err = E2BIG;
+    } else if (fdarrayCnt > EXEC_DTABLE_MAX || portarrayCnt > EXEC_PORTS_MAX || intarrayCnt > EXEC_PORTS_MAX) {
+        err = EINVAL;
+    } else if (exec_waiting >= EXEC_WAITING) {
+        err = EAGAIN;
+    }
+    if (!err) {
+        size_t fds_at = ((size_t)argvCnt + envpCnt + 7u) & ~(size_t)7u;
+        size_t ports_at = fds_at + 4u * (size_t)fdarrayCnt, ints_at = ports_at + 4u * (size_t)portarrayCnt;
+        j = malloc(sizeof *j + ints_at + 4u * (size_t)intarrayCnt);
+        if (j == NULL) {
+            err = ENOMEM;
+        } else {
+            j->next = NULL;
+            j->task = exec_task;
+            j->flags = flags;
+            memset(j->path, 0, sizeof j->path);
+            memset(j->abspath, 0, sizeof j->abspath);
+            strncpy(j->path, path, sizeof j->path - 1u);
+            strncpy(j->abspath, abspath, sizeof j->abspath - 1u);
+            j->argv = j->bytes;
+            j->envp = j->bytes + argvCnt;
+            j->fds = (mach_port_t *)(void *)(j->bytes + fds_at);
+            j->ports = (mach_port_t *)(void *)(j->bytes + ports_at);
+            j->ints = (int *)(void *)(j->bytes + ints_at);
+            j->nargv = argvCnt, j->nenvp = envpCnt, j->nfds = fdarrayCnt, j->nports = portarrayCnt,
+            j->nints = intarrayCnt;
+            memcpy(j->argv, argv, argvCnt);
+            memcpy(j->envp, envp, envpCnt);
+            memcpy(j->fds, fdarray, 4u * (size_t)fdarrayCnt);
+            memcpy(j->ports, portarray, 4u * (size_t)portarrayCnt);
+            memcpy(j->ints, intarray, 4u * (size_t)intarrayCnt);
+        }
+    }
+    /* The file opened for reading, for execstub: an open of its own, at
+     * its own offset, which says nothing of the caller's. */
+    if (!err) {
+        err = open_new(NULL, f->po->node, O_READ, &o);
+    }
+    mach_msg_type_name_t type;
+    if (!err) {
+        err = send_right(o, &j->file, &type);
+        if (err) {
+            pthread_mutex_unlock(&lock);
+            open_unmake(o);
+            settle();
+            goto out_unlocked;
+        }
+    }
+    if (!err && __joist_mig_reply_hold(&j->held) != 0) {
+        err = ENOMEM;
+        pthread_mutex_unlock(&lock);
+        (void)mach_port_deallocate(mach_task_self(), j->file);
+        ports_port_deref(o);
+        settle();
+        goto out_unlocked;
+    }
+    if (!err) {
+        *exec_last = j;
+        exec_last = &j->next;
+        exec_waiting++;
+        pthread_cond_signal(&exec_cv);
+        pthread_mutex_unlock(&lock);
+        ports_port_deref(o);
+        settle();
+        return MIG_NO_REPLY; /* the builder is the job's now */
+    }
+    pthread_mutex_unlock(&lock);
+    settle();
+out_unlocked:
+#ifdef STUBFS_EXEC_TRACE
+    printf("stubfs: file_exec_paths refused: %#x\n", (unsigned)err);
+#endif
+    free(j);
+    if (MACH_PORT_VALID(exec_task)) {
+        (void)mach_port_deallocate(mach_task_self(), exec_task);
+    }
+    return err;
+}
+
 /* ---- the server ---- */
 
 int fs_server(struct joist_mig_msg *in, struct joist_mig_msg *out);
@@ -1118,6 +1314,15 @@ int main(int argc, char **argv)
     }
     if (err) {
         printf("stubfs: the pagers' workers, or the filesystem's identity: %s\n", strerror(err));
+        return 1;
+    }
+    /* execstub's port, if the root gave one (a start-up name), and the
+     * thread that calls it: started here too, before the root counts. */
+    mach_port_type_t ty = 0;
+    pthread_t et;
+    exec_there = mach_port_type(mach_task_self(), STUBFS_SLOT_EXEC, &ty) == 0 && (ty & MACH_PORT_TYPE_SEND) != 0;
+    if (exec_there && pthread_create(&et, NULL, exec_thread, NULL) != 0) {
+        printf("stubfs: no thread for file_exec_paths\n");
         return 1;
     }
     pthread_mutex_lock(&lock);

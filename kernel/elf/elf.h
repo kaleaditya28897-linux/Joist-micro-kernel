@@ -53,4 +53,13 @@ struct elf_image {
 kerr elf_validate(const uint8_t *file, size_t size, uint64_t user_lo, uint64_t user_hi,
                   struct elf_image *out);
 
+/* The same rules for a file of SIZE bytes of which only the first HAVE are
+ * at FILE (Phase 7 step 7, the design's item 4: execstub reads a program's
+ * headers from its file server and maps the rest): the ELF header and
+ * every program header must lie in the bytes read, and nothing past them
+ * is read; a segment's and the TLS template's bytes need only lie in the
+ * file. HAVE > SIZE is refused. elf_validate is this with HAVE == SIZE. */
+kerr elf_validate_part(const uint8_t *file, size_t have, uint64_t size, uint64_t user_lo,
+                       uint64_t user_hi, struct elf_image *out);
+
 #endif /* JOIST_ELF_H */
