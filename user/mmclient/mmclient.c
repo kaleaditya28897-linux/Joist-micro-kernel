@@ -732,6 +732,64 @@ static uint64_t new_gone(void)
 
 #define BT_TAG 0x6275696c64ull
 
+/* MMC_HOLDER (work.h): a pending task holding another server's capability,
+ * as an exec's new task holds its process's ports until it is started. */
+static uint64_t holder(struct work *w)
+{
+    uint64_t id;
+    while (w->aux != 1) { /* the root gives the capability first */
+        (void)j_yield();
+    }
+    if (task_new(&id) != MM_OK) {
+        return 1;
+    }
+    if (j_cap_give(MMC_NEW_SLOT, MMC_HOLD_SLOT, MMC_HOLD_SLOT, J_R_SEND) != J_OK) {
+        return 2;
+    }
+    pause_for_root(w, 2); /* killed here */
+    return 3;
+}
+
+/* MMC_KILLLOOP (work.h). Nothing is asked of mm for a death: the next
+ * clone is the next message. */
+static uint64_t killloop(struct work *w)
+{
+    for (;;) {
+        uint64_t r = clone_only();
+        if (r == MM_E_NOMEM) {
+            (void)j_yield(); /* its tree's ceiling: a child's end not yet swept */
+            continue;
+        }
+        if (r != MM_OK) {
+            return 1;
+        }
+        struct kid *k = &kids[--nkids];
+        if (j_task_destroy(k->task) != J_OK || j_cap_delete(k->task) != J_OK) {
+            return 2;
+        }
+        MMC_W(w, MMC_RES) = MMC_W(w, MMC_RES) + 1u;
+    }
+}
+
+/* MMC_PROGRESS and, with no use of mm, MMC_SPINNER (work.h). */
+static uint64_t progress(struct work *w, int mm)
+{
+    for (;;) {
+        if (mm && req(MM_REQ_MAP_ANON, MMC_VA / J_PAGE, 1, MM_W) != MM_OK) {
+            return 1;
+        }
+        if (mm) {
+            page(0)[0] = 1;
+        }
+        if (mm && req(MM_REQ_UNMAP, MMC_VA / J_PAGE, 1, 0) != MM_OK) {
+            return 2;
+        }
+        for (volatile uint64_t i = 0; i < MMC_SPIN; i = i + 1u) {
+        }
+        MMC_W(w, MMC_RES) = MMC_W(w, MMC_RES) + 1u;
+    }
+}
+
 /* MMC_BUILD (work.h): 0, or the step that failed. */
 static uint64_t build_test(struct work *w)
 {
@@ -2079,6 +2137,16 @@ void _start(void)
         break;
     case MMC_BUILD:
         w->arg = build_test(w);
+        break;
+    case MMC_HOLDER:
+        w->arg = holder(w);
+        break;
+    case MMC_KILLLOOP:
+        w->arg = killloop(w);
+        break;
+    case MMC_PROGRESS:
+    case MMC_SPINNER:
+        w->arg = progress(w, w->role == MMC_PROGRESS);
         break;
     case MMC_CHILD:
         child(w);

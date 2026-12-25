@@ -5,6 +5,7 @@ Status: **accepted** (the owner, 2026-10-28); **amended** 2026-10-28 (how
 a passive `mm` collects no-senders, below; accepted by the owner) and
 2026-10-29 (`MM_SHARE` by both sides' consent, below; accepted by the
 owner). **Revised** 2026-10-30 by 0027, 0028 and 0029 (below).
+**Amended** 2026-12-25: `mm` collects when a task dies (below; accepted by the owner).
 Settles: `docs/phase4-plan.md`, choice 6 (`servers/mm`) and the order of
 work's item 6, as far as the interface and the structure go.
 Covers: §5.3 (time charged to whoever caused the work), §9.1 (`mm` in the
@@ -338,6 +339,60 @@ The text above is kept as it was decided. Where it differs, these govern:
   permissions are only in `mm`'s records. Those records live in state
   frames the restarter also holds, and are validated against the kernel
   on restart. Restarting `mm` is class C work, Phase 11 in §11.
+
+## Amendment (2026-12-25, accepted by the owner): `mm` collects when a task dies
+
+*The amendment of 2026-10-28* has `mm` collect dead tasks only at the
+start of a message it gets, and never wait on the no-senders notification;
+it rejected "a thread of `mm` with its own context waiting on the
+notification". Its reason: a dead task's pages are needed by nobody before
+`mm`'s next message. Since `exec` (Phase 7 step 7) that no longer holds. A
+task `mm` keeps pending, the new task of an `exec` not yet started, holds
+other servers' capabilities: the process's port, every descriptor. Those
+servers learn that it is gone only when `mm` destroys it, and a quiet `mm`
+never does. p7-trace (2026-12-24) caught it in the kernel's trace: a parent
+whose child was killed during its `exec` waited for its `wait` until an
+unrelated program faulted, about 1 s in every boot and 65 s in 25 to 45 %
+of boots on 2 CPUs; on one CPU too, shorter. No kernel fault was found.
+
+- **`mm` binds its own endpoint's no-senders** to its dead-name
+  notification (`MM_S_DEADN`), on one bit of its own (bit 63; one server
+  registration fewer, 63). The watcher of 0033's amendment of 2026-12-01,
+  which already waits on that notification, brings the bit to the main
+  thread as its `MM_REQ_DEATHS` message, and collection runs at the start
+  of that message as of every other. No new thread, request, kernel call
+  or protocol change; the fault path is unchanged. The root no longer
+  binds `mm`'s endpoint.
+- **Collection is paid by `mm`'s watcher, on its whole period.** A passive
+  `mm` runs on its caller's context, and here the caller is the watcher.
+  At a helper's budget (2 ms in 10) a chain of deaths ran it out and `mm`'s
+  main thread stood until the next period: boots a quarter longer,
+  emulated on 4 CPUs. The watcher's context gets its whole period (10 ms in
+  10), at the helpers' priority (`MM_FALLBACK_PRIO`, 200), in place of 0033's
+  "a context like a helper's". This charges a
+  task's death to `mm`, not to whoever made the task (§5.3). It is bounded:
+  each death is collected once, and the deaths come no faster than tasks
+  are made, which their makers pay for. The test below checks that the
+  bound holds.
+- **The rest of the 2026-10-28 amendment stands:** collection still comes
+  before everything a message does, so no request fails for a dead
+  task's memory, and a badge is used again only after `mm_task_gone`.
+- **Tested by:** a kernel selftest under `mmroot` with nothing running but
+  the parties. A task is killed while a pending task it made holds a
+  capability to an endpoint of the root's that has a no-senders binding.
+  The root waits on that binding, with a time limit, and sends `mm`
+  nothing. Before this amendment it reaches the limit; after it, the
+  notification comes at once. Also: the `exec` mode, 30 boots with no stall
+  over 10 s; a loop that forks and kills children as fast as it can, in one
+  tree, leaves a task of another tree at a lower priority making progress.
+  Mutations: the binding left out; the watcher's message not sent for bit
+  63; the watcher at a helper's budget (the boot-length check catches it).
+
+Rejected: glibc giving the new task the process's port only when it starts
+it (ends this test's wait, but the new task still holds every
+descriptor); a message to `mm` from the test or from procstub (hides the
+wait; a real parent's stays unbounded); the root relaying deaths (rejected
+on 2026-10-28 already).
 
 ## Priority check
 

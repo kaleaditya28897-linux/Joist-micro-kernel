@@ -332,6 +332,7 @@ void joist__region_ends(struct joist_kernel *k, uint32_t obj)
     r->dying = 1;
     r->tsweep = 0;
     k->regions_dying++;
+    JOIST_TR(JOIST_TR_REGION_DYING, JOIST_MAX_THREADS, rec, r->tables);
     uint32_t done = 0;
     (void)joist__regions_sweep(k, &done); /* as far as preemption allows */
 }

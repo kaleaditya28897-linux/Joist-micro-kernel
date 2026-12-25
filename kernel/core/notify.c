@@ -132,7 +132,9 @@ void joist__cap_removed(struct joist_kernel *k, const struct joist_cap *c)
     struct joist_object *e = &k->obj[obj];
     if (counted_send(c)) {
         struct joist_badge_acct *a = acct_find(k, obj, c->badge);
+        JOIST_TR(JOIST_TR_SEND_GONE, a != NULL ? a->send_caps - 1u : JOIST_MAX_THREADS, obj, c->badge);
         if (a != NULL && --a->send_caps == 0) {
+            JOIST_TR(JOIST_TR_NOSENDERS, !e->dead && e->ns_notif != 0, obj, c->badge);
             /* I4: the last sender with this badge is gone. Queue the badge for
              * the owner, using the account itself as the queue node, and
              * signal the binding's summary bit. A dead or unbound endpoint
@@ -204,9 +206,11 @@ void joist__notify_signal(struct joist_kernel *k, uint32_t obj, uint64_t bits)
          * exactly these bits and nothing is left behind (I2). */
         uint32_t w = joist__q_pop(k, obj);
         k->th[w].badge = bits;
+        JOIST_TR(JOIST_TR_NOTIFY, w, obj, bits);
         joist__wake(k, w, JOIST_OK);
         return;
     }
+    JOIST_TR(JOIST_TR_NOTIFY, JOIST_MAX_THREADS, obj, bits);
     n->word |= bits;
 }
 

@@ -56,6 +56,7 @@ void joist__space_destroy(struct joist_kernel *k, uint32_t s)
      * callers must wake, and with them gone nothing in the space can act. */
     joist__threads_destroy_owned(k, s);
     pending_push(k, s);
+    JOIST_TR(JOIST_TR_SPACE_DYING, JOIST_MAX_THREADS, s, k->npending);
 }
 
 /* Part 3: everything a fully swept space still owns goes to its parent. */
@@ -106,9 +107,22 @@ static void space_finish(struct joist_kernel *k, uint32_t s)
     st->dying = 0;
     st->sweep = 0;
     st->live = 0;
+    JOIST_TR(JOIST_TR_SPACE_GONE, JOIST_MAX_THREADS, s, k->npending);
 }
 
+#ifdef RUN_TRACE
+static int drain_pending(struct joist_kernel *k);
 int joist__drain_pending(struct joist_kernel *k)
+{
+    int more = drain_pending(k);
+    JOIST_TR(JOIST_TR_DRAIN, JOIST_MAX_THREADS, (uint64_t)more,
+             k->npending | (uint64_t)k->regions_dying << 16 | (uint64_t)k->frames_dying << 32);
+    return more;
+}
+static int drain_pending(struct joist_kernel *k)
+#else
+int joist__drain_pending(struct joist_kernel *k)
+#endif
 {
     uint32_t done = 0;
     while (k->npending != 0) {

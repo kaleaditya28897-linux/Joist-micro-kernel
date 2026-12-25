@@ -26,6 +26,9 @@ if [ "${1:-}" = "--one" ]; then
     cp -r "$MUT_HERE" "$w/model"
     rm -rf "$w/model/build"
     cp -r "$MUT_HERE/../kernel/core" "$MUT_HERE/../kernel/include" "$w/kernel/"
+    # (the kernel's preemption point, which the Makefile reads: p7-exec4)
+    mkdir -p "$w/kernel/arch/x86_64"
+    cp "$MUT_HERE/../kernel/arch/x86_64/run.c" "$w/kernel/arch/x86_64/"
     mkdir -p "$w/servers"
     cp -r "$MUT_HERE/../servers/mm" "$w/servers/" # mm's library (decision 0023)
     mkdir -p "$w/glibc/sysdeps"

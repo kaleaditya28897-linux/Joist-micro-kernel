@@ -230,7 +230,8 @@ static void cpu_sync(struct cpu *c);
 #ifndef RUN_TRACE_N
 #define RUN_TRACE_N (1u << 18)
 #endif
-enum { TR_ENTRY = 1, TR_EXIT, TR_IDLE, TR_WAKE, TR_IRQ, TR_TIMER };
+enum { TR_ENTRY = 1, TR_EXIT, TR_IDLE, TR_WAKE, TR_IRQ, TR_TIMER,
+       TR_POKE /* poke_others: a the CPUs interrupted, b those already on their way */ };
 struct tr_rec {
     uint64_t tsc;
     uint32_t kind_cpu; /* kind << 8 | cpu */
@@ -254,6 +255,36 @@ static void tr(uint32_t kind, uint32_t cpu, uint32_t t, uint64_t a, uint64_t b)
     tr_ring[i] = (struct tr_rec){tr_tsc(), kind << 8 | cpu, t, a, b};
 }
 #define TR(kind, cpu, t, a, b) tr((kind), (cpu), (t), (a), (b))
+/* The core's events (core/internal.h's JOIST_TR; hand-off p7-trace): the
+ * CPU and, in the thread's place where the event names none, the thread
+ * this CPU runs. Before the CPUs have their stacks: CPU 255. */
+void joist__trace(uint32_t kind, uint32_t t, uint64_t a, uint64_t b)
+{
+    tr(kind, __atomic_load_n(&smp_running, __ATOMIC_ACQUIRE) ? this_cpu()->id : 255u, t, a, b);
+}
+/* A stall (hand-off p7-trace): no line written by any program
+ * (debug_write) for RUN_TRACE_STALL_NS, seen by a CPU about to sleep. (Not
+ * "no kernel entry": in a stall of glibctest's exec mode the root still
+ * polls every 10 ms and a thread of the program every 1 ms.)
+ * RUN_TRACE_STALL 0: not looked for. 1: the state is printed (tr_snapshot),
+ * then the ring, and the run ends. 2: the state is printed and the run goes
+ * on; the ring is printed, and the run ends, after the next line a program
+ * writes (debug_write): what ended the stall is then in the ring too.
+ * 3: no detector; when a program writes "(still at" (glibctest's watchdog,
+ * after 60 s at one test) the state and the ring are printed after that
+ * line, and the run ends.
+ * RUN_TRACE_DUMP: at most that many of the ring's last records printed. */
+#ifndef RUN_TRACE_STALL
+#define RUN_TRACE_STALL 0
+#endif
+#ifndef RUN_TRACE_STALL_NS
+#define RUN_TRACE_STALL_NS 3000000000ull
+#endif
+#ifndef RUN_TRACE_DUMP
+#define RUN_TRACE_DUMP RUN_TRACE_N
+#endif
+static uint64_t tr_last_busy; /* the clock at the last debug_write */
+static uint32_t tr_snapped;
 #else
 #define TR(kind, cpu, t, a, b) ((void)0)
 #endif
@@ -818,10 +849,60 @@ static const struct vm_space *space_of(void *ctx, uint32_t s)
     return &vspace[s];
 }
 
+#ifdef RUN_TRACE
+/* RUN_TRACE_STALL 3 (hand-off p7-trace): a program's watchdog has written
+ * "(still at": seen here in what the programs write, a byte at a time. */
+static uint32_t tr_still_at, tr_still;
+/* The stall detector (RUN_TRACE_STALL 1 and 2) looks only once a program
+ * has written RUN_TRACE_ARM (a test's line: the stall looked for is in the
+ * test after it; some tests write nothing for longer than a stall is). */
+/* RUN_TRACE_TEST 2: the test after the two kills at the point of no return
+ * instead ("a kill sent at 20 other moments"), to its own line. */
+#if defined(RUN_TRACE_TEST) && RUN_TRACE_TEST == 2
+#define RUN_TRACE_ARM "the new task pending): delivered"
+#define RUN_TRACE_DISARM "never lost"
+#endif
+#ifndef RUN_TRACE_ARM
+#define RUN_TRACE_ARM "exec, before the point of no return"
+#endif
+/* RUN_TRACE_STALL 4: as 3, at the line that has RUN_TRACE_AT (a boot that
+ * did not stall, for comparison). */
+#ifndef RUN_TRACE_AT
+#define RUN_TRACE_AT "the new task still pending"
+#endif
+/* RUN_TRACE_DISARM, if defined: the line that ends the test looked at. */
+static uint32_t tr_arm_at, tr_armed;
+#ifdef RUN_TRACE_DISARM
+static uint32_t tr_disarm_at;
+#endif
+static int tr_match(const char *want, uint32_t *at, uint8_t ch)
+{
+    *at = ch == (uint8_t)want[*at] ? *at + 1u : ch == (uint8_t)want[0] ? 1u : 0u;
+    if (want[*at] == '\0') {
+        *at = 0;
+        return 1;
+    }
+    return 0;
+}
+static void tr_watch(uint8_t ch)
+{
+    tr_still |= (uint32_t)tr_match(RUN_TRACE_STALL == 4 ? RUN_TRACE_AT : "(still at", &tr_still_at, ch);
+    tr_armed |= (uint32_t)tr_match(RUN_TRACE_ARM, &tr_arm_at, ch);
+#ifdef RUN_TRACE_DISARM
+    if (tr_match(RUN_TRACE_DISARM, &tr_disarm_at, ch)) {
+        tr_armed = 0;
+    }
+#endif
+}
+#endif
+
 static void serial_sink(void *ctx, const uint8_t *buf, size_t n)
 {
     (void)ctx;
     for (size_t i = 0; i < n; i++) {
+#ifdef RUN_TRACE
+        tr_watch(buf[i]);
+#endif
         if (buf[i] == '\n') {
             serial_putc('\r');
         }
@@ -1366,6 +1447,7 @@ static void poke_others(const struct cpu *me)
     }
     K.resched = 0;
     uint32_t mask = joist_sched_pokes(&K, me->id, inflight, ncpus);
+    TR(TR_POKE, me->id, me->cur, mask, inflight);
     for (uint32_t i = 0; i < ncpus; i++) {
         struct cpu *o = &cpus[i];
         if ((mask >> i & 1u) != 0) {
@@ -1374,6 +1456,11 @@ static void poke_others(const struct cpu *me)
         }
     }
 }
+
+#ifdef RUN_TRACE
+static void tr_dump(void);
+static void tr_snapshot(const struct cpu *c);
+#endif
 
 /* Nothing for this CPU to run: sleep until the next event the core names
  * (a deadline, a new period) or another CPU's interrupt, with the lock
@@ -1415,9 +1502,24 @@ static uint32_t idle(struct cpu *c)
             timer_set(c, next);
         }
         c->armed_for = 0;
+#ifdef RUN_TRACE
+        if ((RUN_TRACE_STALL == 1 || RUN_TRACE_STALL == 2) && tr_armed && !tr_snapped && K.now > tr_last_busy &&
+            K.now - tr_last_busy > RUN_TRACE_STALL_NS) {
+            tr_snapped = 1;
+            tr_snapshot(c);
+            if (RUN_TRACE_STALL == 1) {
+                tr_dump();
+                kernel_finish(5);
+            }
+        }
+#endif
         LS_KIND(c, LS_IDLE);
         unlock();
-        TR(TR_IDLE, c->id, JOIST_MAX_THREADS, 0, next == JOIST_FOREVER ? UINT64_MAX : next - K.now);
+        /* (a: what is left to destroy, as JOIST_TR_DRAIN's b; read without
+         * the lock, for the trace only) */
+        TR(TR_IDLE, c->id, JOIST_MAX_THREADS,
+           K.npending | (uint64_t)K.regions_dying << 16 | (uint64_t)K.frames_dying << 32,
+           next == JOIST_FOREVER ? UINT64_MAX : next - K.now);
         __asm__ volatile("sti; hlt; cli" : : : "memory");
         TR(TR_WAKE, c->id, JOIST_MAX_THREADS, 0, 0);
         lock(c);
@@ -1486,6 +1588,9 @@ static void tr_dump(void)
 {
     uint64_t n = tr_n;
     uint64_t from = n > RUN_TRACE_N ? n - RUN_TRACE_N : 0;
+    if (n - from > RUN_TRACE_DUMP) {
+        from = n - RUN_TRACE_DUMP;
+    }
     kputs("joist: trace begins (");
     kputu(n - from);
     kputs(" records of ");
@@ -1525,6 +1630,178 @@ static void tr_dump(void)
         kputs("\n");
     }
     kputs("joist: trace ends\n");
+}
+
+static void tr_field(const char *name, uint64_t v)
+{
+    kputs(name);
+    kputu(v);
+}
+
+/* The state at a stall (hand-off p7-trace), under the lock: "TS" lines.
+ * The clock and what is left to destroy; each CPU; each thread with what it
+ * waits on, what it runs on and where the scheduler has it; each dying
+ * space and region; and each no-senders account of an endpoint bound to a
+ * notification, with every capability it counts (the task's space and the
+ * slot): who holds a port's last senders. */
+/* A word of a space's memory, by its tables (the state printer only: a
+ * waiting thread's stack, for the return addresses on it). 0 if unmapped. */
+static int tr_user_word(uint32_t space, uint64_t va, uint64_t *out)
+{
+    uint64_t e = vspace[space].root;
+    for (int level = 3; level >= 0; level--) {
+        const uint64_t *tab = to_ptr(NULL, e & 0x000ffffffffff000ull);
+        e = tab[(va >> (12 + 9 * level)) & 511u];
+        if ((e & 1u) == 0) {
+            return 0;
+        }
+        if (level > 0 && (e & 0x80u) != 0) { /* a large page */
+            uint64_t mask = (1ull << (12 + 9 * level)) - 1u;
+            *out = *(const uint64_t *)to_ptr(NULL, (e & 0x000ffffffffff000ull & ~mask) + (va & mask & ~7ull));
+            return 1;
+        }
+    }
+    *out = *(const uint64_t *)to_ptr(NULL, (e & 0x000ffffffffff000ull) + (va & 0xff8u));
+    return 1;
+}
+#ifndef RUN_TRACE_STACK_WORDS
+#define RUN_TRACE_STACK_WORDS 96u
+#endif
+
+static void tr_snapshot(const struct cpu *me)
+{
+    kputs("joist: stall: state begins (seen by CPU ");
+    kputu(me->id);
+    tr_field("; now ", K.now);
+    tr_field(", last line written at ", tr_last_busy);
+    tr_field(", tsc ", tr_tsc());
+    tr_field("; resched ", K.resched);
+    tr_field(", spaces dying ", K.npending);
+    tr_field(", regions dying ", K.regions_dying);
+    tr_field(", frames dying ", K.frames_dying);
+    tr_field(", queues held ", K.rq_hold);
+    tr_field(", noted ", K.rq_npend);
+    kputs(")\n");
+    for (uint32_t i = 0; i < ncpus; i++) {
+        tr_field("TS cpu ", i);
+        tr_field(" cur ", cpus[i].cur);
+        tr_field(" core's ", K.on_cpu[i]);
+        tr_field(" poked ", cpus[i].poked);
+        tr_field(" in_kernel ", cpus[i].in_kernel);
+        tr_field(" armed_for ", cpus[i].armed_for);
+        tr_field(" timer_due ", cpus[i].timer_due);
+        tr_field(" space ", cpus[i].cur_space);
+        kputs("\n");
+    }
+    for (uint32_t t = 0; t < JOIST_MAX_THREADS; t++) {
+        const struct joist_thread_rec *r = &K.th[t];
+        if (r->state == JOIST_T_FREE) {
+            continue;
+        }
+        tr_field("TS thread ", t);
+        tr_field(" space ", r->cs);
+        tr_field(" state ", r->state);
+        tr_field(" stopped ", r->stopped);
+        tr_field(" ep ", r->ep);
+        tr_field(" deadline ", r->deadline == JOIST_FOREVER ? 0 : r->deadline);
+        tr_field(" reply_to ", r->reply_to);
+        tr_field(" faulting ", r->faulting);
+        tr_field(" sc ", r->sc);
+        tr_field(" run_sc ", r->run_sc);
+        tr_field(" from ", r->sc_from);
+        tr_field(" to ", r->sc_to);
+        tr_field(" fb ", r->fb_sc);
+        if (r->run_sc != 0) {
+            const struct joist_object *sc = &K.obj[r->run_sc - 1u];
+            tr_field(" prio ", sc->prio);
+            tr_field(" left ", sc->remaining);
+            tr_field(" refill ", sc->refill_at);
+        }
+        tr_field(" cpu ", r->cpu);
+        tr_field(" home ", r->home);
+        tr_field(" rq ", r->rq_on);
+        tr_field(" dirty ", r->rq_dirty);
+        tr_field(" seq ", r->ready_seq);
+        kputs(" pc ");
+        tr_hex(r->regs.pc);
+        kputs(" sp ");
+        tr_hex(r->regs.sp);
+        kputs(" bp ");
+        tr_hex(r->regs.r[ABI_RBP]);
+        kputs("\n");
+        /* A waiting thread of a program (not the root's, not mm's): the
+         * words on its stack that may be return addresses are read from
+         * the log with the program's symbols. */
+        if (r->cs > 1u && r->state != JOIST_T_RUNNING && vspace[r->cs].root != 0) {
+            tr_field("TS stack ", t);
+            kputs(":");
+            for (uint32_t w = 0; w < RUN_TRACE_STACK_WORDS; w++) {
+                uint64_t v;
+                if (!tr_user_word(r->cs, (r->regs.sp & ~7ull) + 8u * w, &v)) {
+                    break;
+                }
+                kputs(" ");
+                tr_hex(v);
+            }
+            kputs("\n");
+        }
+    }
+    for (uint32_t s = 0; s < JOIST_MAX_CSPACES; s++) {
+        const struct joist_cspace_state *st = &K.cs[s];
+        if (!st->live) {
+            continue;
+        }
+        tr_field("TS space ", s);
+        tr_field(" parent ", st->parent);
+        tr_field(" dying ", st->dying);
+        tr_field(" sweep ", st->sweep);
+        tr_field(" task_obj ", st->task_obj);
+        kputs("\n");
+    }
+    for (uint32_t i = 0; i < JOIST_MAX_REGIONS; i++) {
+        const struct joist_region *r = &K.reg[i];
+        if (r->live && r->dying) {
+            tr_field("TS region ", i);
+            tr_field(" space ", r->space);
+            tr_field(" obj ", r->obj);
+            tr_field(" tables ", r->tables);
+            tr_field(" swept ", r->tsweep);
+            kputs("\n");
+        }
+    }
+    for (uint32_t j = 0; j < JOIST_MAX_BADGE_ACCTS; j++) {
+        const struct joist_badge_acct *a = &K.acct[j];
+        if (a->obj == 0 || K.obj[a->obj - 1u].ns_notif == 0) {
+            continue;
+        }
+        tr_field("TS account ", j);
+        tr_field(" endpoint ", a->obj - 1u);
+        tr_field(" badge ", a->badge);
+        tr_field(" senders ", a->send_caps);
+        tr_field(" fired ", a->fired);
+        tr_field(" notification ", K.obj[a->obj - 1u].ns_notif - 1u);
+        kputs(" held by");
+        for (uint32_t s = 0; s < JOIST_MAX_CSPACES && !a->fired; s++) {
+            if (!K.cs[s].live) {
+                continue;
+            }
+            for (uint32_t i = 0; i < JOIST_CSPACE_SLOTS; i++) {
+                const struct joist_cap *leaf = joist__leaf_slots_c(&K, s, i / JOIST_CNODE_LEAF);
+                if (leaf == NULL) {
+                    i += JOIST_CNODE_LEAF - 1u;
+                    continue;
+                }
+                const struct joist_cap *cap = &leaf[i % JOIST_CNODE_LEAF];
+                if (cap->obj == a->obj && cap->type == JOIST_OBJ_ENDPOINT && cap->badge == a->badge &&
+                    (cap->rights & JOIST_R_SEND) != 0) {
+                    tr_field(" ", s);
+                    tr_field(":", i);
+                }
+            }
+        }
+        kputs("\n");
+    }
+    kputs("joist: stall: state ends\n");
 }
 #endif
 
@@ -1801,6 +2078,12 @@ void run_user_trap(struct trap_frame *tf)
     } else if (v == APIC_IPI_RESCHED || v == APIC_IPI_SYNC) {
         apic_eoi(); /* being here is the whole of it */
     }
+#ifdef RUN_TRACE
+    /* (the stall detector: the last line written) */
+    if (v == SYSCALL_VECTOR && tf->rax == ABI_DEBUG_WRITE) {
+        tr_last_busy = K.now;
+    }
+#endif
     if (t < JOIST_MAX_THREADS && K.th[t].state != JOIST_T_FREE) {
         save(t, tf);
         env.exact[t] = v != SYSCALL_VECTOR; /* an interrupt or a fault: every register counts */
@@ -1822,10 +2105,30 @@ void run_user_trap(struct trap_frame *tf)
              * choice (joist_sched_hold): a thread handed this CPU below
              * never goes on a queue and off it again. */
             joist_sched_hold(&K);
+#ifdef RUN_TRACE
+            int tr_wrote = K.th[t].regs.r[ABI_RAX] == ABI_DEBUG_WRITE;
+#endif
             int outcome = LS_TIME(c, LS_SYS, abi_syscall(&env, t));
+#ifdef RUN_TRACE
+            if ((RUN_TRACE_STALL == 3 || RUN_TRACE_STALL == 4) && tr_still) {
+                kputs("\n");
+                tr_snapshot(c);
+                tr_dump();
+                kernel_finish(5);
+            }
+            if (RUN_TRACE_STALL == 2 && tr_snapped && tr_wrote) {
+                kputs("\njoist: stall: a line written after it; the ring follows\n");
+                tr_dump();
+                kernel_finish(5);
+            }
+#endif
             if (env.finished) {
 #ifdef RUN_TRACE
-                tr_dump();
+                /* (looking for a stall: the ring only if one was seen; its
+                 * printing takes minutes under KVM in KVM) */
+                if (RUN_TRACE_STALL == 0 || tr_snapped) { /* (3 ends above) */
+                    tr_dump();
+                }
 #endif
                 kputs("joist: root task exited with code ");
                 kputu(env.exit_code);

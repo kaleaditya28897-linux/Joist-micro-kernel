@@ -2425,7 +2425,8 @@ JT_TEST(mm_file_clone_shares_the_cache_and_copies_on_write)
 }
 
 /* A forked child that has ended, its end not yet heard of by mm (its slots
- * not swept: mm collects a badge later, at its next message), while the
+ * not swept: mm collects a badge later, at a message: its watcher's for
+ * the death, or one that comes before it), while the
  * file is truncated under it and its parent: the pages past the new end
  * leave the cache all the same. The kernel refuses to unmap anything from
  * the child, whose space is gone; until Phase 7 step 6 mm then kept the

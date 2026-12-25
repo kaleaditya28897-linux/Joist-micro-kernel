@@ -45,6 +45,14 @@ CNODE    := -DJOIST_CNODE_ROOT=2u -DJOIST_CNODE_LEAF=64u -DJOIST_MAX_LEAVES=8u
 MM       := ../servers/mm
 CPPFLAGS := -I../kernel/include -I$(CORE) -I$(MM) -I../glibc/sysdeps/joist $(CNODE) -DJN_LEAF=64u -DJN_LEAVES=2u -D_POSIX_C_SOURCE=200809L \
             -DMM_TABLE_GROWS=4u
+# The kernel's preemption point (run.c's RUN_PREEMPT_SLOTS: the budget of
+# every piece of destruction it does by itself), for the tests that hold
+# the core's bounds against it (test_region.c: a region's sweep).
+KPREEMPT := $(shell sed -n 's/^\#define RUN_PREEMPT_SLOTS \([0-9][0-9]*\)u$$/\1/p' ../kernel/arch/x86_64/run.c)
+ifeq ($(KPREEMPT),)
+$(error RUN_PREEMPT_SLOTS not found in ../kernel/arch/x86_64/run.c)
+endif
+CPPFLAGS += -DKERNEL_PREEMPT_SLOTS=$(KPREEMPT)u
 OPT      ?= -O1 -g -fno-omit-frame-pointer
 
 # glibc's port names on Joist (Phase 5 step 7) are tested against the model

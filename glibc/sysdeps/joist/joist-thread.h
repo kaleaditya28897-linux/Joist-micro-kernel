@@ -147,7 +147,43 @@ struct joist_thread
      for which a signal state is made by name, by this thread alone
      (hurdsig.c's thread_ending).  */
   uint32_t sig_making;
+  /* 1 while this thread makes one of glibc's own threads (the signal
+     thread, the fault thread, the itimer thread: around its
+     pthread_create): the new thread's signal state is made not a receiver
+     of the process's signals (pt-sigstate-init.c), so that mark never
+     changes on a state already on the list.  */
+  uint32_t sig_own_thread;
 };
+
+/* A thread's signal state, made (if it has none) a receiver of the
+   process's signals or not: marked before it is on the list
+   (hurdsig.c).  */
+struct hurd_sigstate;
+extern struct hurd_sigstate *__joist_thread_sigstate_new (unsigned int thread,
+							  int rcv);
+
+/* The tests' build (tools/phase7/mutants.sh turns it on; off in every
+   other build): each of glibc's own threads that is made late (the fault
+   thread, the itimer thread) meets the signal thread at its start.  It
+   waits, its signal state's lock not held, for the signal thread to be
+   about to look at every state (post_all_pending_signals; 20 ms at most),
+   takes its state's lock while the signal thread stands there, lets it
+   go on and keeps the lock for 2 ms more: the signal thread is then
+   inside _hurd_sigstate_lock of that very state, the mark read, waiting
+   for the state's lock.  A mark changed under that lock before it is
+   released leaves the global state's lock held for ever, every time (as
+   it did by chance once in 25 to 100 boots: p7-trace, 2026-12-24); with
+   the mark never changed on a listed state nothing happens.  A pause in
+   the starting thread alone does not do it: with the lock held it keeps
+   the signal thread in post_signal's search for a receiver, which takes
+   the state's own lock, until the mark has changed.  */
+/* #define JOIST_SIG_TEST_PAUSE 1 */
+#ifdef JOIST_SIG_TEST_PAUSE
+/* The starting thread: SS's lock taken as said above.  */
+extern void __joist_sig_test_lock (struct hurd_sigstate *ss);
+/* ... and after it has released it.  */
+extern void __joist_sig_test_unlocked (void);
+#endif
 
 /* The mark found: what the Hurd's _hurd_critical_section_unlock does when
    signals are pending (joist-sync.c).  T the calling thread's record.  */

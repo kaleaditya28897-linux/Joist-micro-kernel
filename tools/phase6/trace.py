@@ -13,6 +13,11 @@ usage: trace.py LOG                 summary: threads, where time went,
        trace.py LOG faults T        thread T's page faults: how long each
                                      took to resume, and its timer writes
        trace.py LOG window FROM TO  the records FROM..TO, decoded
+
+The records Phase 7 step 7 added (POKE, and the core's events: wake-ups,
+notifications, no-senders, spaces and regions dying, the drain) and the
+"TS" state lines are read by trace-events.py and trace-stacks.py, beside
+this file; this one skips them.
 """
 import collections
 import sys
@@ -43,9 +48,11 @@ def load(path):
         p = line.split()
         if len(p) == 7 and p[0] == 'TR':
             try:
-                recs.append(tuple(int(x, 16) for x in p[1:]))
+                r = tuple(int(x, 16) for x in p[1:])
             except ValueError:
-                pass
+                continue
+            if r[1] <= TIMER:  # (the later kinds: trace-events.py)
+                recs.append(r)
         elif len(p) >= 10 and p[0] == 'TT':
             threads[int(p[1])] = ' '.join(p[2:])
     return recs, threads

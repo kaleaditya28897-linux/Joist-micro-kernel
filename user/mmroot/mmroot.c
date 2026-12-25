@@ -7,8 +7,8 @@
  * the context taken away, so that from there on mm runs only on its
  * callers' time. Then, per client: a task loaded from module 1, handed to
  * mm (MM_REQ_ADOPT), run in one of mmclient's roles, and destroyed; after
- * each, mm must have forgotten it (no-senders, collected at its next
- * message), have every page back, and find its records sound, and the
+ * each, mm must have forgotten it (no-senders, collected at the latest at
+ * its next message), have every page back, and find its records sound, and the
  * kernel must have as many spaces and threads as before.
  *
  * Part D2: clients that clone (MM_REQ_CLONE) and share (MM_REQ_SHARE, with
@@ -22,7 +22,13 @@
  * With a third module, pagerd, and mmclient built with MMC_FILES (the
  * selftest mmroot-files; Phase 7 step 6), it runs the fork of file mappings
  * and a child built from files alone: MMC_FFORK and MMC_FBUILD over a
- * synthetic pager's files. */
+ * synthetic pager's files.
+ *
+ * Built with MMROOT_GONE (the selftest mmroot-gone; 0023's amendment of
+ * 2026-12-25) it runs test_gone alone, with nothing else in the machine:
+ * mm collects a task when it dies, not at its next message. Built with
+ * MMROOT_KILLLOOP (mmroot-killloop), test_killloop alone: what that costs
+ * falls on mm's watcher, within a bound. */
 #define TEST_NAME "mm"
 #include "../lib/testroot.h"
 #include "../lib/mmhost.h"
@@ -114,6 +120,9 @@ static const struct {
 } ff_caps[3] = {{FW_CAP_SLOT, (1u + 1u) | MM_PAGER_W}, {FW_CAP_SLOT + 1u, 0u + 1u}, {FF_BIG_SLOT, 2u + 1u}};
 #endif
 
+/* The next client's context: its priority and budget (in a period of 10 ms). */
+static uint64_t next_prio = 100u, next_budget = 10 * J_MS;
+
 static struct worker client_tree(uint64_t role, int unlimited)
 {
     struct worker k;
@@ -160,7 +169,9 @@ static struct worker client_tree(uint64_t role, int unlimited)
     next_pager_ep = 0;
 #endif
     must(j_thread_spawn(k.task, k.thread, entry, CHILD_LO), "thread_spawn (client)");
-    worker_run(&k, 100, 10 * J_MS, 10 * J_MS);
+    worker_run(&k, next_prio, next_budget, 10 * J_MS);
+    next_prio = 100u;
+    next_budget = 10 * J_MS;
     return k;
 }
 
@@ -907,6 +918,165 @@ static void test_fork_files(void)
 }
 #endif
 
+/* 0023's amendment of 2026-12-25: mm collects a task when it dies. A
+ * client makes an empty child (pending: MM_REQ_TASK_NEW, as an exec's new
+ * task is until it is started) and gives it its capability to an endpoint
+ * of the root's that has a no-senders binding; the client is killed. The
+ * pending child, which only mm can destroy, now holds the badge's last
+ * sender, as an exec's new task holds its process's port and descriptors.
+ * The root sends mm nothing and waits on the binding: it must come, and
+ * well within GONE_LIMIT. (When mm collected only at its next message it
+ * never came: nothing here sends one.) */
+#define GONE_LIMIT (2000u * J_MS)
+#define GONE_BADGE 0x90eull
+static void test_gone(void)
+{
+    uint64_t ep = slot_new();
+    uint64_t n = slot_new();
+    uint64_t nb = slot_new();
+    uint64_t c = slot_new();
+    must(j_obj_create(J_ENDPOINT, ep), "obj_create (gone: an endpoint)");
+    must(j_obj_create(J_NOTIFICATION, n), "obj_create (gone: its no-senders)");
+    must(j_cap_mint(n, nb, J_R_SEND, 1), "cap_mint (gone: no-senders)");
+    must(j_bind_nosenders(ep, nb), "bind_nosenders (gone)");
+    for (unsigned round = 0; round < 3u; round++) {
+        struct worker k = client(MMC_HOLDER);
+        must(j_cap_mint(ep, c, J_R_SEND | J_R_GRANT, GONE_BADGE + round), "cap_mint (gone: the client's)");
+        must(j_cap_give(k.task, c, MMC_HOLD_SLOT, J_R_SEND | J_R_GRANT), "cap_give (gone: the client's)");
+        must(j_cap_delete(c), "cap_delete (gone: the client's)");
+        go_on(&k, 0); /* (it waits for the capability: aux 1) */
+        /* The client and its pending child are mm's; from here to the
+         * notification the root asks mm nothing. */
+        for (unsigned i = 0; i < WAIT_ROUNDS && k.w->aux != 2; i++) {
+            sleep_ns(SHORT_NS);
+        }
+        check(k.w->aux == 2 && k.w->arg == 0, "the holder client failed");
+        uint64_t bits = 0;
+        check(j_wait(n, 0, &bits) == J_E_TIMEOUT, "the badge's senders went while both tasks live");
+        uint64_t t0, t1, cpus;
+        must(j_clock(&t0, &cpus), "clock");
+        must(j_task_destroy(k.task), "task_destroy (gone: the client)");
+        uint64_t e = j_wait(n, GONE_LIMIT, &bits);
+        must(j_clock(&t1, &cpus), "clock");
+        if (e != J_OK) {
+            j_puts("mm: gone: wait gave ");
+            j_putu(e);
+            j_puts(" after ");
+            j_putu((t1 - t0) / 1000u);
+            j_puts(" us\n");
+        }
+        check(e == J_OK && bits == 1, "a pending task outlived its maker: mm didn't collect at the death");
+        uint64_t b = 0;
+        check(j_nosenders_next(ep, &b) == J_OK && b == GONE_BADGE + round, "the no-senders badge is wrong");
+        j_puts("mm: gone: a pending task destroyed ");
+        j_putu((t1 - t0) / 1000u);
+        j_puts(" us after its maker's death\n");
+        finish_all();
+    }
+    j_puts("mm: a pending task goes with its maker at once ok\n");
+}
+
+#ifdef MMROOT_KILLLOOP
+/* 0023's amendment of 2026-12-25, its bound: collection is paid by mm's
+ * watcher, on its whole period at priority 200, not by whoever made the
+ * task. A tree that clones and kills as fast as it can must leave tasks of
+ * other trees, at a lower priority, making progress: deaths come no faster
+ * than tasks are made, which the maker pays for. Two other tasks at
+ * priority 50, each its own tree: one that only computes (MMC_SPINNER) and
+ * one that also asks mm and faults (MMC_PROGRESS). They are measured with
+ * no loop, then beside the loop at priority 100 with 2 ms in every 10 (on
+ * any number of CPUs), then, where each of the three can have a CPU (4),
+ * beside the loop with its whole period. The bounds are from the measured
+ * ratios (docs/phase7-plan.md, step 7's Progress, 2026-12-25). */
+#define KL_MS 400u
+/* Percent of its progress with no loop that each task must keep: about
+ * half the lowest of 30 boots each way (2026-12-25; 1, 2 and 4 CPUs, KVM
+ * and emulated). Measured: computing 72 to 114 percent whatever the loop's
+ * budget; asking mm 20 to 69 beside the loop at 2 ms in 10 (before the
+ * amendment 0 to 55: the loop's budget ran out inside mm's collection, and
+ * mm stood until its next period); beside the loop with its whole period,
+ * 4 CPUs, 18 to 20 emulated and 4 to 5 under KVM (before: 20 to 22 and 7).
+ * That last one is not collection's cost but mm's one thread, which a
+ * caller at priority 100 that never pauses keeps from one at 50: the
+ * bound there says only that it is not starved. */
+#define KL_BUDGET_SPIN 50u
+#define KL_BUDGET_MM 10u
+#define KL_WHOLE_SPIN 50u
+#define KL_WHOLE_MM 2u
+struct kl {
+    uint64_t spin, mm, kills;
+};
+
+static struct kl kl_measure(struct worker *sp, struct worker *pr, struct worker *loop)
+{
+    struct kl a = {MMC_W(sp->w, MMC_RES), MMC_W(pr->w, MMC_RES), loop != 0 ? MMC_W(loop->w, MMC_RES) : 0};
+    sleep_ns(KL_MS * J_MS);
+    struct kl b = {MMC_W(sp->w, MMC_RES), MMC_W(pr->w, MMC_RES), loop != 0 ? MMC_W(loop->w, MMC_RES) : 0};
+    return (struct kl){b.spin - a.spin, b.mm - a.mm, b.kills - a.kills};
+}
+
+static void kl_say(const char *what, const char *who, uint64_t alone, uint64_t beside, uint64_t kills)
+{
+    j_puts("mm: kill loop: ");
+    j_puts(what);
+    j_puts(": ");
+    j_puts(who);
+    j_puts(" ");
+    j_putu(beside);
+    j_puts(" rounds beside ");
+    j_putu(kills);
+    j_puts(" kills, ");
+    j_putu(alone);
+    j_puts(" without: ");
+    j_putu(alone != 0 ? beside * 100u / alone : 0);
+    j_puts(" percent\n");
+}
+
+/* One loop with this budget beside the two: each must keep `spin_pc` and
+ * `mm_pc` percent of what it did without. */
+static void kl_beside(const char *what, uint64_t budget, struct worker *sp, struct worker *pr, struct kl alone,
+                      uint64_t spin_pc, uint64_t mm_pc)
+{
+    next_budget = budget;
+    struct worker l = client(MMC_KILLLOOP);
+    sleep_ns(50u * J_MS);
+    struct kl b = kl_measure(sp, pr, &l);
+    kl_say(what, "computing", alone.spin, b.spin, b.kills);
+    kl_say(what, "asking mm", alone.mm, b.mm, b.kills);
+    check(l.w->count == 1 && l.w->arg == 0 && sp->w->count == 1 && sp->w->arg == 0 && pr->w->count == 1 &&
+              pr->w->arg == 0,
+          "the loop or another task ended");
+    check(b.kills > 10u, "the loop killed nothing");
+    check(b.spin * 100u >= alone.spin * spin_pc, "a tree's kill loop took the time of another tree's task");
+    check(b.mm * 100u >= alone.mm * mm_pc, "a tree's kill loop kept another tree's task from mm");
+    must(j_task_destroy(l.task), "task_destroy (the loop)");
+    sweep();
+    expect_mm_soon(2, ANY_FREE, "the loop's tasks are left", 200, SHORT_NS);
+}
+
+static void test_killloop(void)
+{
+    uint64_t ns, cpus;
+    must(j_clock(&ns, &cpus), "clock");
+    next_prio = 50u;
+    struct worker sp = client(MMC_SPINNER);
+    next_prio = 50u;
+    struct worker pr = client(MMC_PROGRESS);
+    sleep_ns(50u * J_MS);
+    struct kl alone = kl_measure(&sp, &pr, 0);
+    check(alone.spin > 100u && alone.mm > 100u && sp.w->arg == 0 && pr.w->arg == 0,
+          "the tasks with no loop made no progress");
+    kl_beside("2 ms in 10", 2 * J_MS, &sp, &pr, alone, KL_BUDGET_SPIN, KL_BUDGET_MM);
+    if (cpus >= 4) {
+        kl_beside("whole period", 10 * J_MS, &sp, &pr, alone, KL_WHOLE_SPIN, KL_WHOLE_MM);
+    }
+    must(j_task_destroy(sp.task), "task_destroy (the computing task)");
+    must(j_task_destroy(pr.task), "task_destroy (the task asking mm)");
+    finish_all();
+    j_puts("mm: kill loop ok\n");
+}
+#endif /* MMROOT_KILLLOOP */
+
 void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t nmods,
             uint64_t first_free)
 {
@@ -919,6 +1089,16 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     start_mm();
     must(j_debug_counters(&base), "debug_counters");
     expect_status(0, "a fresh mm isn't empty");
+#ifdef MMROOT_GONE
+    test_gone();
+    j_puts("mm: all ok\n");
+    j_exit(0);
+#endif
+#ifdef MMROOT_KILLLOOP
+    test_killloop();
+    j_puts("mm: all ok\n");
+    j_exit(0);
+#endif
 #ifdef MMC_FILES
     if (nmods < 3) {
         die("needs three modules: mm, mmclient, pagerd");
@@ -947,6 +1127,7 @@ void _start(uint64_t pool_first, uint64_t pool_n, uint64_t mod_first, uint64_t n
     test_region();
     test_build();
     test_trees();
+    test_gone();
     /* Again, so that badges and table runs are used a second time. */
     test_basic();
     j_puts("mm: all ok\n");

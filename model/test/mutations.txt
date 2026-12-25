@@ -338,6 +338,8 @@ region-map-outside @@ ../kernel/core/region.c @@ return va >= r->lo && n <= span
 region-extent-window-ignored @@ ../kernel/core/region.c @@ page >= r->ext[ext].npages || @@ 0 ||
 region-ceiling-ignored @@ ../kernel/core/region.c @@ if (joist__bad_perms(perms) || (perms & ~(unsigned)r->ceil) != 0 || @@ if (joist__bad_perms(perms) ||
 region-extent-write-ignored @@ ../kernel/core/region.c @@ ((perms & JOIST_MAP_W) && !r->ext[ext].ceil_w)) { @@ 0) {
+# p7-exec4 (p7-trace's question 5): the bound that lets joist_destruction_pending leave regions_dying unread: a region's end sweeps from a count of its own, so a region of JOIST_REGION_TABLES tables is swept whole within the kernel's preemption point.
+region-end-count-not-its-own @@ ../kernel/core/region.c @@ (void)joist__regions_sweep(k, &done); /* as far as preemption allows */ @@ done = 1; (void)joist__regions_sweep(k, &done);
 region-plain-map-allowed @@ ../kernel/core/map.c @@ if (f->lent != 0 || f->dying || joist__region_meets(k, space, va, npages)) { @@ if (f->lent != 0 || f->dying) {
 region-plain-unmap-allowed @@ ../kernel/core/map.c @@         return JOIST_E_STATE; /* inside a region only region calls unmap (0030) */ @@         (void)0;
 region-plain-protect-allowed @@ ../kernel/core/map.c @@         return JOIST_E_STATE; /* inside a region only region calls protect (0030) */ @@         (void)0;

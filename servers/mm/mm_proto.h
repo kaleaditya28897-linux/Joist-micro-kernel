@@ -185,18 +185,27 @@ enum {
  * WRITE). With nothing to do its reply waits (reply_save) until there is. */
 #define MM_REQ_HELPER (MM_REQ_BASE + 0x300u)
 #define MM_HELPER_BADGE(h) (0x7ffe0000ull + (h))
-/* mm's watcher (2026-12-01): a thread of mm's own on a context like a
- * helper's, waiting on the dead-name notification (MM_S_DEADN); when it
+/* mm's watcher (2026-12-01): a thread of mm's own with its own context,
+ * waiting on the dead-name notification (MM_S_DEADN); when it
  * fires, it calls mm's endpoint with its badge, r[0] MM_REQ_DEATHS and
  * r[1] the notification's bits (a bit a server), and waits again. So a
  * server's death reaches mm's records at once, however quiet mm is: the
- * main thread can read the notification only while it holds no reply. */
+ * main thread can read the notification only while it holds no reply.
+ * Since 0023's amendment of 2026-12-25 the notification's last bit (63) is
+ * the no-senders binding of mm's own endpoint, made by mm: a task of mm's
+ * gone. The message it brings is what collects the task, and mm's main
+ * thread does that on the watcher's context: the whole period
+ * (MM_WATCHER_BUDGET) at the helpers' priority, not a helper's 2 ms in 10,
+ * which a chain of deaths ran out, mm standing still until the next
+ * period with every client waiting. */
 #define MM_REQ_DEATHS (MM_REQ_BASE + 0x301u)
 #define MM_WATCHER_BADGE (0x7ffe0000ull + 0x80u)
 #define MM_IS_HELPER_BADGE(b) ((b) >= 0x7ffe0000ull && (b) < 0x7ffe0000ull + 0x100u)
 #define MM_FALLBACK_PRIO 200u /* mm's fallback context's priority (0025), and its helpers' */
 #define MM_HELPER_BUDGET 2000000ull  /* ns: 2 ms in 10 (the owner, 2026-11-24) */
 #define MM_HELPER_PERIOD 10000000ull
+#define MM_WATCHER_PERIOD MM_HELPER_PERIOD
+#define MM_WATCHER_BUDGET MM_WATCHER_PERIOD /* 10 ms in 10 (0023's amendment of 2026-12-25) */
 
 /* mm's requests to a pager (0033), made by a helper on the file's pager
  * capability: r[0] the request, r[1] the file page, r[2] (PG_WRITE) the
@@ -239,7 +248,7 @@ enum {
     MM_S_TABLES = 3,  /* a frame of pages to lend its tasks for their page tables */
     MM_S_TMP = 4,     /* mm's own: a badged capability on its way to a task */
     MM_S_RX = 5,      /* where a message's capability lands (MAP_FILE's pager capability) */
-    MM_S_DEADN = 6,   /* a notification: dead-name notices of the pagers (0033), a bit a server */
+    MM_S_DEADN = 6,   /* a notification: dead-name notices of the pagers (0033), a bit a server; bit 63 a task gone */
     MM_S_NTMP = 7,    /* a badged capability to it, on its way to a registration */
     MM_S_BUILD = 8,   /* a builder on its way out in a reply, deleted at the next message */
     MM_S_FREE = 16,   /* mm's own from here (the table runs it lends) ... */

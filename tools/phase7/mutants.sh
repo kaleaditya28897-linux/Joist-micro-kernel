@@ -201,8 +201,9 @@
 #                           at the cell's name: the child goes on with its
 #                           parent's (its getpid is the parent's)
 #   fork-sig-global-receiver  sysdeps/joist/hurdsig.c: the child's signal
-#                           and fault threads, made again after the caller,
-#                           keep htl's mark of a global receiver: a signal
+#                           thread, made again after the caller, is given
+#                           htl's mark of a global receiver (its maker
+#                           doesn't say it is glibc's own): a signal
 #                           to the child can go to its signal thread, which
 #                           runs no handler (kill of itself never returns)
 #   fork-thread-ids-reused  sysdeps/joist/_Fork.c: the parent's other
@@ -377,6 +378,32 @@
 #                           (STUBFS_EXEC_WAIT_MS)
 #   exec-call-5s            ... by 5 s
 #
+# Phase 7 step 7, p7-exec4 (glibc's global signal state's lock left held;
+# p7-trace's question 2): the mark of a receiver of the process's signals
+# changed on a signal state already on the list, as it was for each of
+# glibc's own two threads that are made late. Each is built with the
+# tests' meeting at the thread's start (JOIST_SIG_TEST_PAUSE,
+# sysdeps/joist/joist-thread.h: the signal thread is made to wait for the
+# state's lock inside _hurd_sigstate_lock while the starting thread holds
+# it), which makes the signal thread meet the change every time a signal
+# to the process is pending just then; without it the hang came once in
+# 25 to 100 boots:
+#
+#   sig-fault-mark-after-listing  sysdeps/joist/hurdfault.c: the fault
+#                           thread is made a receiver like any thread and
+#                           takes the mark off its own state when it
+#                           starts (the `exec` selftest: a kill during an
+#                           exec never returns)
+#   sig-itimer-mark-after-listing  sysdeps/joist/setitimer.c: the same for
+#                           the itimer thread (the `signals` selftest:
+#                           its first test, signals to the process while
+#                           the itimer thread starts, never ends)
+#
+# and a build that is no mutant, made only when named: the meeting alone,
+# in both threads, with which every selftest must still pass:
+#
+#   sig-pause-only          sysdeps/joist/joist-thread.h
+#
 # usage: tools/phase7/mutants.sh GLIBCWORK HURDLIBS BINS OUT
 #   GLIBCWORK, HURDLIBS  as tools/phase7/stubs.sh's
 #   BINS  the directory with the unmutated glibctest.elf (and its
@@ -385,7 +412,7 @@
 #         stubfs.elf, stubfs-extra.elf, procstub.elf, fsroot.o): the
 #         selftest's GLIBCTEST and STUBFS. OUT/NAME-wg is the copy of
 #         GLIBCWORK of each of glibc's mutants.
-#   $5... (optional) the mutants to build; without, all seventy-two (the
+#   $5... (optional) the mutants to build; without, all seventy-four (the
 #         three of getcwd's leaks too with GETCWD_LEAK_MUTANTS=1).
 # The working tree is never touched. Then, where QEMU is, from kernel/, for
 # each NAME (a build directory of its own, or make keeps the last ELFs):
@@ -739,8 +766,9 @@ MUTANT_STOPS=
     '	  && __joist_sys (JOIST_SYS_CAP_GIVE, n_task, newproc, proc,' \
     '	  && __joist_sys (JOIST_SYS_CAP_GIVE, n_task, newproc, INIT_PORT_PROC,' || r=1
 ! wanted fork-sig-global-receiver || glibc_mutant fork-sig-global-receiver hurdsig.c \
-    '	s->actions[0].sa_handler = SIG_DFL;
-	__spin_unlock (&s->lock);' '	__spin_unlock (&s->lock);' || r=1
+    '  __joist_thread_self ()->sig_own_thread = 1;
+  int cerr = __libc_pthread_create (&thread, NULL, &_hurd_msgport_receive,' \
+    '  int cerr = __libc_pthread_create (&thread, NULL, &_hurd_msgport_receive,' || r=1
 ! wanted fork-thread-ids-reused || glibc_mutant fork-thread-ids-reused _Fork.c \
     '      __pthread_enqueue (&fork_dead_threads, t);' '      __pthread_enqueue (&__pthread_free_threads, t);' || r=1
 ! wanted fork-fpu-not-restored || glibc_mutant fork-fpu-not-restored _Fork.c \
@@ -914,6 +942,25 @@ MUTANT_STOPS=
 ' '' || r=1
 ! wanted exec-call-20s || STUBFS_EXEC_WAIT_MS=20000 stub_mutant exec-call-20s stubfs || r=1
 ! wanted exec-call-5s || STUBFS_EXEC_WAIT_MS=5000 stub_mutant exec-call-5s stubfs || r=1
+PAUSE_OFF='/* #define JOIST_SIG_TEST_PAUSE 1 */'
+PAUSE_ON='#define JOIST_SIG_TEST_PAUSE 1'
+! wanted sig-fault-mark-after-listing || glibc_mutant sig-fault-mark-after-listing hurdfault.c \
+    '  __joist_thread_self ()->sig_own_thread = 1;
+  int err = !__libc_pthread_create' '  int err = !__libc_pthread_create' hurdfault.c \
+    '  ss->blocked = ~(sigset_t) 0;
+  __spin_unlock (&ss->lock);' '  ss->blocked = ~(sigset_t) 0;
+  ss->actions[0].sa_handler = SIG_DFL;
+  __spin_unlock (&ss->lock);' joist-thread.h "$PAUSE_OFF" "$PAUSE_ON" || r=1
+! wanted sig-itimer-mark-after-listing || glibc_mutant sig-itimer-mark-after-listing setitimer.c \
+    '	  __joist_thread_self ()->sig_own_thread = 1;
+	  int cerr = !__libc_pthread_create' '	  int cerr = !__libc_pthread_create' setitimer.c \
+    '  ss->blocked = ~(sigset_t) 0;
+  __spin_unlock (&ss->lock);' '  ss->blocked = ~(sigset_t) 0;
+  ss->actions[0].sa_handler = SIG_DFL;
+  __spin_unlock (&ss->lock);' joist-thread.h "$PAUSE_OFF" "$PAUSE_ON" || r=1
+# (No mutant: only when named.)
+named() { [ "$ONLY" != "  " ] && wanted "$1"; }
+! named sig-pause-only || glibc_mutant sig-pause-only joist-thread.h "$PAUSE_OFF" "$PAUSE_ON" || r=1
 # Step 4's getcwd leaks: with GETCWD_LEAK_MUTANTS=1, or named.
 leak() { [ "$ONLY" != "  " ] && wanted "$1" || { [ "$ONLY" = "  " ] && [ "${GETCWD_LEAK_MUTANTS:-0}" = 1 ]; }; }
 ! leak getcwd-root-identity-leaks || glibc_mutant getcwd-root-identity-leaks getcwd.c \

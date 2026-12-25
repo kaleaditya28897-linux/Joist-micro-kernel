@@ -109,9 +109,20 @@ enum {
                      * pages through its builder, every refusal checked, then kept and run;
                      * others cancelled and killed; and one left pending, its builder held by
                      * a child this task forked, which outlives it (Phase 7 step 7) */
-    MMC_FBUILD      /* (mmroot, pagerd) a child built with its text and data from files; and
+    MMC_FBUILD,     /* (mmroot, pagerd) a child built with its text and data from files; and
                      * one cancelled while its builder's holder waits for a hung pager */
+    /* 0023's amendment of 2026-12-25 (mmroot's "gone" tests): */
+    MMC_HOLDER,     /* a child made empty and left pending, given this task's capability in
+                     * MMC_HOLD_SLOT (an endpoint of the root's, given before aux 1); mark 2,
+                     * and it waits to be killed */
+    MMC_KILLLOOP,   /* clones a child and destroys it, as fast as it can, for ever: how many
+                     * in MMC_RES */
+    MMC_PROGRESS,   /* a page mapped, written and unmapped through mm, and MMC_SPIN turns
+                     * of an empty loop, round after round, for ever: the rounds in MMC_RES */
+    MMC_SPINNER     /* the same without mm: the empty loop alone */
 };
+#define MMC_HOLD_SLOT 15u /* MMC_HOLDER's capability from the root, and its pending child's copy */
+#define MMC_SPIN 20000u
 /* MMC_FFORK's mappings: FF_N pages each, from the file's start. */
 #define FF_N 16u
 #define FF_SVA (MMC_VA + 0x1000000ull) /* file 1, MAP_SHARED, writable (FW_CAP_SLOT: MM_PAGER_W) */

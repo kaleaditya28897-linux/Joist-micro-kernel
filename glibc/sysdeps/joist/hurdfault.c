@@ -53,6 +53,7 @@ libc_hidden_proto (__pthread_total)
 #include "joist-sys.h"
 #include "joist-ports.h"
 #include "joist-state.h"
+#include "joist-thread.h"
 
 #define JOIST_SYS_THREAD_SET_FAULT	37
 
@@ -166,11 +167,21 @@ fault_thread (void *arg)
   struct hurd_sigstate *ss = _hurd_self_sigstate ();
 
   /* No signal is ever delivered to this thread: none unblocked, and not
-     one of the threads a signal to the process may go to.  */
+     one of the threads a signal to the process may go to.  That mark its
+     maker gave the state when it made it (fault_start); it is not
+     changed here, on a state the signal thread may be looking at.  */
+#ifdef JOIST_SIG_TEST_PAUSE
+  /* The tests' build: the lock taken with the signal thread made to wait
+     for it inside _hurd_sigstate_lock (joist-thread.h).  */
+  __joist_sig_test_lock (ss);
+#else
   __spin_lock (&ss->lock);
+#endif
   ss->blocked = ~(sigset_t) 0;
-  ss->actions[0].sa_handler = SIG_DFL;
   __spin_unlock (&ss->lock);
+#ifdef JOIST_SIG_TEST_PAUSE
+  __joist_sig_test_unlocked ();
+#endif
   __joist_sig_fault_thread = ss->thread;
 
   for (;;)
@@ -260,8 +271,13 @@ fault_start (void)
   pthread_t thread;
 #pragma weak __libc_pthread_create
 #pragma weak __pthread_detach
-  if (!__libc_pthread_create
-      || __libc_pthread_create (&thread, NULL, &fault_thread, NULL) != 0)
+  /* (Not a receiver of the process's signals, from its state's making
+     on: joist-thread.h, sig_own_thread.)  */
+  __joist_thread_self ()->sig_own_thread = 1;
+  int err = !__libc_pthread_create
+	    || __libc_pthread_create (&thread, NULL, &fault_thread, NULL) != 0;
+  __joist_thread_self ()->sig_own_thread = 0;
+  if (err)
     __libc_fatal ("Joist: can't start the fault thread\n");
   __pthread_detach (thread);
   /* Not one of the program's threads (hurdsig.c, the signal thread's).  */

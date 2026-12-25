@@ -125,11 +125,22 @@ timer_thread (void *arg)
   struct joist_thread *self = __joist_thread_self ();
   struct hurd_sigstate *ss = _hurd_self_sigstate ();
 
-  /* No signal is ever delivered to this thread.  */
+  /* No signal is ever delivered to this thread: none unblocked, and its
+     state was made not a receiver of the process's signals (its maker,
+     below); that mark is not changed here, on a state the signal thread
+     may be looking at.  */
+#ifdef JOIST_SIG_TEST_PAUSE
+  /* The tests' build: the lock taken with the signal thread made to wait
+     for it inside _hurd_sigstate_lock (joist-thread.h).  */
+  __joist_sig_test_lock (ss);
+#else
   __spin_lock (&ss->lock);
+#endif
   ss->blocked = ~(sigset_t) 0;
-  ss->actions[0].sa_handler = SIG_DFL;
   __spin_unlock (&ss->lock);
+#ifdef JOIST_SIG_TEST_PAUSE
+  __joist_sig_test_unlocked ();
+#endif
 
   mach_port_t wake = __joist_thread_sigwake (self);
   __spin_lock (&_hurd_itimer_lock);
@@ -372,8 +383,14 @@ __setitimer (enum __itimer_which which, const struct itimerval *new,
 	  pthread_t thread;
 #pragma weak __libc_pthread_create
 #pragma weak __pthread_detach
-	  if (!__libc_pthread_create
-	      || __libc_pthread_create (&thread, NULL, &timer_thread, NULL))
+	  /* (Not a receiver of the process's signals, from its state's
+	     making on: joist-thread.h, sig_own_thread.)  */
+	  __joist_thread_self ()->sig_own_thread = 1;
+	  int cerr = !__libc_pthread_create
+		     || __libc_pthread_create (&thread, NULL, &timer_thread,
+					       NULL);
+	  __joist_thread_self ()->sig_own_thread = 0;
+	  if (cerr)
 	    {
 	      __spin_lock (&_hurd_itimer_lock);
 	      itimer_starting = 0;

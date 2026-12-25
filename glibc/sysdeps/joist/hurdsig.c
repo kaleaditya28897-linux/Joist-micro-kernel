@@ -429,8 +429,18 @@ thread_ending (thread_t thread)
   return __atomic_load_n (&rec->sig_ended, __ATOMIC_ACQUIRE);
 }
 
-struct hurd_sigstate *
-_hurd_thread_sigstate (thread_t thread)
+/* Joist: RCV: a state made here is made a receiver of the process's
+   signals (the mark _hurd_sigstate_is_global_rcv reads), before it is on
+   the list.  The mark is never changed on a listed state: a thread
+   between _hurd_sigstate_lock and _hurd_sigstate_unlock of that state
+   takes the global state's lock by the mark and releases it by the mark,
+   and one changed in between left the global lock held for ever (seen: a
+   signal in the first third of a millisecond of a program, while its
+   fault thread cleared its own mark; p7-trace, 2026-12-24), or released
+   it under its holder.  A state that is there already is left as it
+   is.  */
+static struct hurd_sigstate *
+thread_sigstate (thread_t thread, int rcv)
 {
   struct hurd_sigstate *ss;
   struct joist_sigstate *js = NULL;
@@ -529,6 +539,10 @@ _hurd_thread_sigstate (thread_t thread)
 	    }
 	  else
 	    default_sigaction (ss->actions);
+	  /* Joist: its mark, now: nobody else has the state yet.  (The
+	     global state's own is clear: actions[0] is no signal's, and
+	     only this mark is ever stored there.)  */
+	  ss->actions[0].sa_handler = rcv ? SIG_IGN : SIG_DFL;
 
 	  /* Joist: its record, if the thread asks for its own state (its
 	     first _hurd_self_sigstate), so the signal thread needn't look
@@ -578,7 +592,19 @@ _hurd_thread_sigstate (thread_t thread)
     }
   return ss;
 }
+
+struct hurd_sigstate *
+_hurd_thread_sigstate (thread_t thread)
+{
+  return thread_sigstate (thread, 0);
+}
 libc_hidden_def (_hurd_thread_sigstate)
+
+struct hurd_sigstate *
+__joist_thread_sigstate_new (unsigned int thread, int rcv)
+{
+  return thread_sigstate (thread, rcv);
+}
 
 /* Destroy a sigstate structure.  Called by libpthread just before the
  * corresponding thread is terminated.  */
@@ -1692,6 +1718,67 @@ post_pending (struct hurd_sigstate *ss, sigset_t pending,
   return 1;
 }
 
+#ifdef JOIST_SIG_TEST_PAUSE
+/* The tests' build (joist-thread.h).  0: nobody; 1: a thread of glibc's
+   own is at its start and waits, its state's lock not held; 2: the signal
+   thread is about to look at every state and waits for it; 3: the
+   starting thread holds its state's lock, and the signal thread goes
+   on.  Every wait is bounded and yields the CPU (one CPU will do).  */
+static int sig_test_step;
+#define SIG_TEST_WAIT_NS 20000000u
+#define SIG_TEST_HOLD_NS 2000000u
+
+static int
+sig_test_until (int step, unsigned int ns)
+{
+  uint64_t t0, t1;
+  __joist_clock (&t0, NULL);
+  do
+    {
+      if (__atomic_load_n (&sig_test_step, __ATOMIC_SEQ_CST) == step)
+	return 1;
+      __sched_yield ();
+      __joist_clock (&t1, NULL);
+    }
+  while (t1 - t0 < ns);
+  return 0;
+}
+
+void
+__joist_sig_test_lock (struct hurd_sigstate *ss)
+{
+  int two = 2;
+  __atomic_store_n (&sig_test_step, 1, __ATOMIC_SEQ_CST);
+  (void) sig_test_until (2, SIG_TEST_WAIT_NS);
+  __spin_lock (&ss->lock);
+  if (__atomic_compare_exchange_n (&sig_test_step, &two, 3, 0,
+				   __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+    /* The signal thread goes on, into its wait for this lock.  */
+    (void) sig_test_until (-1, SIG_TEST_HOLD_NS);
+  else
+    __atomic_store_n (&sig_test_step, 0, __ATOMIC_SEQ_CST);
+}
+
+void
+__joist_sig_test_unlocked (void)
+{
+  __atomic_store_n (&sig_test_step, 0, __ATOMIC_SEQ_CST);
+}
+
+/* The signal thread, about to look at every state.  */
+static void
+sig_test_meet (void)
+{
+  int one = 1;
+  /* A program whose fault thread has not started yet: it is about to.  */
+  if (__joist_sig_fault_thread == MACH_PORT_NULL)
+    (void) sig_test_until (1, SIG_TEST_WAIT_NS);
+  if (__atomic_compare_exchange_n (&sig_test_step, &one, 2, 0,
+				   __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+    (void) sig_test_until (3, SIG_TEST_WAIT_NS);
+}
+#endif
+
 /* Post all the pending signals of all threads and return 1.  If a traced
    signal is encountered, abort immediately and return 0.  */
 static int
@@ -1700,6 +1787,9 @@ post_all_pending_signals (struct hurdsig_reply *reply)
   struct hurd_sigstate *ss;
   sigset_t pending = 0;
 
+#ifdef JOIST_SIG_TEST_PAUSE
+  sig_test_meet ();
+#endif
   for (;;)
     {
       /* Joist: every thread is looked at from here (post_signal).  */
@@ -2241,9 +2331,15 @@ sig_thread_start (void)
 #pragma weak __pthread_detach
 #pragma weak __pthread_getattr_np
 #pragma weak __pthread_attr_getstack
-  /* Joist: its failure checked (the wait below would never end).  */
-  if (__libc_pthread_create (&thread, NULL, &_hurd_msgport_receive, NULL)
-      != 0)
+  /* Joist: its failure checked (the wait below would never end).  Not a
+     receiver of the process's signals, from its state's making on
+     (joist-thread.h, sig_own_thread): in a fork's child too, where htl
+     would mark it.  */
+  __joist_thread_self ()->sig_own_thread = 1;
+  int cerr = __libc_pthread_create (&thread, NULL, &_hurd_msgport_receive,
+				    NULL);
+  __joist_thread_self ()->sig_own_thread = 0;
+  if (cerr != 0)
     __libc_fatal ("Joist: can't start the signal thread\n");
 
   /* Record signal thread stack layout for fork() */
@@ -2435,27 +2531,14 @@ __joist_sig_fork_child (void)
 		   __joist_sig_fault_port, 0, 0, NULL) != JOIST_OK)
     __libc_fatal ("Joist: can't set the task's fault handler\n");
   __joist_sig_fault_fork_child ();
-  /* Neither is a receiver of the process's signals, as in the parent.
-     htl marks every thread made after the first two (its
-     __pthread_sigstate_init: the main thread, then the signal thread,
-     are left alone), and in the child its count of them is the
-     parent's: so both were marked, and a signal sent to the process
-     could be given to the signal thread, which then stops itself to
-     deliver it (seen: kill of itself in a fork's child never
-     returned).  Before the message port is given to procstub (the
-     caller, next), so no signal comes in between.  */
-  thread_t mine[2] = { _hurd_msgport_thread, __joist_sig_fault_thread };
-  for (int i = 0; i < 2; i++)
-    if (mine[i] != MACH_PORT_NULL)
-      {
-	/* The state's own lock alone: _hurd_sigstate_lock takes the
-	   global state's too for a receiver, and _hurd_sigstate_unlock
-	   would then leave it held (it asks again, after the change).  */
-	struct hurd_sigstate *s = _hurd_thread_sigstate (mine[i]);
-	__spin_lock (&s->lock);
-	s->actions[0].sa_handler = SIG_DFL;
-	__spin_unlock (&s->lock);
-      }
+  /* Neither is a receiver of the process's signals, as in the parent:
+     each was made so (sig_own_thread; pt-sigstate-init.c).  htl's rule
+     alone (every thread made after the first two is one) marked both
+     here, its count of threads being the parent's, and a signal sent to
+     the process could be given to the signal thread, which then stops
+     itself to deliver it (seen: kill of itself in a fork's child never
+     returned).  Until 2026-12-25 the marks were cleared here, on states
+     already on the list.  */
 }
 
 				/* XXXX */

@@ -98,12 +98,9 @@ static void start_mm(void)
 {
     mm_ep = slot_new();
     must(j_obj_create(J_ENDPOINT, mm_ep), "obj_create (mm's endpoint)");
-    /* No-senders, bound here: mm collects the badges itself. */
-    uint64_t n = slot_new();
-    uint64_t nb = slot_new();
-    must(j_obj_create(J_NOTIFICATION, n), "obj_create (no-senders)");
-    must(j_cap_mint(n, nb, J_R_SEND, 1), "cap_mint (no-senders)");
-    must(j_bind_nosenders(mm_ep, nb), "bind_nosenders");
+    /* (Its no-senders mm binds itself, at MM_REQ_INIT, to a notification
+     * of its own that its watcher waits on: 0023's amendment of
+     * 2026-12-25.) */
     mm_root = slot_new();
     must(j_cap_mint(mm_ep, mm_root, J_R_SEND, MM_ROOT_BADGE), "cap_mint (the root's)");
 

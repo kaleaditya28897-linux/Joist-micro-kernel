@@ -267,6 +267,106 @@ JT_TEST(region_last_capability_gone_ends_it)
     JT_CHECK(clean());
 }
 
+/* What the kernel resumes by itself (p7-trace's question 5; p7-exec4).
+ * joist_destruction_pending, by which the kernel on a machine decides
+ * whether to call joist_continue (when a CPU is about to idle, and at each
+ * exit to user mode), reads npending and frames_dying, not regions_dying.
+ * That is sound only while a region never stays dying with nothing else
+ * pending, and what makes it so is a bound: a region covers at most
+ * JOIST_REGION_TABLES tables, its end sweeps a table a step from a count of
+ * its own, and the kernel's preemption point is RUN_PREEMPT_SLOTS steps
+ * (KERNEL_PREEMPT_SLOTS here, read from run.c by the Makefile; 0: never).
+ * So a region whose task lives is swept whole by the call that ends it;
+ * one whose task is dying is the task's (npending counts it) and ends with
+ * it. If the bound were broken (a region of more tables, or a smaller
+ * point), a region's range would stay half mapped until some unrelated
+ * destruction: these fail then. (joist_continue with a budget under
+ * JOIST_REGION_TABLES, which only a caller of the `continue` call chooses,
+ * does leave one so; the caller is told more is left:
+ * region_kill_unmaps_its_range_on_the_work_list.) */
+_Static_assert(KERNEL_PREEMPT_SLOTS == 0u || JOIST_REGION_TABLES <= KERNEL_PREEMPT_SLOTS,
+               "a region's end is swept whole within the kernel's preemption point");
+
+/* A region of the most tables in T, a page mapped in its first table and
+ * its last, T's capability in RM. */
+static void setup_widest(void)
+{
+    setup();
+    uint32_t x;
+    if (joist_region_create(&k, root, TK, LO, JOIST_REGION_TABLES, JOIST_MAP_W, R) != JOIST_OK ||
+        joist_region_add(&k, root, R, F, 4, 8, &x) != JOIST_OK || x != 0 ||
+        joist_cap_derive(&k, root, R, RM, JOIST_R_MAP) != JOIST_OK ||
+        joist_region_map(&k, root, RM, 0, 0, 1, LO + 10u, JOIST_MAP_W) != JOIST_OK ||
+        joist_region_map(&k, root, RM, 0, 1, 1, LO + (uint64_t)(JOIST_REGION_TABLES - 1u) * JOIST_PT_ENTRIES + 7u, 0) !=
+            JOIST_OK) {
+        jt_fail(__FILE__, __LINE__, "the test's widest region could not be set up as written", 0);
+    }
+}
+
+static int widest_unmapped(void)
+{
+    return pte(T, LO + 10u) == 0 &&
+           pte(T, LO + (uint64_t)(JOIST_REGION_TABLES - 1u) * JOIST_PT_ENTRIES + 7u) == 0;
+}
+
+JT_TEST(region_widest_ends_whole_at_the_kernels_preemption_point)
+{
+    /* Its last capability deleted. */
+    setup_widest();
+    k.preempt = KERNEL_PREEMPT_SLOTS;
+    JT_REQUIRE(joist_cap_delete(&k, root, RM) == JOIST_OK);
+    JT_REQUIRE(joist_cap_delete(&k, root, R) == JOIST_OK);
+    JT_CHECK(k.regions_dying == 0 && !joist_destruction_pending(&k) && widest_unmapped() && !k.reg[0].live);
+    JT_CHECK(clean());
+    /* Killed. */
+    setup_widest();
+    k.preempt = KERNEL_PREEMPT_SLOTS;
+    JT_REQUIRE(joist_obj_kill(&k, root, R) == JOIST_OK);
+    JT_CHECK(k.regions_dying == 0 && !joist_destruction_pending(&k) && widest_unmapped());
+    JT_CHECK(clean());
+}
+
+JT_TEST(region_dying_is_never_all_that_is_left_to_the_kernel)
+{
+    /* The region's last capability is in another task, A, which is
+     * destroyed: the sweep of A's slots, a piece at a time as the kernel
+     * does it (joist_continue with its budget, for as long as
+     * joist_destruction_pending says so and no longer), ends the region
+     * of the live task T. Nothing of it may be left when the kernel
+     * stops. */
+    setup_widest();
+    JT_REQUIRE(joist_task_create(&k, root, 8, X) == JOIST_OK);
+    JT_REQUIRE(joist_cap_give(&k, root, X, R, 40, JOIST_R_ALL) == JOIST_OK);
+    JT_REQUIRE(joist_cap_delete(&k, root, RM) == JOIST_OK);
+    JT_REQUIRE(joist_cap_delete(&k, root, R) == JOIST_OK);
+    JT_CHECK(pte(T, LO + 10u) != 0 && k.reg[0].live); /* A's capability keeps it */
+    k.preempt = KERNEL_PREEMPT_SLOTS;
+    JT_REQUIRE(joist_task_destroy(&k, root, X) == JOIST_OK);
+    unsigned pieces = 0;
+    while (joist_destruction_pending(&k) && pieces < 10000u) {
+        JT_CHECK(k.regions_dying == 0 || joist_destruction_pending(&k));
+        (void)joist_continue(&k, KERNEL_PREEMPT_SLOTS);
+        pieces++;
+        JT_CHECK(clean());
+    }
+    JT_CHECK(!joist_destruction_pending(&k) && k.regions_dying == 0 && widest_unmapped() && !k.reg[0].live);
+    JT_CHECK(k.cs[T].live && k.cs[T].region[0] == 0);
+    JT_CHECK(clean());
+    /* And the task of the region itself destroyed while its region is
+     * dying is the other way the count goes back: with the task. */
+    setup_widest();
+    k.preempt = 1; /* (a point no kernel is built with: the region stays dying) */
+    JT_REQUIRE(joist_obj_kill(&k, root, R) == JOIST_OK);
+    JT_CHECK(k.regions_dying == 1 && !joist_destruction_pending(&k));
+    k.preempt = KERNEL_PREEMPT_SLOTS;
+    JT_REQUIRE(joist_task_destroy(&k, root, TK) == JOIST_OK);
+    for (pieces = 0; joist_destruction_pending(&k) && pieces < 10000u; pieces++) {
+        (void)joist_continue(&k, KERNEL_PREEMPT_SLOTS);
+    }
+    JT_CHECK(k.regions_dying == 0 && !joist_destruction_pending(&k));
+    JT_CHECK(clean());
+}
+
 JT_TEST(region_dying_frame_kept_by_an_extent)
 {
     setup_region();

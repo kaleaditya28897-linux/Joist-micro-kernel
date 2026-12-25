@@ -55,6 +55,7 @@ void joist__wake(struct joist_kernel *k, uint32_t t, joist_err result)
      * it has one (0025). A Call delivered to it next replaces it. */
     joist__sc_fallback(k, t);
     joist__rq_sync(k, t); /* ready: on its queue (or not, if it stopped) */
+    JOIST_TR(JOIST_TR_WAKE, t, (uint64_t)result, r->state);
 }
 
 void joist__stop_again(struct joist_kernel *k, uint32_t t)

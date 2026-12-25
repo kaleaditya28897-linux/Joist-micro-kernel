@@ -5,6 +5,26 @@
 
 #include "joist/core.h"
 
+#ifdef RUN_TRACE
+/* The kernel's trace (kernel/arch/x86_64/run.c, built with -DRUN_TRACE
+ * only; hand-off p7-trace): the core's own events, into the same ring.
+ * Nothing here exists in any other build. */
+enum {
+    JOIST_TR_WAKE = 16,     /* t woken: a its result, b its state after */
+    JOIST_TR_NOTIFY,        /* a notification signalled: a the object, b the bits; t the waiter woken, or none */
+    JOIST_TR_NOSENDERS,     /* a badge's last sender gone: a the endpoint, b the badge; t 1 queued for its owner, 0 dropped */
+    JOIST_TR_SPACE_DYING,   /* a space's destruction begins: a the space */
+    JOIST_TR_SPACE_GONE,    /* and ends: a the space */
+    JOIST_TR_DRAIN,         /* joist__drain_pending returns: a 1 preempted, b spaces | regions << 16 | frames << 32 still to do */
+    JOIST_TR_REGION_DYING,  /* a region's range begins to be swept: a its record, b its tables */
+    JOIST_TR_SEND_GONE      /* a counted send capability removed: a the endpoint, b the badge; t the senders left */
+};
+void joist__trace(uint32_t kind, uint32_t t, uint64_t a, uint64_t b);
+#define JOIST_TR(kind, t, a, b) joist__trace((kind), (t), (a), (b))
+#else
+#define JOIST_TR(kind, t, a, b) ((void)0)
+#endif
+
 /* A space operations may act on: live, and not being destroyed (0016: a
  * dying space acts as dead and accepts no capability). */
 static inline int joist__usable(const struct joist_kernel *k, uint32_t cs)

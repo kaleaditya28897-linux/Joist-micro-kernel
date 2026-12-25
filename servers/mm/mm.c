@@ -29,12 +29,18 @@
  * over. MM_REQ_PAGE's contents come in this thread's IPC buffer.
  *
  * A task gone: when its slots are swept, the last capability with its badge
- * goes and the kernel queues the badge on mm's endpoint (no-senders, bound
- * by the root). Being passive, mm can't be woken to collect it; it collects
- * whatever is queued at the start of every message it gets, before looking
- * at it. A badge is only ever used again once collected (mm_task_add reuses
- * a task's index only after mm_task_gone), so a late collection never
- * mistakes a new task for an old one.
+ * goes and the kernel queues the badge on mm's endpoint (no-senders). mm
+ * collects whatever is queued at the start of every message it gets, before
+ * looking at it. A badge is only ever used again once collected (mm_task_add
+ * reuses a task's index only after mm_task_gone), so a late collection never
+ * mistakes a new task for an old one. Being passive, mm can't be woken to
+ * collect; so that a death is collected when it happens and not at some
+ * later message (0023's amendment of 2026-12-25: a pending task holds other
+ * servers' capabilities, which wait for it to go), mm binds the endpoint's
+ * no-senders itself, at MM_REQ_INIT, to one bit (MM_GONE_BIT) of its
+ * dead-name notification, and the watcher's message for that bit is the
+ * message that collects. mm does not run without the binding: if it can't
+ * be made, MM_REQ_INIT fails, mm never becomes ready and adopts no task.
  *
  * Files (0033; Phase 6 step 6, the owner's design of 2026-11-24). A fault
  * or request that needs a pager is saved (reply_save) in a reply object of
@@ -119,7 +125,13 @@ static uint8_t tok_used[MM_WORK];
 /* Servers with a dead-name registration: bit i of MM_S_DEADN's word. An
  * entry goes only when its notice comes (a registration can't be taken
  * back), so a bit never names two servers. */
-#define SERVERS 64u
+#define SERVERS 63u
+/* ... and its last bit (0023's amendment of 2026-12-25) is the no-senders
+ * binding of mm's own endpoint: a task of mm's is gone. The watcher brings
+ * it as it brings a server's death, and nothing reads it: the message
+ * itself collects, collect() running before every message. */
+#define MM_GONE_BIT (1ull << 63)
+_Static_assert(SERVERS < 64u && (MM_GONE_BIT >> SERVERS) == 1u, "the bit after the servers' is the tasks'");
 static struct {
     uint8_t used;
     uint64_t ident;
@@ -528,8 +540,10 @@ static void helper3(void)
 static void (*const helper_entry[4])(void) = {helper0, helper1, helper2, helper3};
 
 /* The watcher's life (MM_REQ_DEATHS): the dead-name notification waited
- * on, its bits brought to the main thread, which marks the servers' files
- * dead while answering. It reads nothing of mm's records. */
+ * on, its bits brought to the main thread, which collects the tasks gone
+ * (MM_GONE_BIT: as before every message) and marks the servers' files dead
+ * while answering. It reads nothing of mm's records. mm's main thread runs
+ * on this thread's context meanwhile: a task's death is paid for here. */
 static void watcher(void)
 {
     for (;;) {
@@ -778,8 +792,8 @@ static int pager_msg(uint64_t b, const struct j_msg *in, struct j_msg *out)
 
 /* At MM_REQ_INIT: the leaves, the reply objects, the dead-name
  * notification, the helpers, each running (it calls in at once and waits
- * there until there is work), and the watcher (it waits on the
- * notification). */
+ * there until there is work), the endpoint's no-senders bound to that
+ * notification, and the watcher (it waits on the notification). */
 static uint64_t helpers_start(void)
 {
     if (j_cspace_grow(MM_S_REPLY / 128u) != J_OK || j_cspace_grow(MM_S_REPLY / 128u + 1u) != J_OK ||
@@ -795,6 +809,18 @@ static uint64_t helpers_start(void)
         j_recv_slots(MM_S_RX, J_SLOT_NONE, 1) != J_OK) {
         return MM_E_NOMEM;
     }
+    /* The endpoint's no-senders bound to the notification's last bit: the
+     * watcher hears of a task gone. Without it mm must not run (a pending
+     * task would outlive its maker until some unrelated message): INIT
+     * fails and mm stays not ready. */
+    if (j_cap_mint(MM_S_DEADN, MM_S_NTMP, J_R_SEND, MM_GONE_BIT) != J_OK) {
+        return MM_E_NOMEM;
+    }
+    uint64_t be = j_bind_nosenders(MM_S_EP, MM_S_NTMP);
+    (void)j_cap_delete(MM_S_NTMP);
+    if (be != J_OK) {
+        return MM_E_KERNEL;
+    }
     mm_set_pops(&M, &pops);
     for (unsigned h = 0; h < MM_HELPERS; h++) {
         uint64_t sp = (uint64_t)(uintptr_t)(hstack[h] + HELPER_STACK - 8u);
@@ -808,7 +834,7 @@ static uint64_t helpers_start(void)
     uint64_t wsp = (uint64_t)(uintptr_t)(wstack + HELPER_STACK - 8u);
     if (j_cap_mint(MM_S_EP, W_EP, J_R_SEND, MM_WATCHER_BADGE) != J_OK ||
         j_thread_spawn(MM_S_SELF, W_THREAD, (uint64_t)(uintptr_t)watcher, wsp) != J_OK ||
-        j_sc_create(W_SC, MM_FALLBACK_PRIO, MM_HELPER_BUDGET, MM_HELPER_PERIOD) != J_OK ||
+        j_sc_create(W_SC, MM_FALLBACK_PRIO, MM_WATCHER_BUDGET, MM_WATCHER_PERIOD) != J_OK ||
         j_sc_bind(W_SC, W_THREAD) != J_OK) {
         return MM_E_NOMEM;
     }

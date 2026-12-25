@@ -373,6 +373,70 @@ static void h_outer(int s)
     nest_outer = nest_inner_in_outer ? 2 : 3;
 }
 
+/* The itimer thread's start (p7-exec4; sysdeps/joist/setitimer.c). The
+ * thread is one of glibc's own, not a receiver of the process's signals.
+ * Until 2026-12-25 it was made a receiver, as every thread is, and took
+ * the mark off its signal state itself when it started; the signal thread,
+ * looking at that state for a signal that came just then, took the global
+ * state's lock by the mark and did not release it, the mark being gone:
+ * the next thing to need that lock waited for ever. Here signals are sent
+ * to the process while the first setitimer of the program starts the
+ * thread. They are blocked in every thread meanwhile, so each stays the
+ * process's and the signal thread looks at every thread's state for it
+ * (an unblocked one is given to a thread at once, and no other state is
+ * looked at). By chance the two rarely meet; a build of glibc with
+ * JOIST_SIG_TEST_PAUSE makes them meet every time. Run first: the program
+ * has had no timer yet. */
+static volatile int ts_stop;
+static volatile int ts_sent;
+static void *ts_sender(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&ts_stop, __ATOMIC_SEQ_CST)) {
+        if (kill(getpid(), SIGUSR1) == 0) {
+            __atomic_add_fetch(&ts_sent, 1, __ATOMIC_SEQ_CST);
+        }
+        struct timespec t = {0, 500000};
+        (void)nanosleep(&t, NULL);
+    }
+    return NULL;
+}
+
+static void test_timer_start(void)
+{
+    reset();
+    sighandler_t old = signal(SIGUSR1, h_plain);
+    sigset_t one, was;
+    (void)sigemptyset(&one);
+    (void)sigaddset(&one, SIGUSR1);
+    int rm = pthread_sigmask(SIG_BLOCK, &one, &was); /* the sender and the itimer thread inherit it */
+    pthread_t th;
+    int rc = pthread_create(&th, NULL, ts_sender, NULL);
+    while (rc == 0 && __atomic_load_n(&ts_sent, __ATOMIC_SEQ_CST) < 2) {
+        (void)sched_yield();
+    }
+    struct itimerval far = {{0, 0}, {30, 0}}, off = {{0, 0}, {0, 0}};
+    int r1 = setitimer(ITIMER_REAL, &far, NULL); /* the thread starts */
+    int at_start = ts_sent;
+    while (rc == 0 && __atomic_load_n(&ts_sent, __ATOMIC_SEQ_CST) < at_start + 2) {
+        (void)sched_yield();
+    }
+    int r2 = setitimer(ITIMER_REAL, &off, NULL);
+    __atomic_store_n(&ts_stop, 1, __ATOMIC_SEQ_CST);
+    int rj = rc == 0 ? pthread_join(th, NULL) : -1;
+    /* The global state's lock is free: each of these takes it. The
+     * signals sent are one pending signal, taken when it is unblocked. */
+    int held = h_count;
+    int ru = pthread_sigmask(SIG_SETMASK, &was, NULL);
+    int before = h_count;
+    int r3 = raise(SIGUSR1);
+    int taken = h_count == before + 1;
+    sighandler_t mine = signal(SIGUSR1, SIG_DFL);
+    check(old == SIG_DFL && rm == 0 && rc == 0 && r1 == 0 && r2 == 0 && rj == 0 && ru == 0 && r3 == 0 && taken &&
+              mine == h_plain && held == 0 && before == 1 && ts_sent >= 4,
+          "signals to the process while the itimer thread starts: setitimer returns, the signals are taken, and one more after");
+}
+
 static void test_basic(void)
 {
     pthread_t me = pthread_self();
@@ -3532,8 +3596,17 @@ int signals_mode(const char *mode)
     /* Where every thread is, said once if no check comes for 25 s (a
      * failure's record; it says nothing in a run that goes). */
     pthread_t wd;
-    (void)pthread_create(&wd, NULL, watchdog, NULL);
+    {
+        /* (Made with every signal blocked, as it blocks them itself when it
+         * runs: no signal to the process is given to it in between.) */
+        sigset_t all, was;
+        (void)sigfillset(&all);
+        (void)pthread_sigmask(SIG_BLOCK, &all, &was);
+        (void)pthread_create(&wd, NULL, watchdog, NULL);
+        (void)pthread_sigmask(SIG_SETMASK, &was, NULL);
+    }
     check(MACH_PORT_VALID(_hurd_msgport) && me == 2 && (!with_other || other_pid == 3), "a process port: a message port, the pid procstub's");
+    test_timer_start();
     test_basic();
     test_mask();
     test_wait();

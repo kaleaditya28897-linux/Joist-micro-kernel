@@ -82,6 +82,10 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     mmroot) kextra="-DRUN_POOL_PAGES=1024u"; root=mmroot; mods="mm mmclient" ;;
     # Phase 7 step 6: a fork of file mappings (mmroot with pagerd, its third
     # module, and mmclient's file roles; the pool as pageroot's, for them).
+    # 0023's amendment of 2026-12-25: mm collects a task when it dies
+    # (mmroot's test_gone and test_killloop alone, nothing else running).
+    mmroot-gone) kextra="-DRUN_POOL_PAGES=1024u"; root=mmroot; mods="mm mmclient"; uextra="-DMMROOT_GONE"; ubuild=build/mmroot-gone ;;
+    mmroot-killloop) kextra="-DRUN_POOL_PAGES=1024u"; root=mmroot; mods="mm mmclient"; uextra="-DMMROOT_KILLLOOP"; ubuild=build/mmroot-killloop ;;
     mmroot-files) kextra="-DRUN_POOL_PAGES=1024u"; root=mmroot; mods="mm mmclient pagerd"; tmo=600; uextra="-DMMC_FILES"; ubuild=build/mmroot-files ;;
     # Phase 6 step 6: mm's file pages under stress (user/pageroot): mm, the
     # synthetic pager (user/pagerd) and mmclient's file roles.
@@ -500,9 +504,23 @@ run chk-kvm-smp2-revokeroot 1 "revoke: all ok" "root task exited with code 0"
 run mmroot 1 "mm: started, passive ok" "mm: basic ok" "mm: read-only write ok" "mm: outside ok" "mm: guard page ok" \
     "mm: passed ok" "mm: hung handler ok" \
     "mm: fork ok" "mm: share ok" "mm: clones undone ok" "mm: orphans ok" "mm: quota ok" "mm: region ok" \
-    "mm: build ok" "mm: trees ok" "mm: all ok" "root task exited with code 0"
+    "mm: build ok" "mm: trees ok" "mm: a pending task goes with its maker at once ok" "mm: all ok" "root task exited with code 0"
 for t in smp2-mmroot smp4-mmroot kvm-smp1-mmroot kvm-smp2-mmroot kvm-smp4-mmroot chk-kvm-smp2-mmroot; do
     run $t 1 "mm: passed ok" "mm: hung handler ok" "mm: build ok" "mm: all ok" "root task exited with code 0"
+done
+# 0023's amendment of 2026-12-25 (mmroot-gone): mm collects a task when it
+# dies. A client killed while a pending task it made holds a capability to
+# an endpoint of the root's with a no-senders binding: the root, sending mm
+# nothing, gets the notification within its time limit (before the
+# amendment, never: mm collected at its next message). And the cost's
+# bound: a tree that clones and kills as fast as it can leaves a task of
+# another tree at a lower priority its progress.
+# (mmroot-killloop compares rates: not on the checking kernel.)
+for t in mmroot-gone smp2-mmroot-gone smp4-mmroot-gone kvm-smp1-mmroot-gone kvm-smp2-mmroot-gone kvm-smp4-mmroot-gone chk-kvm-smp2-mmroot-gone; do
+    run $t 1 "mm: started, passive ok" "mm: a pending task goes with its maker at once ok" "mm: all ok" "root task exited with code 0"
+done
+for t in mmroot-killloop smp2-mmroot-killloop smp4-mmroot-killloop kvm-smp1-mmroot-killloop kvm-smp2-mmroot-killloop kvm-smp4-mmroot-killloop; do
+    run $t 1 "mm: started, passive ok" "mm: kill loop ok" "mm: all ok" "root task exited with code 0"
 done
 # Phase 7 step 6, item 2: a fork of file mappings. Parent and child write
 # MAP_SHARED pages and each sees the other's, MAP_PRIVATE ones and neither
@@ -749,6 +767,7 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
     run ${cpus}signals 1 \
         "glibcroot: stubfs and procstub started, their ports given" \
         "signals: a process port: a message port, the pid procstub's ok" \
+        "signals: signals to the process while the itimer thread starts: setitimer returns, the signals are taken, and one more after ok" \
         "signals: raise: the handler ran before raise returned, on the raising thread ok" \
         "signals: raise again: signal's handler stays installed ok" \
         "signals: kill of itself (the message port from procstub): SA_SIGINFO's handler ran before kill returned, si_signo, si_code SI_USER ok" \

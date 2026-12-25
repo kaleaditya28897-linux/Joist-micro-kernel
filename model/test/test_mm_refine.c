@@ -19,7 +19,11 @@
  * page both tasks have (a write in either read in the other, a sync, a flush
  * either way, an eviction, either's end); a capability without MM_PAGER_W,
  * ranges of no access (MM_NONE), and a task gone that mm has not heard of
- * yet (mm collects a death at its next message). Step 7: a child made empty
+ * yet (mm collects a death at a message: since 0023's amendment of
+ * 2026-12-25 its watcher brings one for the death itself, and until that
+ * one is served other requests can still come first, as here: each step
+ * a death not yet collected is collected with one chance in four).
+ * Step 7: a child made empty
  * (TASK_NEW) and filled through its builder's badge (anonymous memory, pages
  * with contents, file mappings), built, kept, cancelled (with a mapping still
  * waiting for its pager too) and orphaned; a builder no longer good acts on

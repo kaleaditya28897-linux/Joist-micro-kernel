@@ -2288,3 +2288,118 @@ differs", of which the review closed four (below). `kernel check` exit 0.
   runs of what the review did not touch stand (mig-test's 39 mutations,
   the ELF mutations, libports 7 of 7, `mutants.sh` 66 of 67).
 
+### Step 7, the fixes after p7-trace: `mm` collects when a task dies (0023's amendment of 2026-12-25), glibc's global signal state's lock, the kernel's trace kept (2026-12-24 to 2026-12-25)
+
+Hand-offs p7-trace (2026-12-24) and p7-exec4 (2026-12-25), on the entry
+above. No decision changed but 0023's amendment, accepted by the owner
+before it was built; no ABI change; the kernel changed by its trace points
+alone.
+
+- **The stall and the hang of the `exec` mode, traced (p7-trace,
+  2026-12-24): neither was the kernel's.** The kernel has a trace for such
+  questions, kept in the tree under `#ifdef RUN_TRACE` (a ring of records
+  per CPU at the scheduler's, IPC's, the notifications' and the
+  destructions' points, a detector that prints the ring and the kernel's
+  state when no thread has run for `RUN_TRACE_STALL` seconds or when a
+  chosen line is written; `tools/phase6/trace-events.py` and
+  `trace-stacks.py` read it). A build without `RUN_TRACE` is the same
+  image byte for byte. (1) The minute's stall at "the caller killed after
+  the point of no return": the exec's new task, made by `mm` and never
+  started, held the last sender of the process port, and `mm`, passive,
+  collected a dead task's children only at its next message; with a second
+  CPU the test's watchdog could have taken its one page fault before the
+  death, and then nothing reached `mm` until its 60 s line. (2) The hang at
+  "a kill during an exec": glibc's, below.
+- **`mm` collects when a task dies (decision 0023's amendment of
+  2026-12-25).** At `MM_REQ_INIT` `mm` binds its own endpoint's no-senders
+  to its dead-name notification with bit 63 (`SERVERS` is 63 now); the
+  watcher thread of 0033 brings it as `MM_REQ_DEATHS`, and `mm` collects
+  before that message as before any. The watcher's context has its whole
+  period at `MM_FALLBACK_PRIO`. The root binds nothing (`user/lib/mmhost.h`).
+  **If the binding fails `MM_REQ_INIT` fails (`MM_E_KERNEL`) and `mm` never
+  becomes ready**: it does not run without it. Nothing of the protocol
+  changed. Tests: `mmroot-gone` (a pending task goes with its maker with
+  no message to `mm`: 39 us to 3.1 ms after the death; without the binding
+  the root's wait reaches its 2 s limit) on 1, 2, 4 CPUs, emulated and
+  KVM; `mmroot-killloop` (a tree at priority 100 that clones and kills
+  without pause beside two trees at 50: the one that computes keeps 72 to
+  114 percent of its progress, bound 50; the one that asks `mm` 20 to 69
+  percent beside the loop at 2 ms in 10, bound 10, and on 4 CPUs beside
+  the loop with its whole period 18 to 20 percent emulated and 4 to 5
+  under KVM, bound 2: `mm` is one thread and the loop is above it); the
+  `exec` mode's boots emulated on 4 CPUs are no longer with the tree's `mm`
+  than with the base's (51452 against 51802 ticks, the same programs). Three
+  mutations and one refusal in `tools/phase7/mm-mutants.sh`, each caught
+  (the watcher at a helper's budget by boot lengths: 19 percent
+  longer).
+- **glibc: the global signal state's lock left held (p7-trace's second
+  finding; mended 2026-12-25).** `_hurd_sigstate_lock` and `_unlock`
+  choose the global state's lock by the state's "receiver of the
+  process's signals" mark; the new fault thread and the new itimer thread
+  cleared their marks after their states were listed, and a signal to the
+  process in that third of a millisecond took the global lock by the mark
+  and left it by its absence: every later lock of it waited for ever (a
+  `kill` during an exec never returned, 3 boots in 70). Now a state's mark
+  is set before the state is listed and never changed after (`hurdsig.c`'s
+  `thread_sigstate`, Joist's own `pt-sigstate-init.c`, the maker saying
+  which threads are glibc's own); the fork child's clearing went the same
+  way. A test build (`JOIST_SIG_TEST_PAUSE`) makes the two threads meet
+  inside the pair: the glibc before the mend hangs in 8 boots of 8 (`exec`
+  and `signals` modes), the mended one passes 8 of 8; two mutants, each
+  caught 4 of 4. 400 plain boots of the `exec` mode on 2 and 4 CPUs: no
+  hang, no stall.
+- **Two loose ends closed.** The kernel's `joist_destruction_pending` reads
+  `npending` and `frames_dying` but not `regions_dying`: it cannot matter,
+  since a region has at most 32 tables and the kernel's preemption point is
+  32 steps; two model tests, a `_Static_assert` and a mutation
+  (`region-end-count-not-its-own`) fail if that bound is broken. The `exec`
+  mode's "second more" in one boot of seven is the test program's own
+  watchdog (below).
+- **The owner's answers (2026-12-25).** (1) The fork bench's 14 percent is
+  accepted with the amendment: where the collection is paid, not more
+  work. (2) The test switch `JOIST_SIG_TEST_PAUSE` with its half in
+  `hurdsig.c` is accepted. (3) The kill loop's bounds say "not starved" and
+  no more; the order in which `mm` serves its callers is for a later
+  decision. (4) The `exec` mode's watchdog is to be mended (not joined, or
+  its sleep in pieces) with step 8's work. (5) The emulated boot's 4.7
+  percent is noted, not hunted. (6) Every thread's mark set before it is
+  listed (Joist's own `pt-sigstate-init.c`) is accepted. (7) A refused
+  `MM_REQ_INIT` is enough for now; `mm` saying so on the console too comes
+  with step 8. (8) `tools/phase7/mm-mutants.sh` stays its own script and
+  joins Phase 7's exit run. (9) `sig-state-for-ending`'s 4 of 30 is chance.
+  (10) The hang of p7-exec2's own programs at "killed during an exec" is the
+  same wait, which the amendment removes.
+- **Item 12, measured** (KVM, 1 CPU, medians of 10 boots, the P53 quiet,
+  2026-12-25): `posix_spawn`, `_exit` and `waitpid` **1.87 ms**; `fork`,
+  `exec`, `_exit` and `waitpid` **2.84 ms**; `fork`, `_exit` and `waitpid`
+  **1.11 ms** with 1 MiB touched and **3.14 ms** with 64 MiB (on
+  2026-12-23: 1.80, 2.82, 0.97 and 2.90; the base the same hour 1.80,
+  2.84, 0.99, 2.89). The fork's 14 percent are the amendment, and no more
+  work: the dead child is collected before `waitpid` returns (the watcher
+  at priority 200), where before the parent's next message to `mm` paid
+  for it after the bench had read its clock; from one child's death to
+  the next both take 1.17 to 1.18 ms. Linux in joist-dev2 (one level of KVM less,
+  2026-12-23): 193, 228, 75 and 101 us. GNU Mach: not measured. filesbench: as on
+  2026-12-23 (`munmap` and "mmap again" 4% and 8% above main's since item
+  4, cause not shown; a first touch of a page `mm` has moves by 20% with
+  where the compiler puts `cache_find`'s loop).
+- **Left open:** `POSIX_SPAWN_SETSID` and a direct check of badge accounts
+  (Phase 8). A handler's first write to a new page at the ceiling is still
+  refused (the reserve is for files' pages). `fork-reused-tcb-kept` is
+  still not caught. The `exec` mode's end waits up to a second for its own
+  watchdog thread (the "second more" in one boot of seven: the test
+  program's, described, not changed). The emulated `exec` boot is 4.7 percent longer with the
+  mended glibc's programs than with the ones before (not under KVM): not
+  explained.
+- **Verified** (2026-12-25): `kernel check` **exit 0**: 185
+  selftests, the IPC bench in its gate (444, 1920, 1440 cycles); the model's check
+  (448 tests in six builds), refinement (10 000 seeds) and 596
+  mutations; `kernel test` 71 of 71; `glibc/test`'s 62, `procstub`'s 92,
+  stubfs's 38 and `execstub`'s 52 mutations; the twelve mutants of
+  `mutants.sh` that touch a file this hand-off changed (11 caught in every
+  boot, `sig-state-for-ending` by chance in 4 of 30); `exec` 30 of 30 with
+  no stall, `fork` 30 of 30, `forkfill`, `signals` and `stacks` 6 of 6
+  each; glibc's signal, posix, rt and htl tests 185 and 240, io, dirent and
+  stdio-common 125 and 166, malloc 80 and 88, no test differing from
+  2026-12-23's but one that ends two ways by chance. p7-exec2's runs of
+  what neither the review nor this hand-off touched stand (mig-test's 39
