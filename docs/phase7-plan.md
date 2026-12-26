@@ -2403,3 +2403,129 @@ alone.
   stdio-common 125 and 166, malloc 80 and 88, no test differing from
   2026-12-23's but one that ends two ways by chance. p7-exec2's runs of
   what neither the review nor this hand-off touched stand (mig-test's 39
+
+### Step 8: the design of the client-recovery skeleton (2026-12-26, accepted)
+
+What the plan asks (choice 9): the module in `sysdeps/joist`, a record per
+description, the classification table, and a reconnect entry point that
+returns the POSIX error until Phase 9; every descriptor glibc opens gets its
+record from the first. `docs/client-recovery.md` (accepted 2026-10-01) has
+the rules; this step builds their client half and nothing that restarts.
+
+**1. The module: `glibc/sysdeps/joist/joist-recover.{c,h}`.** It owns the
+records, the table and the entry point (client-recovery §7: one module, not
+scattered). glibc's own files call it from four places only: where a
+description is made (`open`, `openat`, `dup`/`dup2`/`fcntl(F_DUPFD)`, the
+cwd and root at start), where one goes (`close`, the last reference), where
+the offset changes (the `io_read`, `io_write`, `io_seek` replies), and
+where an RPC on a descriptor finds its server gone (below, 5).
+
+**2. The record, one per description.** Within a process a description is
+one port name (one name per port, step 4 part 2; `dup` takes another
+reference on the same name), so the table is keyed by that name and
+reference-counted by the descriptors that share it. Fields, as §2 and §4.1
+list them:
+- the reconnect key: the path from the process's root, made at open from
+  the directory's own record and the name looked up (so `openat` and a
+  relative path work), and the file's `st_ino` and `st_gen` (§3.1);
+- the open flags, and the open modes last set (`io_set_all_openmodes`);
+- the offset last reported (3);
+- the auth state: the identity it was opened under. Empty until Phase 8
+  brings `auth`; the field is there so nothing moves later;
+- the class (§3): recoverable for regular files and directories,
+  unrecoverable for a file unlinked while open (`O_TMPFILE`, `tmpfile`),
+  best-effort and unrecoverable for the kinds Phase 8-10 bring (pipes,
+  sockets), each with its POSIX error.
+Bounded: one record per descriptor at most, in a table glibc allocates
+with the descriptor table; a path longer than `PATH_MAX`, or an open that
+can't get its record, gives the description the class unrecoverable,
+never a failed `open`. `st_gen` costs one `io_stat` per open: measured
+(open, then `close`, against the base); if it costs more than 10 percent
+the question comes back before Phase 8.
+
+**3. The offset: the decided protocol change (§4.1), now.** `io_read`,
+`io_write` and `io_seek` replies carry the resulting offset (a change to
+the Hurd's `io.defs`, kept as a patch beside glibc's, as §4.1 decided).
+Every implementer on Joist today is ours: `stubfs` and `pagertr` (its
+`trivfs_S_io_read`); Phase 8's ext2fs gets it as it is ported. Done now
+because there are two implementers, not forty. **The
+other way**, for the owner: no protocol change; the record counts the
+bytes each call moved from the last `io_seek` reply. Exact for a
+description one process uses and not `O_APPEND`, wrong for an append
+(where the server puts the bytes) and for a description shared after
+`fork`. That would amend §4.1; I don't recommend it.
+
+**4. `fork` and `exec`.** `fork`: the child's memory is a copy, so its
+records are a copy; each process keeps its own "last reported" offset.
+The race of §4 item 2 (two processes reconnecting one description, the
+loser adopting the winner's result) needs something both can see, which
+is the restarted server or DS: Phase 9, written down here so it is not
+lost. `exec`: the new program gets the descriptors' ports, not glibc's
+memory. **Proposed: no records through `exec` in this step.** An inherited
+description starts with a record that says so (its class unrecoverable,
+"inherited across exec", its `st_ino`/`st_gen` from one `io_stat` at the
+start). Phase 8 replaces `execstub` with the Hurd's exec server, and that
+is where the records should travel (in the exec request beside the
+descriptor table): designing the carrying now for `execstub` would be
+done twice. §4 item 3 already makes some inherited descriptions
+unrecoverable; this makes all of them so until Phase 8.
+
+**5. The entry point.** Upstream glibc, when an RPC on a descriptor
+finds its server gone (`MACH_SEND_INVALID_DEST`, `MIG_SERVER_DIED`),
+raises `SIGLOST` (`_hurd_fd_error`: its default action ends the process)
+and returns the Mach error. Joist's copy calls `__joist_recover (record,
+err)` instead, which until Phase 9 returns the class's POSIX error: `EIO`
+for recoverable and best-effort (no restarter yet; §6's "never fake
+transparency"), `ESTALE` and `ECONNRESET` where §3 says so; **no
+`SIGLOST`** (client-recovery §6: the application sees a POSIX error;
+POSIX ranks above the Hurd's own signal, and a process killed for its
+file server's death could not be recovered in Phase 9 at all). One place, so
+Phase 9 replaces its body and nothing else. It is the reconnect's state
+machine's start: bounded, interruptible (§6), and it holds no lock across
+an RPC. The cwd and root ports go the same way (§3).
+
+**6. The classification table: `glibc/sysdeps/joist/rpc-class.def`.** One
+line per routine of every `.defs` file glibc's Joist build compiles: the
+routine, its class (idempotent, conditional with its condition,
+non-idempotent, n/a), as `docs/rpc-idempotency.md` has them. **Unclassified
+is a build error** (§5): a script run by glibc's Joist build lists the
+routines `joistmig` generated and fails on any not in the table, or in
+the table and not generated. `docs/rpc-idempotency.md` is checked
+against it by the same script. `__joist_recover` reads the class of the
+call that failed (lost reply on a non-idempotent call: `EIO`, §5).
+
+**7. With it, the two things deferred to step 8** (the owner, 2026-12-25):
+the `exec` mode's watchdog not joined (or its sleep in pieces of 10 ms),
+and `mm` saying on the console why it refused `MM_REQ_INIT`.
+
+**Tests.** Host tests (`glibc/test`): the table's life (open, `dup`,
+`close`, `fork`'s copy, the last reference), paths made from `openat`,
+the bounds (`PATH_MAX`, the table full: unrecoverable, never a failed
+open), the offset from each reply, the entry point's error for each class
+and for a lost reply by class; mutations of each. The build check: a
+routine removed from `rpc-class.def` fails the build, shown. On Joist: a
+selftest (`recover` mode of glibctest, with `stubfs`) that reads and seeks
+a file, checks its record (path, `st_gen`, offset, class), then has the
+root kill `stubfs`: `read` returns `EIO`, not `EIEIO`, the cwd the same,
+on 1, 2 and 4 CPUs, KVM and emulated; the offset reported by `stubfs` and
+`pagertr` checked against `lseek`. glibc's test
+sets against step 7's figures, every difference explained. Measured: open
+and close, read and write of 4 KiB, against step 7's base.
+
+**Not in this step:** restarting anything (Phase 9), DS, the race between
+processes (Phase 9), records through `exec` (Phase 8, proposed above),
+record locks (unrecoverable by §3; nothing to record), `mmap`ped files
+(settled by 0033: `SIGBUS` when the pager dies).
+
+**Accepted by the owner (2026-12-26), with each recommendation:** the
+`io.defs` change now; no records through `exec` until Phase 8; `st_gen`
+by one `io_stat` per open, with the 10 percent line; `EIO` and no
+`SIGLOST` for a dead file server.
+
+**The questions as they were put:** (1) the offset: the decided `io.defs` change
+now (recommended), or counting on the client (an amendment of §4.1)?
+(2) records through `exec`: deferred to Phase 8's exec server
+(recommended), or carried now through `execstub`? (3) `st_gen` by one
+`io_stat` per open, measured, with the 10 percent line? (4) a dead file
+server: `EIO` and no `SIGLOST` (recommended), or the Hurd's `SIGLOST`
+kept?
