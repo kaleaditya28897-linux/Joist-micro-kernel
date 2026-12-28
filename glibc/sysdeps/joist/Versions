@@ -47,5 +47,8 @@ libc {
     __joist_sig_prepare; __joist_sig_poll;
     __joist_sig_end_rpc;
     __joist_sig_poll_port;
+    # Client-side recovery (joist-recover.c; Phase 7 step 8): a record as
+    # a test reads it, and the two hooks' functions.
+    __joist_recover_get; __joist_recover_fd; __joist_recover_port;
   }
 }

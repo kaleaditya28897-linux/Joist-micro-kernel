@@ -59,6 +59,7 @@ int signals_mode(const char *mode);
 int stacks_mode(const char *mode);
 int fork_mode(const char *mode);
 int exec_mode(int argc, char **argv);
+int recover_mode(int argc, char **argv);
 
 static void check(int ok, const char *what)
 {
@@ -397,6 +398,11 @@ int main(int argc, char **argv)
     /* (Before "fork": a second program has arguments of its own.) */
     if (argc >= 2 && strncmp(argv[1], "exec", 4) == 0) {
         return exec_mode(argc, argv);
+    }
+    /* (Phase 7 step 8: the client-recovery skeleton; "recoverchild" is its
+     * second program.) */
+    if (argc >= 2 && strncmp(argv[1], "recover", 7) == 0) {
+        return recover_mode(argc, argv);
     }
     if (argc == 2 && strncmp(argv[1], "fork", 4) == 0) {
         return fork_mode(argv[1]);

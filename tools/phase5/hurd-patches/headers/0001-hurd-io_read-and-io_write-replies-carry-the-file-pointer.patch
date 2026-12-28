@@ -1,0 +1,79 @@
+hurd: io_read and io_write replies carry the file pointer
+
+Joist, Phase 7 step 8 (docs/client-recovery.md 4.1, accepted 2026-10-01;
+docs/phase7-plan.md, step 8's design, point 3).  The description's file
+pointer lives in the server; a client that is to restore it in a server
+that was restarted must have been told it.  io_read and io_write get one
+more out parameter, NEW_OFFSET: the object's file pointer as the call
+left it (a call at an explicit offset leaves it where it was), or -1 for
+an object that has none.  io_seek's NEWP is that already and is not
+changed.  The requests are as they were; the two replies are longer by
+one loff_t; io_reply.defs' io_read_reply and io_write_reply, which
+send those replies apart from their requests, follow.
+
+Applied to the Hurd's installed headers and to its source by
+tools/phase5/patches-apply.sh (glibc-cross.sh, hurd-libs.sh,
+tools/mig-test/run.sh), never by hand.
+---
+--- a/hurd/io.defs
++++ b/hurd/io.defs
+@@ -38,25 +38,35 @@
+    given user should not have more than one outstanding io_write on an
+    object at a time; servers implement congestion control by delaying
+    responses to io_write.  Servers may drop data (returning ENOBUFS)
+-   if they recevie more than one write when not prepared for it.  */
++   if they recevie more than one write when not prepared for it.
++   NEW_OFFSET is the object maintained file pointer as the call left
++   it (unchanged by a write at an explicit offset), or -1 if the object
++   has none: a client keeps it to restore the pointer in a server that
++   was restarted.  */
+ routine io_write (
+ 	io_object: io_t;
+ 	RPT
+ 	data: data_t SCP;
+ 	offset: loff_t;
+-	out amount: vm_size_t);
++	out amount: vm_size_t;
++	out new_offset: loff_t);
+ 
+ /* Read data from an IO object.  If offset is -1, read from the object
+    maintained file pointer.  If the object is not seekable, offset is
+-   ignored.  The amount desired to be read is in AMOUNT.  */
++   ignored.  The amount desired to be read is in AMOUNT.  NEW_OFFSET
++   is the object maintained file pointer as the call left it (unchanged
++   by a read at an explicit offset), or -1 if the object has none.  */
+ routine io_read (
+ 	io_object: io_t;
+ 	RPT
+ 	out data: data_t, dealloc;
+ 	offset: loff_t;
+-	amount: vm_size_t);
++	amount: vm_size_t;
++	out new_offset: loff_t);
+ 
+-/* Change current read/write offset */
++/* Change current read/write offset.  NEWP is the object maintained
++   file pointer as the call left it: with io_read's and io_write's
++   NEW_OFFSET, every reply that moves the pointer reports it.  */
+ routine io_seek (
+ 	io_object: io_t;
+ 	RPT
+--- a/hurd/io_reply.defs
++++ b/hurd/io_reply.defs
+@@ -34,12 +34,14 @@
+ simpleroutine io_write_reply (
+ 	reply: reply_port_t;
+ 	RETURN_CODE_ARG;
+-	amount: vm_size_t);
++	amount: vm_size_t;
++	new_offset: loff_t);
+ 
+ simpleroutine io_read_reply (
+ 	reply: reply_port_t;
+ 	RETURN_CODE_ARG;
+-	data: data_t);
++	data: data_t;
++	new_offset: loff_t);
+ 
+ simpleroutine io_seek_reply (
+ 	reply: reply_port_t;

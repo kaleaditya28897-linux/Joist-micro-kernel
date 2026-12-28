@@ -94,6 +94,15 @@ endif
 ifeq ($(subdir),hurd)
 routines += joist-exec
 endif
+# hurdexec.c includes htl's pt-internal.h, which includes sem_t-align.h, a
+# header csu/ generates into the build's root, and hurd/ is made before
+# csu/: a build from nothing stopped at hurdexec.o (found by Phase 7 step
+# 8's fresh build; a work directory that had the header from an earlier
+# build did not show it).  hurd/ generates it too, from csu's file.
+ifeq ($(subdir),hurd)
+gen-as-const-headers += sem_t-align.sym
+vpath sem_t-align.sym $(..)csu
+endif
 
 # Where a fork's time goes (joist-forktime.h; Phase 7 step 7, the design's
 # item 10): `make JOIST_FORK_TIMING=yes' builds the stamps in.  Off by
@@ -102,4 +111,33 @@ ifeq ($(JOIST_FORK_TIMING),yes)
 CFLAGS-_Fork.c += -DJOIST_FORK_TIMING
 CFLAGS-_exit.c += -DJOIST_FORK_TIMING
 CFLAGS-joist-stack.c += -DJOIST_FORK_TIMING
+endif
+
+# Client-side recovery, the skeleton (joist-recover.c; Phase 7 step 8):
+# the records of the open descriptions, the classification of the RPCs
+# (rpc-class.def) and the entry point, libc's, beside the descriptors.
+ifeq ($(subdir),hurd)
+routines += joist-recover
+endif
+# Where an RPC on a descriptor, or on the current or the root directory,
+# finds its server gone: the hooks of hurd/fd.h's _hurd_fd_error and of
+# hurdinit.c's _hurd_ports_use (glibc-patches/0014) are the module's, in
+# every file that has them.
+CPPFLAGS += -D_HURD_FD_SERVER_GONE=__joist_recover_fd \
+	    -D_HURD_PORT_SERVER_GONE=__joist_recover_port
+
+# Every routine MIG generated a stub for has a line in rpc-class.def, and
+# every line a stub; and docs/rpc-idempotency.md says the same
+# (rpc-class-check.sh; JOIST_RPC_DOC names the document, which is not in
+# glibc's source: tools/phase5/glibc-cross.sh sets it, and without it that
+# half is left to glibc/test).  Unclassified is a build error: the check
+# runs before joist-recover.c is compiled, every time, once hurd's stubs
+# are generated (mach's are: its directory is built first).
+ifeq ($(subdir),hurd)
+.PHONY: joist-rpc-class-check
+joist-rpc-class-check: $(patsubst %,$(objpfx)%.c,$(filter RPC_%,$(routines)))
+	$(SHELL) $(..)sysdeps/joist/rpc-class-check.sh \
+	  $(..)sysdeps/joist/rpc-class.def $(objpfx) $(common-objpfx)mach
+$(foreach o,$(all-object-suffixes),$(objpfx)joist-recover$o): \
+  | joist-rpc-class-check
 endif

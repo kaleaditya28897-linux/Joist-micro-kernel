@@ -676,7 +676,12 @@ kern_return_t S_file_chmod(stubfs_open_t f, mode_t mode)
 
 /* ---- io.defs ---- */
 
-kern_return_t S_io_read(stubfs_open_t o, data_t *data, mach_msg_type_number_t *cnt, loff_t offset, vm_size_t amount)
+/* io_read's and io_write's new_offset (Phase 7 step 8; the Hurd's io.defs
+ * as tools/phase5/hurd-patches changes it): the open's file pointer as the
+ * call left it, for the client's recovery record. A call at an explicit
+ * offset leaves the pointer, and reports it, where it was. */
+kern_return_t S_io_read(stubfs_open_t o, data_t *data, mach_msg_type_number_t *cnt, loff_t offset, vm_size_t amount,
+                        loff_t *new_offset)
 {
     ENTER(o);
     struct peropen *po = o->po;
@@ -718,6 +723,7 @@ kern_return_t S_io_read(stubfs_open_t o, data_t *data, mach_msg_type_number_t *c
     if (offset == -1) {
         po->off += (loff_t)k;
     }
+    *new_offset = po->off;
     if (!(po->flags & O_NOATIME)) {
         now(&n->atime);
     }
@@ -725,7 +731,7 @@ kern_return_t S_io_read(stubfs_open_t o, data_t *data, mach_msg_type_number_t *c
 }
 
 kern_return_t S_io_write(stubfs_open_t o, const_data_t data, mach_msg_type_number_t cnt, loff_t offset,
-                         vm_size_t *amount)
+                         vm_size_t *amount, loff_t *new_offset)
 {
     ENTER(o);
     struct peropen *po = o->po;
@@ -754,6 +760,7 @@ kern_return_t S_io_write(stubfs_open_t o, const_data_t data, mach_msg_type_numbe
         if (offset == -1) {
             po->off = at + (loff_t)cnt;
         }
+        *new_offset = po->off;
     }
     pthread_mutex_unlock(&lock);
     if (p != NULL) {

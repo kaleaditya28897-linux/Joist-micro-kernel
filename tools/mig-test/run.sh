@@ -41,6 +41,10 @@ sysroot() {
         rm -rf "$W/x"
         touch "$W/sysroot/.done"
     fi
+    # Joist's patches to the Hurd's headers (io.defs: Phase 7 step 8), as
+    # glibc's build has them.
+    sh "$repo/tools/phase5/patches-apply.sh" "$W/sysroot/usr/include/x86_64-gnu" \
+        "$repo"/tools/phase5/hurd-patches/headers/*.patch
 }
 
 R=$W/sysroot/usr/include

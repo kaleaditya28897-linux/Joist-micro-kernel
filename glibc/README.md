@@ -67,9 +67,39 @@ Mach's `.defs` (`mach_port_allocate.c`, `RPC_mach_port_mod_refs.c`, ...).
   returns EINTR; `joist-intr.{c,h}`: a thread stopped (or deferred) as the
   signal thread will, and libports' cancel; a lock's futex wait goes on
   after an abort, `gsync_wait_intr`'s returns `KERN_INTERRUPTED`.
+- Phase 7 step 8, the client-recovery skeleton (`docs/phase7-plan.md`,
+  choice 9 and step 8's design; `docs/client-recovery.md`):
+  `sysdeps/joist/joist-recover.{c,h}`: a record for each open file
+  description (keyed by its port name, counted by its descriptors): its
+  path from the process's root (built from the directory's own record:
+  `open`, `openat`, the current directory), flags and open modes, the
+  offset the server last reported, `st_ino` and `st_gen` (one `io_stat` at
+  the open), an empty slot for the identity it was opened under, and its
+  class. The first part (the table, the paths, the classes, the entry
+  point's verdict) is plain C, tested on the host (`test/test_recover.c`);
+  the second is libc's: the lock, the `io_stat`, and the places glibc
+  calls it from, each a Joist copy of the Hurd's file with one or two
+  lines added (`open.c`, `open_nocancel.c`, `openat.c`,
+  `openat_nocancel.c`, `intern-fd.c`, `dup3.c`, `fcntl.c`, `fd-close.c`,
+  `close_range.c`, `lseek64.c`, `sendfile64.c`, `hurdchdir.c`,
+  `hurdfchdir.c`; `fd-read.c` and `fd-write.c` were Joist's already). The
+  entry point `__joist_recover (record, err)` is reached from
+  `_hurd_fd_error` and `_hurd_ports_use` (two hooks:
+  `tools/phase5/glibc-patches/0014`) when an RPC finds its server gone:
+  until something restarts (Phase 9) it returns the POSIX error of the
+  record's class (`EIO`; `ESTALE`, `ECONNRESET`), and no `SIGLOST` is
+  raised. `rpc-class.def`: the idempotency class of every routine MIG
+  generates a stub for, checked by the build against the stubs and
+  against `docs/rpc-idempotency.md` (`rpc-class-check.sh`). The Hurd's
+  `io.defs` is patched (`tools/phase5/hurd-patches/`): `io_read`'s and
+  `io_write`'s replies carry the file pointer. The module starts from a
+  constructor, not from glibc's start-up hooks: those run before a static
+  program's IFUNCs are resolved.
 - `test/`: host tests (`make check`: the futex queues with real threads on
   an exact emulation of Joist's notifications, aborts included, the
   buckets' locks counted as critical sections; the critical-section count
   with a POSIX signal handler playing the signal thread (`test_crit.c`);
-  and the reservations against their model, under ASan, UBSan, MSan and
-  TSan), mutations (`make mutate`) and CBMC proofs (`make cbmc`).
+  the reservations against their model; and the recovery records
+  (`test_recover.c`), under ASan, UBSan, MSan and TSan; the RPCs' table
+  against the document), mutations (`make mutate`) and CBMC proofs
+  (`make cbmc`).

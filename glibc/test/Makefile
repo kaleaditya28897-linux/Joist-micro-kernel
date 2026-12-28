@@ -2,7 +2,9 @@
 # Host tests of Joist's files for glibc (../sysdeps/joist), Phase 5 step 7:
 # the futex queues (test_gsync.c) and the address reservations (test_vm.c);
 # Phase 7 step 3: the critical-section count (test_crit.c), and the
-# buckets' locks as critical sections (test_gsync.c, crit_host.h).
+# buckets' locks as critical sections (test_gsync.c, crit_host.h); Phase 7
+# step 8: the client-recovery skeleton (test_recover.c) and the RPCs'
+# classification against the document (rpc-class-check.sh).
 #
 #   make           the tests, plain build
 #   make check     ... and under ASan, UBSan, MSan and TSan
@@ -28,6 +30,9 @@ CRIT     := test_crit.c
 SIGNALS  ?= 200000
 VM       := $(SRC_DIR)/joist-vm.c test_vm.c
 VM_SMALL := -DJV_MAX=6u -DJV_USER_PAGES=64ull -DJV_LO=8ull -DJV_HI=48ull
+RECOVER  := $(SRC_DIR)/joist-recover.c test_recover.c
+# The document the RPCs' table is checked against.
+RPC_DOC  ?= ../../docs/rpc-idempotency.md
 
 VARIANTS := plain asan ubsan msan tsan
 SAN_plain :=
@@ -36,7 +41,7 @@ SAN_ubsan := -fsanitize=undefined -fsanitize-trap=undefined
 SAN_msan  := -fsanitize=memory -fsanitize-memory-track-origins
 SAN_tsan  := -fsanitize=thread
 
-.PHONY: all test check mutate cbmc clean $(VARIANTS)
+.PHONY: all test check mutate cbmc clean rpc-class $(VARIANTS)
 
 all: test
 
@@ -50,15 +55,24 @@ $(BUILD)/$(1)/test-crit: $(CRIT) $(SRC_DIR)/joist-thread.h $(SRC_DIR)/joist-gsyn
 $(BUILD)/$(1)/test-vm: $(VM) $(SRC_DIR)/joist-vm.h $(SRC_DIR)/joist-sys.h
 	@mkdir -p $$(@D)
 	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(VM_SMALL) $(SAN_$(1)) $(VM) -o $$@
-$(1): $(BUILD)/$(1)/test-gsync $(BUILD)/$(1)/test-vm $(BUILD)/$(1)/test-crit
+$(BUILD)/$(1)/test-recover: $(RECOVER) $(SRC_DIR)/joist-recover.h $(SRC_DIR)/rpc-class.def
+	@mkdir -p $$(@D)
+	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(SAN_$(1)) $(RECOVER) -o $$@
+$(1): $(BUILD)/$(1)/test-gsync $(BUILD)/$(1)/test-vm $(BUILD)/$(1)/test-crit $(BUILD)/$(1)/test-recover
 	./$(BUILD)/$(1)/test-gsync $$(SEEDS) $$(THREADS)
 	./$(BUILD)/$(1)/test-vm
 	./$(BUILD)/$(1)/test-crit $$(SIGNALS)
+	./$(BUILD)/$(1)/test-recover
 endef
 $(foreach v,$(VARIANTS),$(eval $(call variant,$(v))))
 
-test: plain
-check: $(VARIANTS)
+# The table's own rules, and its classes against the document's (the
+# stubs MIG generates are glibc's build's to compare: sysdeps/joist/Makefile).
+rpc-class:
+	JOIST_RPC_DOC=$(RPC_DOC) sh $(SRC_DIR)/rpc-class-check.sh $(SRC_DIR)/rpc-class.def
+
+test: plain rpc-class
+check: $(VARIANTS) rpc-class
 
 mutate:
 	@sh mutate.sh "$(CC)"

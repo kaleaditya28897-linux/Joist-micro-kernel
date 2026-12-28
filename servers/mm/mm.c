@@ -790,6 +790,16 @@ static int pager_msg(uint64_t b, const struct j_msg *in, struct j_msg *out)
     return maybe_wait(e, tok, out);
 }
 
+/* Why MM_REQ_INIT was refused, for the console (Phase 7 step 8, the
+ * owner's of 2026-12-25: the root sees a number; whoever reads the log
+ * sees which step of the start failed). */
+static const char *init_why = "";
+static uint64_t init_refused(uint64_t e, const char *why)
+{
+    init_why = why;
+    return e;
+}
+
 /* At MM_REQ_INIT: the leaves, the reply objects, the dead-name
  * notification, the helpers, each running (it calls in at once and waits
  * there until there is work), the endpoint's no-senders bound to that
@@ -798,28 +808,30 @@ static uint64_t helpers_start(void)
 {
     if (j_cspace_grow(MM_S_REPLY / 128u) != J_OK || j_cspace_grow(MM_S_REPLY / 128u + 1u) != J_OK ||
         j_cspace_grow(MM_S_FILE / 128u) != J_OK || j_cspace_grow(MM_S_PFILE / 128u) != J_OK) {
-        return MM_E_NOMEM;
+        return init_refused(MM_E_NOMEM, "no leaf of its capability space for the reply objects or the files");
     }
     for (uint32_t i = 0; i < MM_REPLIES; i++) {
         if (j_obj_create(J_REPLY, MM_S_REPLY + i) != J_OK) {
-            return MM_E_NOMEM;
+            return init_refused(MM_E_NOMEM, "a reply object could not be made");
         }
     }
     if (j_ipc_buffer(mbuf) != J_OK || j_obj_create(J_NOTIFICATION, MM_S_DEADN) != J_OK ||
         j_recv_slots(MM_S_RX, J_SLOT_NONE, 1) != J_OK) {
-        return MM_E_NOMEM;
+        return init_refused(MM_E_NOMEM, "its IPC buffer, its notification or its receive slot could not be set up");
     }
     /* The endpoint's no-senders bound to the notification's last bit: the
      * watcher hears of a task gone. Without it mm must not run (a pending
      * task would outlive its maker until some unrelated message): INIT
      * fails and mm stays not ready. */
     if (j_cap_mint(MM_S_DEADN, MM_S_NTMP, J_R_SEND, MM_GONE_BIT) != J_OK) {
-        return MM_E_NOMEM;
+        return init_refused(MM_E_NOMEM, "the notification's capability for no-senders could not be minted");
     }
     uint64_t be = j_bind_nosenders(MM_S_EP, MM_S_NTMP);
     (void)j_cap_delete(MM_S_NTMP);
     if (be != J_OK) {
-        return MM_E_KERNEL;
+        return init_refused(MM_E_KERNEL,
+                            "its endpoint's no-senders could not be bound to its notification (bind_nosenders): "
+                            "it would not hear of a task gone");
     }
     mm_set_pops(&M, &pops);
     for (unsigned h = 0; h < MM_HELPERS; h++) {
@@ -828,7 +840,7 @@ static uint64_t helpers_start(void)
             j_thread_spawn(MM_S_SELF, H_THREAD(h), (uint64_t)(uintptr_t)helper_entry[h], sp) != J_OK ||
             j_sc_create(H_SC(h), MM_FALLBACK_PRIO, MM_HELPER_BUDGET, MM_HELPER_PERIOD) != J_OK ||
             j_sc_bind(H_SC(h), H_THREAD(h)) != J_OK) {
-            return MM_E_NOMEM;
+            return init_refused(MM_E_NOMEM, "a helper thread could not be made");
         }
     }
     uint64_t wsp = (uint64_t)(uintptr_t)(wstack + HELPER_STACK - 8u);
@@ -836,7 +848,7 @@ static uint64_t helpers_start(void)
         j_thread_spawn(MM_S_SELF, W_THREAD, (uint64_t)(uintptr_t)watcher, wsp) != J_OK ||
         j_sc_create(W_SC, MM_FALLBACK_PRIO, MM_WATCHER_BUDGET, MM_WATCHER_PERIOD) != J_OK ||
         j_sc_bind(W_SC, W_THREAD) != J_OK) {
-        return MM_E_NOMEM;
+        return init_refused(MM_E_NOMEM, "the watcher thread could not be made");
     }
     return MM_OK;
 }
@@ -847,34 +859,36 @@ static uint64_t helpers_start(void)
 static uint64_t init(void)
 {
     if (ready) {
-        return MM_E_STATE;
+        /* (No line on the console: every root asks a second time, to see
+         * it refused, and a started mm has nothing to say of its start.) */
+        return init_refused(MM_E_STATE, 0);
     }
     uint64_t n = j_frame_pages(MM_S_POOL);
     if (n == 0 || n > MM_PAGES) {
-        return MM_E_RANGE;
+        return init_refused(MM_E_RANGE, "no pool frame, or one of more pages than it was built for (MM_PAGES)");
     }
     for (uint64_t off = 0; off < n; off += MM_SPAN) {
         uint64_t k = n - off < MM_SPAN ? n - off : MM_SPAN;
         if (j_map_run(MM_S_POOL, off, k, MM_S_SELF, MM_POOL_VA / J_PAGE + off, J_MAP_W) != J_OK) {
-            return MM_E_KERNEL;
+            return init_refused(MM_E_KERNEL, "the pool could not be mapped into its own space");
         }
     }
     mm_init(&M, &kops);
     if (mm_add_frame(&M, MM_S_POOL, n) != MM_OK) {
-        return MM_E_NOMEM;
+        return init_refused(MM_E_NOMEM, "the pool could not be taken on (no room for its map)");
     }
     tables_left = j_frame_pages(MM_S_TABLES);
     /* A table run for every task record (0028, found in Phase 5 step 4):
      * with fewer, a fork bomb could spend them all below its tree's task
      * ceiling, and no other tree could make a task. */
     if (tables_left < (uint64_t)MM_MAX_TASKS * MM_TABLE_PAGES + 1u) {
-        return MM_E_NOMEM;
+        return init_refused(MM_E_NOMEM, "fewer pages for page tables than a run for every task record");
     }
     /* The second leaf, for the tasks mm makes (MM_S_CHILD on), and the
      * third, for its region capabilities (MM_S_REGION on). */
     if (j_cspace_grow(MM_S_CHILD / 128u) != J_OK || j_cspace_grow(MM_S_REGION / 128u) != J_OK ||
         j_cspace_grow(MM_S_GROW / 128u) != J_OK) {
-        return MM_E_NOMEM;
+        return init_refused(MM_E_NOMEM, "no leaf of its capability space for the tasks it makes or their regions");
     }
     M.kreg_slot = MM_S_REGION;
     uint64_t e = helpers_start();
@@ -1231,6 +1245,14 @@ static int handle(const struct j_msg *in, struct j_msg *out)
         switch (r0) {
         case MM_REQ_INIT:
             out->r[0] = init();
+            if (out->r[0] != MM_OK && init_why != 0) {
+                /* The root has the number; the console the reason. */
+                j_puts("mm: MM_REQ_INIT refused (");
+                j_putu(out->r[0]);
+                j_puts("): ");
+                j_puts(init_why);
+                j_puts("\n");
+            }
             return 1;
         case MM_REQ_ADOPT:
             out->r[0] = ready ? adopt(in->r[1], &out->r[1]) : MM_E_STATE;

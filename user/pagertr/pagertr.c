@@ -274,17 +274,41 @@ kern_return_t trivfs_S_io_map(struct trivfs_protid *cred, mach_port_t reply, mac
     return 0;
 }
 
+/* An open's file pointer (Phase 7 step 8: io.defs' replies report it, and a
+ * client's recovery record keeps what they say). In the peropen's hook, as
+ * a number: 0 at the open (libtrivfs's open.c), shared by the open's
+ * duplicates as a file pointer is. */
+static pthread_mutex_t fp_lock = PTHREAD_MUTEX_INITIALIZER;
+static off_t fp_get(struct trivfs_protid *cred)
+{
+    pthread_mutex_lock(&fp_lock);
+    off_t at = (off_t)(uintptr_t)cred->po->hook;
+    pthread_mutex_unlock(&fp_lock);
+    return at;
+}
+static void fp_set(struct trivfs_protid *cred, off_t at)
+{
+    pthread_mutex_lock(&fp_lock);
+    cred->po->hook = (void *)(uintptr_t)at;
+    pthread_mutex_unlock(&fp_lock);
+}
+
 kern_return_t trivfs_S_io_read(struct trivfs_protid *cred, mach_port_t reply, mach_msg_type_name_t reply_type,
-                               data_t *data, mach_msg_type_number_t *data_len, off_t offs, vm_size_t amount)
+                               data_t *data, mach_msg_type_number_t *data_len, off_t offs, vm_size_t amount,
+                               off_t *new_offs)
 {
     if (!cred) {
         return EOPNOTSUPP;
     }
+    /* (io.defs' new_offset: the file pointer as the call leaves it; a read
+     * at an offset of its own leaves it where it was) */
+    *new_offs = fp_get(cred);
     if (!(cred->po->openmodes & O_READ)) {
         return EBADF;
     }
-    if (offs < 0) {
-        offs = 0; /* (no file pointer: the client reads at offsets) */
+    int at_pointer = offs < 0;
+    if (at_pointer) {
+        offs = *new_offs;
     }
     uint64_t at = (uint64_t)offs;
     char *out = *data;
@@ -336,6 +360,10 @@ kern_return_t trivfs_S_io_read(struct trivfs_protid *cred, mach_port_t reply, ma
     }
     *data = out;
     *data_len = n;
+    if (at_pointer) {
+        fp_set(cred, (off_t)(at + n));
+        *new_offs = (off_t)(at + n);
+    }
     return 0;
 }
 
@@ -383,16 +411,18 @@ static error_t control(const struct ptr_ctl *c)
 
 kern_return_t trivfs_S_io_write(struct trivfs_protid *cred, mach_port_t reply, mach_msg_type_name_t replytype,
                                 const_data_t data, mach_msg_type_number_t datalen, off_t offs,
-                                vm_size_t *amount)
+                                vm_size_t *amount, off_t *new_offs)
 {
     if (!cred) {
         return EOPNOTSUPP;
     }
+    *new_offs = fp_get(cred);
     if (!(cred->po->openmodes & O_WRITE)) {
         return EBADF;
     }
-    if (offs < 0) {
-        offs = 0;
+    int at_pointer = offs < 0;
+    if (at_pointer) {
+        offs = *new_offs;
     }
     uint64_t at = (uint64_t)offs;
     if (at == PTR_CTL) {
@@ -417,6 +447,10 @@ kern_return_t trivfs_S_io_write(struct trivfs_protid *cred, mach_port_t reply, m
         return err;
     }
     *amount = n;
+    if (at_pointer) {
+        fp_set(cred, (off_t)(at + n));
+        *new_offs = (off_t)(at + n);
+    }
     return 0;
 }
 
@@ -441,7 +475,17 @@ kern_return_t trivfs_S_io_seek(struct trivfs_protid *cred, mach_port_t reply, ma
     if (!cred) {
         return EOPNOTSUPP;
     }
-    *new_offs = offs; /* (no file pointer kept) */
+    off_t at = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? fp_get(cred) : -1;
+    if (whence == SEEK_END) {
+        pthread_mutex_lock(&lock);
+        at = (off_t)size;
+        pthread_mutex_unlock(&lock);
+    }
+    if (at < 0 || offs < -at) {
+        return EINVAL;
+    }
+    fp_set(cred, at + offs);
+    *new_offs = at + offs;
     return 0;
 }
 

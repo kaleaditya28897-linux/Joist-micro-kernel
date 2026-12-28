@@ -323,6 +323,9 @@ mig_call (uint32_t port, struct joist_mig_msg *m, uint64_t timeout, int intr,
 
   if (m->ncaps > JOIST_MIG_CAPS || m->len > JOIST_MIG_BUF_WORDS)
     return MACH_SEND_INVALID_HEADER;	/* more than a message holds */
+  /* The routine's id, which the reply overwrites: kept for a call that
+     finds its server gone (below).  */
+  uint32_t id = joist_mig_code (m);
   uint64_t *buf = ipc_buffer ();
   if (buf == NULL)
     return MACH_SEND_NO_BUFFER;
@@ -444,7 +447,14 @@ mig_call (uint32_t port, struct joist_mig_msg *m, uint64_t timeout, int intr,
       return EINTR;
     }
   if (err != KERN_SUCCESS)
-    return err;
+    {
+      /* Its server gone, before the request was sent or with its reply
+	 lost: which call it was, for the client-recovery module (Phase 7
+	 step 8; joist-thread.h's gone_id).  */
+      if (err == MACH_SEND_INVALID_DEST || err == MIG_SERVER_DIED)
+	self->gone_id = id;
+      return err;
+    }
   m->ncaps = got;
   m->len = len;
   (void) joist_mig_nulls_in (m);	/* the reply's null ports back in place */

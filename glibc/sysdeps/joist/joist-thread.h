@@ -153,6 +153,11 @@ struct joist_thread
      of the process's signals (pt-sigstate-init.c), so that mark never
      changes on a state already on the list.  */
   uint32_t sig_own_thread;
+  /* The message id of this thread's last Call that found its server gone
+     (MACH_SEND_INVALID_DEST or MIG_SERVER_DIED: joist-mig.c's mig_call;
+     Phase 7 step 8).  The client-recovery module reads it for the class
+     of the call that failed (joist-recover.c's __joist_recover).  */
+  uint32_t gone_id;
 };
 
 /* A thread's signal state, made (if it has none) a receiver of the

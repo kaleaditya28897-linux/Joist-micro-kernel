@@ -2529,3 +2529,112 @@ now (recommended), or counting on the client (an amendment of §4.1)?
 `io_stat` per open, measured, with the 10 percent line? (4) a dead file
 server: `EIO` and no `SIGLOST` (recommended), or the Hurd's `SIGLOST`
 kept?
+
+(Written here; the plan in the tree is not edited.)
+
+### Step 8: the client-recovery skeleton (2026-12-26)
+
+Hand-off p7-recover, on the design above. No kernel change, no decision
+changed, no ABI change; one protocol change, the one the design decided:
+the replies of `io_read` and `io_write`.
+
+- **The offset is in the replies.** `io_read` and `io_write` end with
+  `out new_offset: loff_t`, the description's file pointer as the call
+  left it (`io_seek` answered with it already). The Hurd's `io.defs` and
+  `io_reply.defs` are patched by the scripts that unpack its headers
+  (`tools/phase5/hurd-patches/`, `patches-apply.sh`: each patch once,
+  never by hand), its `libtrivfs` and `hello` by `hurd-libs.sh`. Every
+  implementer on Joist reports it (`stubfs`, `pagertr`, which got a file
+  pointer per open to report, `libtrivfs`, the root's console) and each
+  is shown against `lseek` by a test.
+- **A record for each open file description**
+  (`glibc/sysdeps/joist/joist-recover.{c,h}`), keyed by its port name and
+  counted by the descriptors that share it: the path from the process's
+  root, built at the open from the directory's own record and the name as
+  given (`open`, `openat`, relative names; nothing resolved); the flags
+  and the open modes last set; the offset last reported; `st_ino` and
+  `st_gen` by one `io_stat` at the open; an empty slot for the identity
+  it was opened under; its class with the reason. Bounded as the design
+  says: a path past `PATH_MAX`, or no room for the record, makes the
+  description unrecoverable, never a failed `open`. `fork`'s child has
+  the parent's table; a descriptor inherited across `exec` is recorded as
+  such (unrecoverable, its identity asked once at the start). The module
+  starts from a constructor: glibc's start-up hooks run before a static
+  program's IFUNCs are resolved.
+- **The entry point**, `__joist_recover (record, err)`, reached from
+  `_hurd_fd_error` and `_hurd_ports_use` when an RPC finds its server
+  gone (`MACH_SEND_INVALID_DEST`: not sent; `MIG_SERVER_DIED`: sent, the
+  reply lost; the MIG runtime notes the routine's id). Until something
+  restarts (Phase 9) it marks the record gone and returns the class's
+  POSIX error: `EIO`, and no `SIGLOST`; a lost reply of a non-idempotent
+  call is `EIO` whatever the class. It makes no RPC and holds its lock
+  across none.
+- **`rpc-class.def`**: one line for each of the 553 routines MIG
+  generates a stub for in glibc's Joist build, classed as
+  `docs/rpc-idempotency.md` says (62 from the document, 491 classed in
+  this step, listed in the hand-off's findings for the owner to check).
+  glibc's build fails on a routine generated and not in the table, in the
+  table and not generated, or classed otherwise than the document.
+- **Measured** (KVM, 1 CPU, medians of 10 boots, against main the same
+  hour): open and close **6.41 us against 4.59** (+40 %): the `io_stat`
+  is 1.54 us of it, a third of main's open and close, past the design's
+  line of 10 percent, and the records themselves 5 %. **The question is
+  the owner's again before Phase 8**; the tree does what was accepted.
+  `read` and `write` of 4 KiB at the file pointer 2.47 and 2.39 us
+  against 2.42 and 2.35 (+2 %); `lseek` 1.49 against 1.46 (+2 %). A
+  program's start asks its inherited descriptors and its two directories
+  once: `posix_spawn` + `_exit` + `waitpid` 1.98 ms against 1.84 (+7.6 %).
+- **Tests.** On the host (`glibc/test/test_recover.c`, 82 million
+  checks under ASan, UBSan, MSan, TSan): the table's life, paths, the
+  bounds, the offset, the entry point's error by class and for a lost
+  reply, the RPC table; 67 mutations, all caught (129 of 129 in all). On
+  Joist: glibctest's `recover` mode with `stubfs` (a file's record
+  against `fstat` and `lseek` after each call; `chdir`, `fchdir`,
+  `openat`, `dup`, `fork`, `exec`; then the root destroys `stubfs` and
+  `read`, `write`, `lseek`, `fstat` and an `open` under the current
+  directory return `EIO`, no Mach error, no `SIGLOST`), a selftest on 1,
+  2, 4 CPUs, emulated and KVM, in `kernel check`; nine mutants of the
+  glue (`tools/phase7/mutants.sh`), each caught.
+- **Two deferred items of step 7.** The `exec` mode's watchdog is not
+  joined: the mode ends 0 ms after its last test in 30 boots of 30 (up to
+  a second before). (Its sleep in pieces of 10 ms, tried first, made
+  every piece a timer interrupt on every CPU: the boot's tick count, by
+  which `bootlen.sh` tells its length, went from 54 000 to 95 000 on four
+  emulated CPUs. Taken back.) `mm` says on the console why it refused
+  `MM_REQ_INIT` (`mm: MM_REQ_INIT refused (4): its endpoint's no-senders
+  could not be bound ...`), but nothing for the second INIT every root
+  sends to see it refused.
+- **Found on the way.** glibc for Joist did not build from nothing since
+  step 7 (`hurdexec.c` needs a header `csu/` generates after `hurd/` is
+  made); mended in `sysdeps/joist/Makefile`. Not covered by the entry
+  point: the calls that make their RPC on a directory port they split
+  off themselves (`mkdir`, `unlink`, `rename` and the like) still give
+  `EIEIO` for a dead server, as on the Hurd; a
+  program whose image is paged from the dead server gets `SIGBUS` at its
+  next untouched page (0033).
+- **The owner's answers (2026-12-28), each as recommended.** (1) The
+  `io_stat` at open stays, at 40 percent of open and close, until Phase 8;
+  then `dir_lookup`'s reply carries `st_ino` and `st_gen` (a protocol
+  change, designed with Phase 8's servers). The 7.6 percent at a
+  program's start stays: it is the root's console answering no `io_stat`.
+  (2) The eight shared callers by patch 0014. (3) The call places beyond
+  the design's four, and the two hooks, accepted. (4), (6), (7), (9),
+  (10), (12), (13) accepted as they are. (5) A dead server's
+  `MACH_SEND_INVALID_DEST` and `MIG_SERVER_DIED` become `EIO` in Joist's
+  `__hurd_fail`, in step 9. (8) The 491 classes are provisional, each
+  checked when Phase 9 first relies on it. (11) The gaps in what the
+  records follow are known limits for Phases 8 and 9. (14) Generated
+  stubs depending on their `.defs`, (15) a selftest image keyed by its
+  programs' path, (16) `fork-turn-wakes-one` 30 boots on 4 CPUs: all in
+  step 9.
+- **Left open:** the `io_stat` at open (the owner's, before Phase 8); the
+  491 classes to be checked; `EIEIO` from `mkdir` and its like; the
+  records of descriptors that do not come through `_hurd_intern_fd`, and
+  after re-authentication; nothing reconnects yet (Phase 9).
+- **Verified** (2026-12-27): `kernel check` **exit 0**: 191 selftests
+  (185 and `recover`'s six); the model's check, refine and mutate (596 of
+  596); `glibc/test` (129 of 129 mutations); the stubs' tests and
+  mutations (92, 38, 52); `tools/mig-test`; `exec`, `recover`, `fork` 30
+  boots of 30 each; the 31 mutants of `mutants.sh` that touch a changed
+  file and `mm-mutants.sh`'s four, each caught; glibc's test sets as
+  step 7 left them (185, 240, 125, 166; malloc 80, 88).

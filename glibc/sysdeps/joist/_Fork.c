@@ -81,6 +81,7 @@
 #include "joist-state.h"
 #include "joist-stack.h"
 #include "joist-forktime.h"
+#include "joist-recover.h"
 
 #undef __fork
 
@@ -550,6 +551,10 @@ retry:
 	 ++p)
       __mutex_lock (*p);
   }
+  /* The client-recovery module's table (Phase 7 step 8): its lock after
+     those, the innermost, so that the child's copy of the records is
+     whole.  */
+  __joist_recover_fork_lock ();
   __mutex_lock (&_hurd_siglock);
   siglocked = 1;
 
@@ -870,6 +875,7 @@ retry:
 	 ++p)
       __mutex_unlock (*p);
   }
+  __joist_recover_fork_unlock ();
 
   _hurd_critical_section_unlock (ss);
   FORK_TIME (FT_LEAVE);
@@ -1123,6 +1129,7 @@ fork_child (struct hurd_sigstate *ss)
 	 ++p)
       __mutex_unlock (*p);
   }
+  __joist_recover_fork_unlock ();
 
   _hurd_critical_section_unlock (ss);
   FORK_TIME (FT_C_LEAVE);

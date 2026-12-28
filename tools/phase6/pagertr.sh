@@ -52,5 +52,6 @@ HL=$H/lib
 link pagertr "$OUT/pagertr.o" "$HL/libpager.a" "$HL/libtrivfs.a" "$HL/libfshelp.a" "$HL/libiohelp.a" \
     "$HL/libports.a" "$HL/libihash.a" "$HL/libshouldbeinlibc.a"
 # shellcheck disable=SC2086
-"$CC" $CFLAGS $INC -I"$P" -I"$repo/servers/mm" -c "$P/pagertest.c" -o "$OUT/pagertest.o"
+# (glibc/sysdeps/joist: joist-recover.h, a descriptor's recovery record.)
+"$CC" $CFLAGS $INC -I"$P" -I"$repo/servers/mm" -iquote "$repo/glibc/sysdeps/joist" -c "$P/pagertest.c" -o "$OUT/pagertest.o"
 link pagertest "$OUT/pagertest.o"

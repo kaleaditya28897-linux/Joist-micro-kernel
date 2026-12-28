@@ -1602,6 +1602,35 @@ static int filesbench(void)
         }
     }
     report("write, 4 KiB (pwrite, within the file)", t, FB_N);
+    /* Phase 7 step 8 (the offset in io_read's, io_write's and io_seek's
+     * replies kept in the descriptor's recovery record): lseek, and a read
+     * and a write at the file pointer, which is set before each, untimed. */
+    for (unsigned i = 0; i < FB_WARM + FB_N; i++) {
+        uint64_t s0 = tsc();
+        bad |= lseek(fd, (off_t)(i % 64u) * 4096, SEEK_SET) != (off_t)(i % 64u) * 4096;
+        if (i >= FB_WARM) {
+            t[i - FB_WARM] = tsc() - s0;
+        }
+    }
+    report("lseek (SEEK_SET: io_seek)", t, FB_N);
+    for (unsigned i = 0; i < FB_WARM + FB_N; i++) {
+        bad |= lseek(fd, (off_t)(i % 64u) * 4096, SEEK_SET) < 0;
+        uint64_t s0 = tsc();
+        bad |= read(fd, page, sizeof page) != (ssize_t)sizeof page;
+        if (i >= FB_WARM) {
+            t[i - FB_WARM] = tsc() - s0;
+        }
+    }
+    report("read, 4 KiB (read, at the file pointer)", t, FB_N);
+    for (unsigned i = 0; i < FB_WARM + FB_N; i++) {
+        bad |= lseek(fd, (off_t)(i % 64u) * 4096, SEEK_SET) < 0;
+        uint64_t s0 = tsc();
+        bad |= write(fd, page, sizeof page) != (ssize_t)sizeof page;
+        if (i >= FB_WARM) {
+            t[i - FB_WARM] = tsc() - s0;
+        }
+    }
+    report("write, 4 KiB (write, at the file pointer, within the file)", t, FB_N);
     (void)close(fd);
     (void)unlink("/tmp/bench");
     unsigned char *mb = malloc(1024u * 1024u);

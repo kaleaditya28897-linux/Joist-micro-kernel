@@ -1,0 +1,266 @@
+hurd: io_read's and io_write's NEW_OFFSET; a hook for a server found gone
+
+Joist, Phase 7 step 8 (docs/phase7-plan.md, step 8's design, points 3
+and 5).  Two things in the files the Hurd layer shares with Joist, each
+as small as it can be; everything else of the step is in sysdeps/joist.
+
+1. The Hurd's io.defs as tools/phase5/hurd-patches changes it: io_read
+   and io_write return the object's file pointer in one more out
+   parameter.  The callers that have no use for it pass a variable and
+   ignore it (set-host.c, get-host.c, fopenport.c, vpprintf.c,
+   getrandom.c, readlinkat.c, dl-sysdep.c, and the test of an
+   interrupted RPC, which sends an io_read_reply).  The callers that
+   move a descriptor's file pointer are Joist's own copies (fd-read.c,
+   fd-write.c, sendfile64.c in sysdeps/joist).
+
+2. Two hooks, nothing unless defined.  _HURD_FD_SERVER_GONE: what
+   _hurd_fd_error returns for an RPC on a descriptor that found its
+   server gone, in place of SIGLOST and the Mach error.
+   _HURD_PORT_SERVER_GONE: the same for an RPC on one of the task's
+   ports (_hurd_ports_use, _hurd_ports_use_op: the current and the root
+   directory).  Joist defines both (sysdeps/joist/Makefile) as its
+   client-recovery module's entry points (joist-recover.c).  With
+   neither defined the code is what it was.
+
+---
+--- a/hurd/fopenport.c
++++ b/hurd/fopenport.c
+@@ -29,9 +29,10 @@
+   error_t err;
+   char *bufp = buf;
+   io_t io = (io_t) (uintptr_t) cookie;
++  loff_t fp;	/* io_read's NEW_OFFSET: not used here.  */
+ 
+   nread = n;
+-  if (err = __io_read (io, &bufp, &nread, -1, n))
++  if (err = __io_read (io, &bufp, &nread, -1, n, &fp))
+     return __hurd_fail (err);
+ 
+   if (bufp != buf)
+@@ -52,8 +53,9 @@
+   vm_size_t wrote;
+   error_t err;
+   io_t io = (io_t) (uintptr_t) cookie;
++  loff_t fp;	/* io_write's NEW_OFFSET: not used here.  */
+ 
+-  if (err = __io_write (io, buf, n, -1, &wrote))
++  if (err = __io_write (io, buf, n, -1, &wrote, &fp))
+     return __hurd_fail (err);
+ 
+   return wrote;
+--- a/hurd/get-host.c
++++ b/hurd/get-host.c
+@@ -29,6 +29,7 @@
+   char *data;
+   mach_msg_type_number_t nread;
+   vm_size_t more;
++  loff_t fp;	/* io_read's NEW_OFFSET: not used here.  */
+   file_t config;
+ 
+   err = __hurd_file_name_lookup_c (&_hurd_lookup_default,
+@@ -52,7 +53,7 @@
+ 
+   data = buf;
+   nread = buflen;
+-  err = __io_read (config, &data, &nread, -1, buflen);
++  err = __io_read (config, &data, &nread, -1, buflen, &fp);
+   if (! err)
+     /* Check if there is more in the file we didn't read.  */
+     err = __io_readable (config, &more);
+--- a/hurd/hurd/fd.h
++++ b/hurd/hurd/fd.h
+@@ -189,10 +189,24 @@
+ extern error_t _hurd_fd_error (int fd, error_t err) __COLD;
+ _HURD_FD_H_HIDDEN (_hurd_fd_error)
+ 
++/* A port of the Hurd layer that handles the death of a descriptor's
++   server itself defines _HURD_FD_SERVER_GONE for all of libc: a function
++   of FD and the RPC's error that returns the error for the caller, in
++   place of SIGLOST and the Mach error.  (Joist:
++   sysdeps/joist/joist-recover.h.)  */
++#ifdef _HURD_FD_SERVER_GONE
++extern error_t _HURD_FD_SERVER_GONE (int fd, error_t err);
++#endif
++
+ #if defined __USE_EXTERN_INLINES || defined _FORCE_INLINES
+ _HURD_FD_H_EXTERN_INLINE error_t
+ _hurd_fd_error (int fd, error_t err)
+ {
++#ifdef _HURD_FD_SERVER_GONE
++  if (err == (error_t) EMACH_SEND_INVALID_DEST
++      || err == (error_t) EMIG_SERVER_DIED)
++    return _HURD_FD_SERVER_GONE (fd, err);
++#endif
+   int signo = _hurd_fd_error_signal (err);
+   if (signo)
+     {
+--- a/hurd/hurdinit.c
++++ b/hurd/hurdinit.c
+@@ -41,6 +41,22 @@
+ static mach_port_t *_hurd_portarray;
+ static size_t _hurd_portarraysize;
+ 
++/* A port of the Hurd layer that handles the death of the server of the
++   current or the root directory itself defines _HURD_PORT_SERVER_GONE: a
++   function of the port's index and the error of an RPC that found the
++   server gone, which returns the error for the caller.  (Joist:
++   sysdeps/joist/joist-recover.h.)  */
++#ifdef _HURD_PORT_SERVER_GONE
++extern error_t _HURD_PORT_SERVER_GONE (int which, error_t err);
++# define PORT_USE_RESULT(which, err) \
++  ({ error_t __e = (err);						      \
++     (__e == (error_t) EMACH_SEND_INVALID_DEST				      \
++      || __e == (error_t) EMIG_SERVER_DIED)				      \
++     ? _HURD_PORT_SERVER_GONE (which, __e) : __e; })
++#else
++# define PORT_USE_RESULT(which, err) (err)
++#endif
++
+ error_t
+ _hurd_ports_use (int which, error_t (*operate) (mach_port_t))
+ {
+@@ -50,7 +66,9 @@
+        only in the early phases of booting.  */
+     return EGRATUITOUS;
+ 
+-  return HURD_PORT_USE (&_hurd_ports[which], (*operate) (port));
++  return PORT_USE_RESULT (which,
++			  HURD_PORT_USE (&_hurd_ports[which],
++					 (*operate) (port)));
+ }
+ 
+ error_t
+@@ -60,7 +78,9 @@
+     /* As _hurd_ports_use.  */
+     return EGRATUITOUS;
+ 
+-  return HURD_PORT_USE (&_hurd_ports[which], (*op->fn) (op, port));
++  return PORT_USE_RESULT (which,
++			  HURD_PORT_USE (&_hurd_ports[which],
++					 (*op->fn) (op, port)));
+ }
+ 
+ DEFINE_HOOK (_hurd_subinit, (void));
+--- a/hurd/set-host.c
++++ b/hurd/set-host.c
+@@ -25,6 +25,7 @@
+ {
+   error_t err;
+   vm_size_t nwrote;
++  loff_t fp;	/* io_write's NEW_OFFSET: not used here.  */
+   file_t new, dir;
+   char *name;
+ 
+@@ -37,7 +38,7 @@
+   if (! err)
+     {
+       /* Write the contents.  */
+-      err = __io_write (new, value, valuelen, 0, &nwrote);
++      err = __io_write (new, value, valuelen, 0, &nwrote, &fp);
+       if (! err)
+ 	/* Atomically link the new node onto the name.  */
+ 	err = __dir_link (dir, new, name, 0);
+--- a/hurd/test-sig-rpc-interrupted.c
++++ b/hurd/test-sig-rpc-interrupted.c
+@@ -146,7 +146,7 @@
+ 
+   /* And finally make the rpc succeed by sending a valid reply */
+   err = io_read_reply (m2.head.msgh_remote_port, MACH_MSG_TYPE_MOVE_SEND_ONCE,
+-                       KERN_SUCCESS, NULL, 0);
++                       KERN_SUCCESS, NULL, 0, -1);
+   TEST_COMPARE (err, MACH_MSG_SUCCESS);
+ 
+   return NULL;
+@@ -179,7 +179,8 @@
+ 
+   char *buf;
+   mach_msg_type_number_t n;
+-  TEST_COMPARE (io_read (fakeio, &buf, &n, 1, 2), 0);
++  loff_t fp;
++  TEST_COMPARE (io_read (fakeio, &buf, &n, 1, 2, &fp), 0);
+ 
+   xpthread_join (thsender);
+   return EXIT_SUCCESS;
+--- a/hurd/vpprintf.c
++++ b/hurd/vpprintf.c
+@@ -27,7 +27,8 @@
+ {
+   io_t io = (io_t) (uintptr_t) cookie;
+   vm_size_t amount = n;
+-  error_t error = __io_write (io, buf, n, -1, &amount);
++  loff_t fp;	/* io_write's NEW_OFFSET: not used here.  */
++  error_t error = __io_write (io, buf, n, -1, &amount, &fp);
+   if (error)
+     return __hurd_fail (error);
+   return n;
+--- a/sysdeps/mach/hurd/dl-sysdep.c
++++ b/sysdeps/mach/hurd/dl-sysdep.c
+@@ -365,10 +365,11 @@
+   error_t err;
+   char *data;
+   mach_msg_type_number_t nread;
++  loff_t fp;	/* io_read's NEW_OFFSET: not used here.  */
+ 
+   data = buf;
+   nread = nbytes;
+-  err = __io_read ((mach_port_t) fd, &data, &nread, offset, nbytes);
++  err = __io_read ((mach_port_t) fd, &data, &nread, offset, nbytes, &fp);
+   if (err)
+     return __hurd_fail (err);
+ 
+@@ -400,10 +401,11 @@
+ {
+   error_t err;
+   vm_size_t nwrote;
++  loff_t fp;	/* io_write's NEW_OFFSET: not used here.  */
+ 
+   assert (fd < _hurd_init_dtablesize);
+ 
+-  err = __io_write (_hurd_init_dtable[fd], buf, nbytes, -1, &nwrote);
++  err = __io_write (_hurd_init_dtable[fd], buf, nbytes, -1, &nwrote, &fp);
+   if (err)
+     return __hurd_fail (err);
+ 
+@@ -430,12 +432,13 @@
+       char buf[total], *bufp = buf;
+       error_t err;
+       vm_size_t nwrote;
++      loff_t fp;	/* io_write's NEW_OFFSET: not used here.  */
+ 
+       for (i = 0; i < niov; ++i)
+ 	bufp = (memcpy (bufp, iov[i].iov_base, iov[i].iov_len)
+ 		+ iov[i].iov_len);
+ 
+-      err = __io_write (_hurd_init_dtable[fd], buf, total, -1, &nwrote);
++      err = __io_write (_hurd_init_dtable[fd], buf, total, -1, &nwrote, &fp);
+       if (err)
+ 	return __hurd_fail (err);
+ 
+--- a/sysdeps/mach/hurd/getrandom.c
++++ b/sysdeps/mach/hurd/getrandom.c
+@@ -79,7 +79,10 @@
+   server = *cached_server;
+   if (MACH_PORT_VALID (server))
+     /* Attempt to read some random data using this port.  */
+-    err = __io_read (server, &data, &nread, -1, length);
++    {
++      loff_t fp;	/* io_read's NEW_OFFSET: not used here.  */
++      err = __io_read (server, &data, &nread, -1, length, &fp);
++    }
+   else
+     err = MACH_SEND_INVALID_DEST;
+   __libc_rwlock_unlock (lock);
+--- a/sysdeps/mach/hurd/readlinkat.c
++++ b/sysdeps/mach/hurd/readlinkat.c
+@@ -60,7 +60,10 @@
+       goto out;
+     }
+ 
+-  err = __io_read (file, &rbuf, &nread, 0, len);
++  {
++    loff_t fp;	/* io_read's NEW_OFFSET: not used here.  */
++    err = __io_read (file, &rbuf, &nread, 0, len, &fp);
++  }
+   __mach_port_deallocate (__mach_task_self (), file);
+   if (err)
+     goto out;

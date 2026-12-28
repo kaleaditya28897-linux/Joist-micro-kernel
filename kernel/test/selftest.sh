@@ -256,12 +256,14 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     # file_exec_paths, with execstub-slow as the exec server
     # (EXECSTUB_ELF); the fork image (a tree of 36 tasks: 9 children and
     # their new tasks at once).
-    fork|forkanon|forkfill|forkbench1|forkbench64|exec|execbench|execlimits) kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=40960u"; root=glibcroot; mem=512M
+    # Phase 7 step 8: "recover" (user/glibctest/recover.c): the exec image
+    # (the mode forks, and runs itself once more).
+    fork|forkanon|forkfill|forkbench1|forkbench64|exec|execbench|execlimits|recover) kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=40960u"; root=glibcroot; mem=512M
         mods="$gmods stubfs fsarchive execstub procstub"
         uextra="-DGT_FS -DGT_PROC -DGT_TREE_TASKS=36u -DLD_LOG=8192u -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=32768u -DGT_MM_TABLES=160u"
         mmflags="-DMM_MAX_TASKS=48u -DMM_TASK_PAGES=16384u -DMM_PAGES=32768u -DMM_CHILD_QUOTA=128u"; ubuild=build/$n; tmo=1500
         ksizes="-DJOIST_MAX_OBJECTS=8192u -DJOIST_MAX_CSPACES=64u -DJOIST_MAX_THREADS=256u -DJOIST_MAX_LEAVES=512u -DJOIST_MAX_REGIONS=128u -DJOIST_MAX_BADGE_ACCTS=1024u -DROOT_BUDGET=16384u"
-        case $n in forkfill|exec|execbench)
+        case $n in forkfill|exec|execbench|recover)
             uextra="-DGT_FS -DGT_PROC -DGT_TREE_TASKS=12u -DLD_LOG=8192u -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=32768u -DGT_MM_TABLES=160u" ;;
         forkbench*)
             kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=81920u"; mem=1024M
@@ -633,14 +635,16 @@ for c in glibc-abort smp2-glibc-abort smp4-glibc-abort kvm-smp1-glibc-abort kvm-
         "abort: sem_wait: EINTR after an abort ok" "abort: all ok" "glibcroot: exit status 0, code 0" \
         "glibcroot: all ok" "root task exited with code 0"
 done
-# Phase 5 step 10: the Hurd's trans/hello, unchanged, on libtrivfs, libports
-# and glibc: started, attached (fsys_startup), its root node taken
-# (fsys_getroot), read, sought, stat'ed, a write refused, then killed while
-# a call waits in it; the root left clean. 1, 2 and 4 CPUs, emulated and
-# under KVM.
+# Phase 5 step 10: the Hurd's trans/hello (unchanged but for io.defs' new
+# reply word, Phase 7 step 8: tools/phase5/hurd-patches/source), on
+# libtrivfs, libports and glibc: started, attached (fsys_startup), its root
+# node taken (fsys_getroot), read (each reply's file pointer as io_seek
+# says it), sought, stat'ed, a write refused, then killed while a call
+# waits in it; the root left clean. 1, 2 and 4 CPUs, emulated and under
+# KVM.
 for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
     run ${cpus}trivfs 1 "hello: fsys_startup ok" "hello: fsys_getroot ok" "hello: io_read ok" \
-        "hello: io_seek ok" "hello: io_stat ok" "hello: io_write refused ok" \
+        "hello: io_seek ok" "hello: io_read's reply reports the file pointer (5 and 14, as io_seek) ok" "hello: io_stat ok" "hello: io_write refused ok" \
         "hello: killed mid-request ok" "glibcroot: all ok" "root task exited with code 0"
 done
 # Phase 6 step 8: libpager's test translator (user/pagertr) on libtrivfs,
@@ -668,8 +672,13 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4- chk-kvm-smp2-; do
         "pagertest: past the file's end: BUS_ADRERR (its last page served) ok" \
         "pagertest: pager_read_page's error: BUS_OBJERR ok" \
         "pagertest: pages past the new end: BUS_ADRERR, though mm had them ok" \
+        "pagertest: the descriptors' recovery records: inherited across exec; the file pointer the preads' replies reported, 0 ok" \
+        "pagertest: io_read's replies report the file pointer (as lseek, and in the record); a pread leaves it ok" \
+        "pagertest: io_write's replies report the file pointer (as lseek, and in the record); a pwrite leaves it ok" \
         "pagertest: pages mm has still served after the kill (a second mapping) ok" \
-        "pagertest: pages it hadn't: BUS_OBJERR ok" "pagertest: all ok" \
+        "pagertest: pages it hadn't: BUS_OBJERR ok" \
+        "pagertest: io_read of the dead translator fails: EIO ok" \
+        "pagertest: its record: gone, with the last offset reported ok" "pagertest: all ok" \
         "pagertr: the client's exit status 0, code 0" "glibcroot: all ok" "root task exited with code 0"
 done
 # Phase 7 step 4: the stub filesystem (user/stubfs; decision 0034) and
@@ -1085,7 +1094,77 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
         "exec: descriptors 0, 1 and 2 open in a new program, and its write to its standard output (the root's console, passed on by execve) ok" \
         "exec: execve with execstub gone: an error, the caller whole ok" \
         "exec: with execstub gone posix_spawn fails in the parent and leaves no child and no task ok" \
+        "exec: the mode's end does not wait for its watchdog's sleep ok" \
         "exec: all ok" \
+        "procstub: pid 2 marked its exit, status 0" \
+        "glibcroot: exit status 0, code 0" \
+        "glibcroot: all ok" \
+        "root task exited with code 0"
+done
+# Phase 7 step 8: the client-recovery skeleton (glibctest's "recover" mode,
+# user/glibctest/recover.c; glibc/sysdeps/joist/joist-recover.c; the plan's
+# design of step 8): a file's record (its path from the root, st_ino and
+# st_gen, class, and after each io_read, io_write and io_seek the offset
+# the reply reported, as lseek's), paths under chdir, fchdir and openat,
+# one record a description (dup, dup2, close), the bound on a path, the
+# records across fork and exec; then the root destroys stubfs: read on
+# the descriptor is -1 with EIO (no Mach error, no SIGLOST), the same
+# through the current and the root directory, and the records say gone.
+# 1, 2 and 4 CPUs, emulated and under KVM. Skipped where STUBFS or
+# GLIBCTEST is unset.
+for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
+    run ${cpus}recover 1 \
+        "glibcroot: the program built by execstub from /bin/program (stubfs's archive)" \
+        "recover: at the start: the root directory's record is \"/\" (inherited across exec, its identity asked) ok" \
+        "recover: the standard descriptors: inherited across exec, unrecoverable ok" \
+        "recover: its record: recoverable, its path from the root ok" \
+        "recover: the record's st_ino and st_gen are io_stat's ok" \
+        "recover: its flags, one descriptor, the auth slot empty ok" \
+        "recover: after a write of 4 KiB: the offset io_write's reply reported, as lseek ok" \
+        "recover: after lseek (SEEK_SET): io_seek's ok" \
+        "recover: after a read of 100 bytes: the offset io_read's reply reported, as lseek ok" \
+        "recover: a pread leaves it (an offset of its own) ok" \
+        "recover: a pwrite leaves it ok" \
+        "recover: after lseek (SEEK_CUR) ok" \
+        "recover: after lseek (SEEK_END) ok" \
+        "recover: F_SETFL's open modes in the record; an appending write reports the end ok" \
+        "recover: the file opened again: another record, the same identity, its own offset ok" \
+        "recover: chdir (\"/rd\"): the current directory's record is its path, recoverable ok" \
+        "recover: open of a relative name: its path from the root ok" \
+        "recover: openat under it: the path built from the directory's own record ok" \
+        "recover: nothing resolved (\"..\" stays) ok" \
+        "recover: an absolute name under a directory descriptor: from the root ok" \
+        "recover: fchdir: the current directory's record is the descriptor's path ok" \
+        "recover: dup: one record, two descriptors, one offset ok" \
+        "recover: dup2 over an open descriptor: that one's record let go, this one's counted ok" \
+        "recover: the last closed: the record is gone ok" \
+        "recover: a current directory whose path would pass 4096 bytes: chdir succeeds, its record has no path (unrecoverable) ok" \
+        "recover: a file opened under it: the open succeeds, unrecoverable, its identity kept ok" \
+        "recover: a path of 4093 bytes: kept ok" \
+        "recover: a path that would be 4099 bytes: the open succeeds, its record unrecoverable (the path too long) ok" \
+        "recover: fork: the child has a copy of the records, and changes its own ok" \
+        "recover: the parent's record as it was (the offset last reported to it) ok" \
+        "recoverchild: a descriptor that came through exec: its record marked inherited across exec, unrecoverable, no path ok" \
+        "recoverchild: its st_ino and st_gen: the ones the old program saw ok" \
+        "recoverchild: no offset reported yet; its dup counted in the same record ok" \
+        "recoverchild: after a read: the offset reported; the class stays ok" \
+        "recoverchild: a file it opens itself is recoverable ok" \
+        "recover: exec: the new program's records are marked inherited across exec ok" \
+        "glibcroot: stubfs destroyed at the program's asking" \
+        "recover: the root destroyed stubfs ok" \
+        "recover: read on its descriptor: -1 with EIO ok" \
+        "recover: not a Mach error: a POSIX one ok" \
+        "recover: and no SIGLOST ok" \
+        "recover: its record: gone (the request was never sent), and all a reconnect needs still there: path, identity, offset 130 ok" \
+        "recover: read again, write, lseek, fstat, pread, ftruncate: EIO each, the record's offset unchanged ok" \
+        "recover: openat under the directory descriptor: EIO ok" \
+        "recover: open of a relative name (the current directory's server gone): -1 with EIO ok" \
+        "recover: the current directory's record: gone, its path kept ok" \
+        "recover: open of an absolute name (the root directory's server gone): -1 with EIO ok" \
+        "recover: the root directory's record: gone ok" \
+        "recover: still no SIGLOST ok" \
+        "recover: close still closes, and ends the record ok" \
+        "recover: all ok" \
         "procstub: pid 2 marked its exit, status 0" \
         "glibcroot: exit status 0, code 0" \
         "glibcroot: all ok" \

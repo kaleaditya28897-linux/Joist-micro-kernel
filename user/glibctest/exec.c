@@ -1804,6 +1804,11 @@ static void test_execstub_killed(void)
 
 /* ---- the watchdog ---- */
 
+/* (Not joined at the mode's end, which waited up to a second for it: the
+ * plan's step 8; the owner, 2026-12-25. Its second is slept whole: in
+ * pieces of 10 ms every piece was a timer interrupt on every CPU, and the
+ * boot's count of them, by which tools/phase7/bootlen.sh tells a boot's
+ * length, nearly doubled on four.) */
 static volatile int done;
 static void *watchdog(void *arg)
 {
@@ -2065,8 +2070,13 @@ int exec_mode(int argc, char **argv)
     test_spawn();
     test_relatives();
     test_execstub_killed();
-    done = 1;
-    (void)pthread_join(wd, NULL);
+    uint64_t t_done = now_ns();
+    done = 1; /* (the watchdog is left asleep: exit ends it) */
+    long waited = since_ms(t_done);
+    char line[120];
+    (void)snprintf(line, sizeof line, "exec: (the mode's end %ld ms after the last test: the watchdog not joined)\n", waited);
+    gt_say(line);
+    check(waited < 500, "the mode's end does not wait for its watchdog's sleep");
     gt_say(failed ? "exec: FAILED\n" : "exec: all ok\n");
     return failed;
 }

@@ -404,6 +404,37 @@
 #
 #   sig-pause-only          sysdeps/joist/joist-thread.h
 #
+# Phase 7 step 8 (the client-recovery skeleton; the plan's step 8, item
+# 6): the pure part's mutations are glibc/test/mutations.txt's (rc-*,
+# tbl-*); these are of the glue, which no host test reaches; each built as
+# programs for the `recover` selftest, which must fail with each:
+#
+#   recover-read-offset-dropped  sysdeps/joist/fd-read.c: the offset of
+#                           io_read's reply not given to the record
+#   recover-write-offset-dropped  sysdeps/joist/fd-write.c: io_write's
+#   recover-seek-offset-dropped  sysdeps/joist/lseek64.c: io_seek's
+#   recover-close-keeps-record  sysdeps/joist/fd-close.c: close doesn't
+#                           let the description's record go
+#   recover-open-no-stat    sysdeps/joist/joist-recover.c: no io_stat at
+#                           the open (no st_ino, no st_gen in the record)
+#   recover-gone-error-raw  sysdeps/joist/joist-recover.c: a descriptor's
+#                           RPC that finds its server gone returns the
+#                           Mach error as it was (EIEIO to the program)
+#   recover-cwd-error-raw   sysdeps/joist/joist-recover.c: the same for
+#                           the current directory's
+#   recover-stubfs-read-offset-old  user/stubfs/stubfs.c: io_read's reply
+#                           carries the file pointer as it was before the
+#                           read
+#   recover-stubfs-write-offset-old  user/stubfs/stubfs.c: io_write's
+#
+# and a build that is no mutant, made only when named, for the measurement
+# of what an open costs without its io_stat (with it the `recover`
+# selftest fails as with recover-open-no-stat: the file's record has no
+# identity and is classed unrecoverable):
+#
+#   recover-no-stat-at-open  sysdeps/joist/joist-recover.h:
+#                           JOIST_RECOVER_STAT_AT_OPEN 0
+#
 # usage: tools/phase7/mutants.sh GLIBCWORK HURDLIBS BINS OUT
 #   GLIBCWORK, HURDLIBS  as tools/phase7/stubs.sh's
 #   BINS  the directory with the unmutated glibctest.elf (and its
@@ -412,7 +443,7 @@
 #         stubfs.elf, stubfs-extra.elf, procstub.elf, fsroot.o): the
 #         selftest's GLIBCTEST and STUBFS. OUT/NAME-wg is the copy of
 #         GLIBCWORK of each of glibc's mutants.
-#   $5... (optional) the mutants to build; without, all seventy-four (the
+#   $5... (optional) the mutants to build; without, all eighty-three (the
 #         three of getcwd's leaks too with GETCWD_LEAK_MUTANTS=1).
 # The working tree is never touched. Then, where QEMU is, from kernel/, for
 # each NAME (a build directory of its own, or make keeps the last ELFs):
@@ -958,8 +989,57 @@ PAUSE_ON='#define JOIST_SIG_TEST_PAUSE 1'
   __spin_unlock (&ss->lock);' '  ss->blocked = ~(sigset_t) 0;
   ss->actions[0].sa_handler = SIG_DFL;
   __spin_unlock (&ss->lock);' joist-thread.h "$PAUSE_OFF" "$PAUSE_ON" || r=1
+! wanted recover-read-offset-dropped || glibc_mutant recover-read-offset-dropped fd-read.c \
+    '  if (!err)
+    __joist_recover_offset (port, fp);
+' '' || r=1
+! wanted recover-write-offset-dropped || glibc_mutant recover-write-offset-dropped fd-write.c \
+    '    __joist_recover_offset (port, fp);
+' '    (void) fp;
+' || r=1
+! wanted recover-seek-offset-dropped || glibc_mutant recover-seek-offset-dropped lseek64.c \
+    '				       __joist_recover_offset (port, offset);
+' '				       (void) 0;
+' || r=1
+! wanted recover-close-keeps-record || glibc_mutant recover-close-keeps-record fd-close.c \
+    '      __joist_recover_unref (fd->port.port);
+' '' || r=1
+! wanted recover-open-no-stat || glibc_mutant recover-open-no-stat joist-recover.c \
+    '  if (JOIST_RECOVER_STAT_AT_OPEN)
+    jr_stat (port, &id);
+' '  if (0)
+    jr_stat (port, &id);
+' || r=1
+! wanted recover-gone-error-raw || glibc_mutant recover-gone-error-raw joist-recover.c \
+    '  err = __joist_recover (port != MACH_PORT_NULL
+			 ? jr_find (&jr_tab, port) : NULL, err);
+' '  (void) port;
+' || r=1
+! wanted recover-cwd-error-raw || glibc_mutant recover-cwd-error-raw joist-recover.c \
+    '  err = __joist_recover (which == INIT_PORT_CWDIR ? &jr_cwd : &jr_root, err);
+' '' || r=1
+! wanted recover-stubfs-read-offset-old || stub_mutant recover-stubfs-read-offset-old stubfs stubfs.c \
+    '    *cnt = (mach_msg_type_number_t)k;
+    if (offset == -1) {
+        po->off += (loff_t)k;
+    }
+    *new_offset = po->off;' '    *cnt = (mach_msg_type_number_t)k;
+    *new_offset = po->off;
+    if (offset == -1) {
+        po->off += (loff_t)k;
+    }' || r=1
+! wanted recover-stubfs-write-offset-old || stub_mutant recover-stubfs-write-offset-old stubfs stubfs.c \
+    '        if (offset == -1) {
+            po->off = at + (loff_t)cnt;
+        }
+        *new_offset = po->off;' '        *new_offset = po->off;
+        if (offset == -1) {
+            po->off = at + (loff_t)cnt;
+        }' || r=1
 # (No mutant: only when named.)
 named() { [ "$ONLY" != "  " ] && wanted "$1"; }
+! named recover-no-stat-at-open || glibc_mutant recover-no-stat-at-open joist-recover.h \
+    '# define JOIST_RECOVER_STAT_AT_OPEN 1' '# define JOIST_RECOVER_STAT_AT_OPEN 0' || r=1
 ! named sig-pause-only || glibc_mutant sig-pause-only joist-thread.h "$PAUSE_OFF" "$PAUSE_ON" || r=1
 # Step 4's getcwd leaks: with GETCWD_LEAK_MUTANTS=1, or named.
 leak() { [ "$ONLY" != "  " ] && wanted "$1" || { [ "$ONLY" = "  " ] && [ "${GETCWD_LEAK_MUTANTS:-0}" = 1 ]; }; }

@@ -50,6 +50,9 @@
 #include "pagertr.h"
 #include "mm_proto.h" /* (servers/mm: 0033's requests, for the direct calls) */
 #include "mmlib.h"
+/* glibc's own (sysdeps/joist): a descriptor's recovery record (Phase 7
+ * step 8), for the file pointer the translator's replies report. */
+#include "joist-recover.h"
 
 #define FD_RW 3
 #define FD_RO 4
@@ -485,6 +488,41 @@ static void checks(void)
     char b8[8];
     check(pread(FD_RO, b8, 8, (off_t)(cp * PG)) == 0, "io_read past the new end: nothing");
 
+    /* The file pointer (Phase 7 step 8): what io_read's and io_write's
+     * replies report is what lseek says, and what the descriptor's
+     * recovery record holds; a read or a write at an offset of its own
+     * leaves it. (Both descriptors came with the program: inherited
+     * across exec, so unrecoverable, their identity asked once.) */
+    static struct joist_recover_info ri;
+    uint64_t w8 = 0, at2[2] = {1, 2};
+    check(pread(FD_RO, at2, 16, (off_t)(2 * PG)) == 16, "two words of page 2 by pread");
+    int fp_ok = __joist_recover_get(FD_RO, &ri) == 0 && ri.class == JR_UNRECOVERABLE && ri.why == JR_WHY_INHERITED &&
+                ri.has_ident && ri.offset == 0 && ri.path[0] == '\0' && ri.state == JR_LIVE;
+    check(fp_ok, "the descriptors' recovery records: inherited across exec; the file pointer the preads' replies reported, 0");
+    fp_ok = lseek(FD_RO, (off_t)(2 * PG), SEEK_SET) == (off_t)(2 * PG) && __joist_recover_get(FD_RO, &ri) == 0 &&
+            ri.offset == (int64_t)(2 * PG);
+    fp_ok &= read(FD_RO, &w8, 8) == 8 && w8 == at2[0] && __joist_recover_get(FD_RO, &ri) == 0 &&
+             ri.offset == (int64_t)(2 * PG + 8) && lseek(FD_RO, 0, SEEK_CUR) == (off_t)(2 * PG + 8);
+    fp_ok &= read(FD_RO, &w8, 8) == 8 && w8 == at2[1] && __joist_recover_get(FD_RO, &ri) == 0 &&
+             ri.offset == (int64_t)(2 * PG + 16) && lseek(FD_RO, 0, SEEK_CUR) == (off_t)(2 * PG + 16);
+    fp_ok &= pread(FD_RO, &w8, 8, (off_t)(5 * PG)) == 8 && __joist_recover_get(FD_RO, &ri) == 0 &&
+             ri.offset == (int64_t)(2 * PG + 16) && lseek(FD_RO, 0, SEEK_CUR) == (off_t)(2 * PG + 16);
+    check(fp_ok, "io_read's replies report the file pointer (as lseek, and in the record); a pread leaves it");
+    w8 = 0x7061676572747221ull;
+    fp_ok = lseek(FD_RW, (off_t)(30 * PG + 64), SEEK_SET) == (off_t)(30 * PG + 64) && write(FD_RW, &w8, 8) == 8 &&
+            __joist_recover_get(FD_RW, &ri) == 0 && ri.offset == (int64_t)(30 * PG + 72) &&
+            lseek(FD_RW, 0, SEEK_CUR) == (off_t)(30 * PG + 72);
+    fp_ok &= pwrite(FD_RW, &w8, 8, (off_t)(31 * PG)) == 8 && __joist_recover_get(FD_RW, &ri) == 0 &&
+             ri.offset == (int64_t)(30 * PG + 72) && lseek(FD_RW, -8, SEEK_CUR) == (off_t)(30 * PG + 64);
+    uint64_t back = 0;
+    fp_ok &= read(FD_RW, &back, 8) == 8 && back == w8 && __joist_recover_get(FD_RW, &ri) == 0 &&
+             ri.offset == (int64_t)(30 * PG + 72);
+    fp_ok &= lseek(FD_RW, 0, SEEK_END) == (off_t)cut && __joist_recover_get(FD_RW, &ri) == 0 &&
+             ri.offset == (int64_t)cut;
+    /* (the other descriptor's pointer is its own) */
+    fp_ok &= lseek(FD_RO, 0, SEEK_CUR) == (off_t)(2 * PG + 16);
+    check(fp_ok, "io_write's replies report the file pointer (as lseek, and in the record); a pwrite leaves it");
+
     /* The translator killed mid-run: mappings made before, some pages read. */
     uint64_t k0 = 400;
     char *k1 = mmap(0, 40 * PG, PROT_READ, MAP_SHARED, FD_RO, (off_t)(k0 * PG));
@@ -512,7 +550,11 @@ static void checks(void)
         good &= PASSED(v) && PASS_CODE(v) == J_BUS_OBJERR;
     }
     check(good, "pages it hadn't: BUS_OBJERR");
-    check(pread(FD_RO, b8, 8, 0) == -1, "io_read of the dead translator fails");
+    errno = 0;
+    check(pread(FD_RO, b8, 8, 0) == -1 && errno == EIO, "io_read of the dead translator fails: EIO");
+    check(__joist_recover_get(FD_RO, &ri) == 0 && ri.state == JR_GONE && ri.class == JR_UNRECOVERABLE &&
+              ri.offset == (int64_t)(2 * PG + 16),
+          "its record: gone, with the last offset reported");
     errno = 0;
     check(mmap(0, PG, PROT_READ, MAP_SHARED, FD_RO, 0) == MAP_FAILED, "mmap of the dead translator's file fails");
     check(pass_other == 0, "no fault but the probes' reached the handler");

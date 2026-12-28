@@ -34,6 +34,14 @@ echo "$SUM  $OUT/dl/hurd.orig.tar.bz2" | sha256sum -c --quiet
 # The source afresh each run, then the overlay.
 rm -rf "$OUT/src" && mkdir -p "$OUT/src"
 tar -xjf "$OUT/dl/hurd.orig.tar.bz2" -C "$OUT/src" --strip-components=1
+# Joist's patches to the Hurd's own files (tools/phase5/hurd-patches/;
+# Phase 7 step 8: io.defs' replies, and the Hurd's implementers of them
+# that are built here), before the overlay.  The .defs MIG reads are the
+# installed headers' (GLIBCWORK/headers/include), which glibc-cross.sh
+# patches; they are patched here too if that work directory is older than
+# a patch, so that the two never differ.
+sh "$here/patches-apply.sh" "$W/headers/include" "$here"/hurd-patches/headers/*.patch
+sh "$here/patches-apply.sh" "$OUT/src" "$here"/hurd-patches/headers/*.patch "$here"/hurd-patches/source/*.patch
 for d in "$repo"/hurd/joist/*/; do
     [ -d "$d" ] || continue
     lib=$(basename "$d")

@@ -1,0 +1,56 @@
+libtrivfs, trans/hello: io_read's and io_write's NEW_OFFSET
+
+Joist, Phase 7 step 8: the implementers of io_read and io_write in the
+Hurd's own source that Joist builds (tools/phase5/hurd-libs.sh,
+hello.sh), after the change of io.defs
+(../headers/0001-hurd-io_read-and-io_write-replies-carry-the-file-pointer.patch).
+libtrivfs's two defaults refuse as before and report nothing.
+trans/hello reports its open's pointer as the read left it.  (hello
+moves that pointer by the amount read at an explicit offset too; that
+is upstream's and is left as it is: the reply says where the pointer
+is.)
+---
+--- a/libtrivfs/io-read.c
++++ b/libtrivfs/io-read.c
+@@ -26,7 +26,8 @@
+ 		  data_t *data,
+ 		  mach_msg_type_number_t *datalen,
+ 		  off_t off,
+-		  vm_size_t amt)
++		  vm_size_t amt,
++		  off_t *new_off)
+ {
+   assert_backtrace (!trivfs_support_read);
+   return EOPNOTSUPP;
+--- a/libtrivfs/io-write.c
++++ b/libtrivfs/io-write.c
+@@ -27,7 +27,8 @@
+ 		   const_data_t data,
+ 		   mach_msg_type_number_t datalen,
+ 		   off_t off,
+-		   vm_size_t *amt)
++		   vm_size_t *amt,
++		   off_t *new_off)
+ {
+   if (!(trivfs_allow_open & O_WRITE))
+     return EBADF;
+--- a/trans/hello.c
++++ b/trans/hello.c
+@@ -116,7 +116,7 @@
+ trivfs_S_io_read (struct trivfs_protid *cred,
+ 		  mach_port_t reply, mach_msg_type_name_t reply_type,
+ 		  data_t *data, mach_msg_type_number_t *data_len,
+-		  off_t offs, vm_size_t amount)
++		  off_t offs, vm_size_t amount, off_t *new_offs)
+ {
+   struct open *op;
+ 
+@@ -155,6 +155,8 @@
+     }
+ 
+   *data_len = amount;
++  /* The file pointer as this call left it.  */
++  *new_offs = op->offs;
+   return 0;
+ }
+ 

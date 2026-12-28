@@ -5,6 +5,16 @@ that a client may replay after reconnecting to a restarted server gets a class.
 **Unclassified is a build error** once the MIG backend exists (Phase 5); until
 then this file is the table.
 
+**Since Phase 7 step 8** the table the build uses is
+`glibc/sysdeps/joist/rpc-class.def`: one line for every routine MIG generates
+a stub for in glibc's Joist build (553: the 62 below, and 491 classified when
+the table was made, which are the owner's to check). glibc's build fails on a
+routine generated and not in that table, on a line there with no routine, and
+on a class there that is not this file's
+(`glibc/sysdeps/joist/rpc-class-check.sh`; `glibc/test`'s `make check` runs
+the same check of the table against this file). A row changed here must be
+changed there, and the other way round.
+
 **Status:** seeded 2026-09-23 from the rpctrace data behind
 `docs/mach-inventory.md` (the 60 Hurd RPCs that fired in the three workloads, plus 2 seen in an earlier discarded trace). The full list
 comes from the static `.defs` pass. Rows here are ordered by observed frequency

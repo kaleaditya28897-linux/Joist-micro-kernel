@@ -472,3 +472,481 @@
 	continue;
       if (r == 2)
 	return JG_ABORTED;
+
+# Phase 7 step 8: the client-recovery skeleton (sysdeps/joist/joist-recover.c,
+# its first part: test_recover.c) and the RPCs' table (rpc-class.def:
+# rpc-class-check.sh against docs/rpc-idempotency.md, and test_recover.c).
+
+== rc-dup-not-counted sysdeps/joist/joist-recover.c
+-- find
+      r->refs++;
+      return r;
+-- replace
+      return r;
+
+== rc-close-drops-record sysdeps/joist/joist-recover.c
+-- find
+  if (--r->refs != 0)
+    return NULL;
+-- replace
+  r->refs--;
+
+== rc-unref-no-shift sysdeps/joist/joist-recover.c
+-- find
+      if (!stays)
+-- replace
+      if (0)
+
+== rc-unref-shift-wrap sysdeps/joist/joist-recover.c
+-- find
+			    : (home > hole || home <= i);
+-- replace
+			    : (home > hole && home <= i);
+
+== rc-unref-used sysdeps/joist/joist-recover.c
+-- find
+  t->used--;
+  return path;
+-- replace
+  return path;
+
+== rc-unref-full-table sysdeps/joist/joist-recover.c
+-- find
+  for (uint32_t n = 1; n < t->cap; n++)
+    {
+      i = i + 1 == t->cap ? 0 : i + 1;
+      struct jr_record *s = &t->slot[i];
+-- replace
+  for (;;)
+    {
+      i = i + 1 == t->cap ? 0 : i + 1;
+      struct jr_record *s = &t->slot[i];
+
+== rc-no-room-unbounded sysdeps/joist/joist-recover.c
+-- find
+  if (t->used >= t->cap)
+    return NULL;
+  uint32_t i = jr_home (t, port);
+-- replace
+  uint32_t i = jr_home (t, port);
+
+== rc-grow-drops sysdeps/joist/joist-recover.c
+-- find
+    if (old.slot[i].port != 0)
+-- replace
+    if (old.slot[i].port != 0 && i != 1)
+
+== rc-grow-not-larger sysdeps/joist/joist-recover.c
+-- find
+  if (cap <= t->cap)
+    return NULL;
+-- replace
+  if (cap < t->cap)
+    return NULL;
+
+== rc-join-no-slash sysdeps/joist/joist-recover.c
+-- find
+      if (n == 0 || out[n - 1] != '/')
+-- replace
+      if (0)
+
+== rc-join-bound sysdeps/joist/joist-recover.c
+-- find
+  if (k >= max - n)
+-- replace
+  if (k > max - n)
+
+== rc-join-dir-bound sysdeps/joist/joist-recover.c
+-- find
+      if (d >= max)
+-- replace
+      if (d > max)
+
+== rc-join-absolute sysdeps/joist/joist-recover.c
+-- find
+  if (name[0] == '/')
+    {
+      /* From the root; its leading slashes are one.  */
+-- replace
+  if (0)
+    {
+      /* From the root; its leading slashes are one.  */
+
+== rc-path-old-root sysdeps/joist/joist-recover.c
+-- find
+  if (dir == NULL || dir->port == 0 || dir->path == NULL
+      || dir->rootgen != t->rootgen)
+-- replace
+  if (dir == NULL || dir->port == 0 || dir->path == NULL)
+
+== rc-path-dirfd-ignored sysdeps/joist/joist-recover.c
+-- find
+    = name[0] == '/' ? root : at_cwd ? cwd : jr_find (t, dirport);
+-- replace
+    = name[0] == '/' ? root : cwd;
+
+== rc-path-absolute-from-cwd sysdeps/joist/joist-recover.c
+-- find
+    = name[0] == '/' ? root : at_cwd ? cwd : jr_find (t, dirport);
+-- replace
+    = at_cwd ? cwd : name[0] == '/' ? root : jr_find (t, dirport);
+
+== rc-path-long-why sysdeps/joist/joist-recover.c
+-- find
+  if (n < 0)
+    *why = JR_WHY_PATH_LONG;
+  return n;
+-- replace
+  return n;
+
+== rc-class-inherited sysdeps/joist/joist-recover.c
+-- find
+  if (inherited)
+    r->why = JR_WHY_INHERITED;
+-- replace
+  if (0)
+    r->why = JR_WHY_INHERITED;
+
+== rc-class-unlinked sysdeps/joist/joist-recover.c
+-- find
+	   || (r->has_ident && id->nlink == 0))
+-- replace
+	   || 0)
+
+== rc-class-tmpfile sysdeps/joist/joist-recover.c
+-- find
+  else if ((flags & O_TMPFILE) == O_TMPFILE
+-- replace
+  else if (0
+
+== rc-class-no-ident sysdeps/joist/joist-recover.c
+-- find
+  else if (!r->has_ident)
+    /* Found again
+-- replace
+  else if (id == NULL)
+    /* Found again
+
+== rc-class-pipe sysdeps/joist/joist-recover.c
+-- find
+      r->class = JR_BEST_EFFORT;
+      r->why = JR_WHY_PIPE;
+-- replace
+      r->class = JR_RECOVERABLE;
+      r->why = JR_WHY_PIPE;
+
+== rc-class-device sysdeps/joist/joist-recover.c
+-- find
+  else if (S_ISREG (id->mode) || S_ISDIR (id->mode))
+-- replace
+  else if (!S_ISFIFO (id->mode) && !S_ISSOCK (id->mode))
+
+== rc-ident-not-kept sysdeps/joist/joist-recover.c
+-- find
+      r->has_ident = 1;
+      r->ino = id->ino;
+      r->gen = id->gen;
+-- replace
+      r->has_ident = 1;
+      r->ino = id->ino;
+
+== rc-offset-inherited sysdeps/joist/joist-recover.c
+-- find
+  r->offset = inherited ? JR_NO_OFFSET : 0;
+-- replace
+  r->offset = 0;
+
+== rc-offset-negative sysdeps/joist/joist-recover.c
+-- find
+  r->offset = offset < 0 ? JR_NO_OFFSET : offset;
+-- replace
+  r->offset = offset;
+
+== rc-offset-dropped sysdeps/joist/joist-recover.c
+-- find
+  r->offset = offset < 0 ? JR_NO_OFFSET : offset;
+-- replace
+  r->offset = offset < 0 ? JR_NO_OFFSET : r->offset;
+
+== rc-modes-mask sysdeps/joist/joist-recover.c
+-- find
+  r->modes = modes & JR_MODE_MASK;
+-- replace
+  r->modes = modes;
+
+== rc-reopen-creates sysdeps/joist/joist-recover.c
+-- find
+  return (r->flags & ~(O_CREAT | O_EXCL | O_TRUNC | JR_MODE_MASK))
+-- replace
+  return (r->flags & ~JR_MODE_MASK)
+
+== rc-validate-gen sysdeps/joist/joist-recover.c
+-- find
+  if (r->has_ident && r->ino == ino && r->gen == gen
+-- replace
+  if (r->has_ident && r->ino == ino
+
+== rc-validate-ino sysdeps/joist/joist-recover.c
+-- find
+  if (r->has_ident && r->ino == ino && r->gen == gen
+-- replace
+  if (r->has_ident && r->gen == gen
+
+== rc-validate-no-ident sysdeps/joist/joist-recover.c
+-- find
+  if (r->has_ident && r->ino == ino && r->gen == gen
+-- replace
+  if (r->ino == ino && r->gen == gen
+
+== rc-stale-forgotten sysdeps/joist/joist-recover.c
+-- find
+      && r->why != JR_WHY_STALE)
+    return 0;
+-- replace
+      )
+    return 0;
+
+== rc-error-stale sysdeps/joist/joist-recover.c
+-- find
+  if (why == JR_WHY_STALE)
+    return ESTALE;
+-- replace
+  if (why == JR_WHY_STALE)
+    return EIO;
+
+== rc-error-net sysdeps/joist/joist-recover.c
+-- find
+  if (why == JR_WHY_NET)
+    return ECONNRESET;
+-- replace
+  if (why == JR_WHY_NET)
+    return EIO;
+
+== rc-rpc-unknown-replayed sysdeps/joist/joist-recover.c
+-- find
+  return p != NULL ? p->class : JR_RPC_NON_IDEMPOTENT;
+-- replace
+  return p != NULL ? p->class : JR_RPC_IDEMPOTENT;
+
+== rc-rpc-search sysdeps/joist/joist-recover.c
+-- find
+      else
+	hi = mid;
+-- replace
+      else
+	hi = mid - 1;
+
+== rc-rpc-first-line sysdeps/joist/joist-recover.c
+-- find
+	  while (mid > 0 && jr_rpcs[mid - 1].id == id)
+-- replace
+	  while (0)
+
+== rc-lost-non-idempotent-replayed sysdeps/joist/joist-recover.c
+-- find
+	default:
+	  v.replay = 0;
+	  break;
+-- replace
+	default:
+	  v.replay = 1;
+	  break;
+
+== rc-lost-as-not-sent sysdeps/joist/joist-recover.c
+-- find
+  if (!lost)
+    /* Never sent
+-- replace
+  if (1)
+    /* Never sent
+
+== rc-not-sent-as-lost sysdeps/joist/joist-recover.c
+-- find
+  if (!lost)
+    /* Never sent
+-- replace
+  if (0)
+    /* Never sent
+
+== rc-lost-append-replayed sysdeps/joist/joist-recover.c
+-- find
+      return r->offset != JR_NO_OFFSET && !(r->modes & O_APPEND);
+-- replace
+      return r->offset != JR_NO_OFFSET;
+
+== rc-lost-read-no-offset sysdeps/joist/joist-recover.c
+-- find
+      return r->offset != JR_NO_OFFSET;
+    case JR_COND_NOT_APPEND:
+-- replace
+      return 1;
+    case JR_COND_NOT_APPEND:
+
+== rc-lost-write-no-offset sysdeps/joist/joist-recover.c
+-- find
+      return r->offset != JR_NO_OFFSET && !(r->modes & O_APPEND);
+-- replace
+      return !(r->modes & O_APPEND);
+
+== rc-lost-args-replayed sysdeps/joist/joist-recover.c
+-- find
+      /* By arguments the entry point is not told.  */
+      return 0;
+-- replace
+      /* By arguments the entry point is not told.  */
+      return 1;
+
+== rc-verdict-class-ignored sysdeps/joist/joist-recover.c
+-- find
+  if (r->class != JR_RECOVERABLE)
+    return v;
+-- replace
+  if (0)
+    return v;
+
+== rc-verdict-other-root sysdeps/joist/joist-recover.c
+-- find
+  if (r->class == JR_RECOVERABLE && r->rootgen != rootgen)
+-- replace
+  if (0)
+
+== rc-verdict-unbounded sysdeps/joist/joist-recover.c
+-- find
+  if (r->attempts >= JR_ATTEMPTS_MAX)
+-- replace
+  if (r->attempts > JR_ATTEMPTS_MAX)
+
+== rc-verdict-not-marked sysdeps/joist/joist-recover.c
+-- find
+      r->state = JR_GONE;
+      r->gone_err = err;
+-- replace
+      r->gone_err = err;
+
+== rc-verdict-first-error sysdeps/joist/joist-recover.c
+-- find
+  if (r->state == JR_LIVE)
+    {
+      r->state = JR_GONE;
+-- replace
+  if (1)
+    {
+      r->state = JR_GONE;
+
+== rc-verdict-success sysdeps/joist/joist-recover.c
+-- find
+  struct jr_verdict v = { EIO, 0 };
+-- replace
+  struct jr_verdict v = { 0, 0 };
+
+== rc-chroot-same-root sysdeps/joist/joist-recover.c
+-- find
+  t->rootgen++;
+
+-- replace
+
+
+== rc-chroot-root-recoverable sysdeps/joist/joist-recover.c
+-- find
+  if (root->class == JR_RECOVERABLE)
+    {
+-- replace
+  if (0)
+    {
+
+== rc-dir-old-path-lost sysdeps/joist/joist-recover.c
+-- find
+  char *old = rec->path;
+  memset (rec, 0, sizeof *rec);
+-- replace
+  char *old = NULL;
+  memset (rec, 0, sizeof *rec);
+
+== rc-dir-port sysdeps/joist/joist-recover.c
+-- find
+  rec->port = port;
+  rec->refs = 1;
+  jr_describe
+-- replace
+  rec->refs = 1;
+  jr_describe
+
+== rc-new-record-class sysdeps/joist/joist-recover.c
+-- find
+  r->class = JR_UNRECOVERABLE;
+  r->why = (uint8_t) why;
+-- replace
+  r->class = JR_RECOVERABLE;
+  r->why = (uint8_t) why;
+
+== rc-new-record-offset sysdeps/joist/joist-recover.c
+-- find
+  r->offset = JR_NO_OFFSET;
+  r->rootgen = t->rootgen;
+-- replace
+  r->rootgen = t->rootgen;
+
+== tbl-io-write-idempotent sysdeps/joist/rpc-class.def
+-- find
+JOIST_RPC (io_write, 21000, CONDITIONAL, NOT_APPEND)
+-- replace
+JOIST_RPC (io_write, 21000, IDEMPOTENT, NONE)
+
+== tbl-io-read-condition sysdeps/joist/rpc-class.def
+-- find
+JOIST_RPC (io_read, 21001, CONDITIONAL, OFFSET_RESTORED)
+JOIST_RPC (io_read_request, 21001, CONDITIONAL, OFFSET_RESTORED)
+-- replace
+JOIST_RPC (io_read, 21001, CONDITIONAL, ARGS)
+JOIST_RPC (io_read_request, 21001, CONDITIONAL, ARGS)
+
+== tbl-doc-class sysdeps/joist/rpc-class.def
+-- find
+JOIST_RPC (dir_unlink, 20022, NON_IDEMPOTENT, NONE)
+-- replace
+JOIST_RPC (dir_unlink, 20022, IDEMPOTENT, NONE)
+
+== tbl-doc-line-gone sysdeps/joist/rpc-class.def
+-- find
+JOIST_RPC (proc_wait, 
+-- replace
+JOIST_RPC (proc_wait_, 
+
+== tbl-condition-missing sysdeps/joist/rpc-class.def
+-- find
+JOIST_RPC (file_utimens, 
+-- replace
+JOIST_RPC (file_utimens, 1
+
+== tbl-request-other-class sysdeps/joist/rpc-class.def
+-- find
+JOIST_RPC (io_stat_request, 21013, IDEMPOTENT, NONE)
+-- replace
+JOIST_RPC (io_stat_request, 21013, NON_IDEMPOTENT, NONE)
+
+== tbl-out-of-order sysdeps/joist/rpc-class.def
+-- find
+JOIST_RPC (io_stat, 21013, IDEMPOTENT, NONE)
+JOIST_RPC (io_stat_request, 21013, IDEMPOTENT, NONE)
+-- replace
+JOIST_RPC (io_stat_request, 21013, IDEMPOTENT, NONE)
+JOIST_RPC (io_stat, 21013, IDEMPOTENT, NONE)
+
+== rc-same-fsid sysdeps/joist/joist-recover.c
+-- find
+  return a->have && b->have && a->fsid == b->fsid && a->ino == b->ino
+-- replace
+  return a->have && b->have && a->ino == b->ino
+
+== rc-same-gen sysdeps/joist/joist-recover.c
+-- find
+  return a->have && b->have && a->fsid == b->fsid && a->ino == b->ino
+	 && a->gen == b->gen;
+-- replace
+  return a->have && b->have && a->fsid == b->fsid && a->ino == b->ino;
+
+== rc-same-unknown sysdeps/joist/joist-recover.c
+-- find
+  return a->have && b->have && a->fsid == b->fsid && a->ino == b->ino
+-- replace
+  return a->fsid == b->fsid && a->ino == b->ino

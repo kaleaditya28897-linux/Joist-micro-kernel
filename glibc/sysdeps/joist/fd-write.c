@@ -43,6 +43,7 @@
 #include <hurd/fd.h>
 #include <mach/mig_errors.h>
 #include "joist_mig.h"
+#include "joist-recover.h"
 
 #define JOIST_IO_WRITE_MAX JOIST_MIG_WINDOW_MAX
 /* A body is at most JOIST_MIG_WORDS words; io_write's takes the count and
@@ -63,7 +64,15 @@ static error_t
 writefd (void *ctx, io_t port)
 {
   struct writefd *w = ctx;
-  return __io_write (port, w->buf, w->nbytes, w->offset, &w->wrote);
+  /* The reply carries the description's file pointer as the write left
+     it (io.defs' NEW_OFFSET: Phase 7 step 8), which its recovery record
+     keeps (joist-recover.h: where the offset changes).  */
+  loff_t fp;
+  error_t err = __io_write (port, w->buf, w->nbytes, w->offset, &w->wrote,
+			    &fp);
+  if (!err)
+    __joist_recover_offset (port, fp);
+  return err;
 }
 
 error_t

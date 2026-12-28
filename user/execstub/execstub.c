@@ -137,7 +137,8 @@ static error_t read_at(mach_port_t file, uint64_t off, uint8_t *buf, size_t n)
     while (have < n) {
         char *data = (char *)buf + have;
         mach_msg_type_number_t got = (mach_msg_type_number_t)(n - have);
-        error_t err = io_read(file, &data, &got, (loff_t)(off + have), n - have);
+        loff_t fp; /* (io.defs' new_offset, Phase 7 step 8: not used, the reads are at offsets) */
+        error_t err = io_read(file, &data, &got, (loff_t)(off + have), n - have, &fp);
         if (err) {
             return err;
         }

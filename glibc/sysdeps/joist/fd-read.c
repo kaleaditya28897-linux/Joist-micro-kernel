@@ -38,6 +38,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "joist_mig.h"
+#include "joist-recover.h"
 
 /* The read, and where its data goes.  Not a nested function in
    _hurd_fd_read, which clang lacks.  */
@@ -53,7 +54,15 @@ static error_t
 readfd (void *ctx, io_t port)
 {
   struct readfd *r = ctx;
-  return __io_read (port, &r->data, &r->nread, r->offset, r->nbytes);
+  /* The reply carries the description's file pointer as the read left it
+     (io.defs' NEW_OFFSET: Phase 7 step 8), which its recovery record
+     keeps (joist-recover.h: where the offset changes).  */
+  loff_t fp;
+  error_t err = __io_read (port, &r->data, &r->nread, r->offset, r->nbytes,
+			   &fp);
+  if (!err)
+    __joist_recover_offset (port, fp);
+  return err;
 }
 
 /* Is FD's object a regular file?  (Any doubt: no.)  */

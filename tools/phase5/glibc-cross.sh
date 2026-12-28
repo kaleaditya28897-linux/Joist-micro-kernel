@@ -63,6 +63,10 @@ if [ ! -f headers/.done ]; then
     fi
     touch headers/.done
 fi
+# Joist's patches to the Hurd's own headers (tools/phase5/hurd-patches/
+# headers/: io.defs, Phase 7 step 8), each applied once: a work directory
+# whose headers were installed before a patch existed gets it here.
+sh "$here/patches-apply.sh" headers/include "$here"/hurd-patches/headers/*.patch
 # glibc's source, fresh each run, with Joist's patches (tools/phase5/
 # glibc-patches/, in order): what clang needs of the Hurd layer Joist keeps.
 rm -rf src && mkdir -p src && tar -xJf glibc-2.43.tar.xz -C src
@@ -114,6 +118,9 @@ echo "configure: $(date -u)" > "$W/logs/stamps"
     READELF=llvm-readelf MIG="$W/mig/bin/x86_64-gnu-mig" > "$W/logs/configure.log" 2>&1 ||
     { echo "configure failed: logs/configure.log"; tail -20 "$W/logs/configure.log"; exit 1; }
 echo "make: $(date -u)" >> "$W/logs/stamps"
+# The document sysdeps/joist's rpc-class.def is checked against, with the
+# stubs MIG generates (sysdeps/joist/rpc-class-check.sh; Phase 7 step 8).
+JOIST_RPC_DOC="$repo/docs/rpc-idempotency.md"; export JOIST_RPC_DOC
 # -k: past the first failure, so the log holds every one.
 make -k -j"$J" > "$W/logs/make.log" 2>&1 && st=0 || st=$?
 echo "done (make $st): $(date -u)" >> "$W/logs/stamps"

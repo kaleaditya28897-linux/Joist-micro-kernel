@@ -540,9 +540,11 @@ static uint64_t lay_out(uint64_t task, uint64_t entry, uint64_t nmods)
 int io_server(struct joist_mig_msg *in, struct joist_mig_msg *out) __attribute__((weak));
 /* The routine it calls: Hurd's types (kern_return_t, io_t, data_t,
  * mach_msg_type_number_t, loff_t, vm_size_t) in their sizes. */
-int io_write(uint32_t io, char *data, uint32_t n, int64_t offset, uint64_t *amount);
+/* (new_offset: Phase 7 step 8, io.defs' replies as tools/phase5/hurd-patches
+ * has them. The console's output has no file pointer: -1.) */
+int io_write(uint32_t io, char *data, uint32_t n, int64_t offset, uint64_t *amount, int64_t *new_offset);
 
-int io_write(uint32_t io, char *data, uint32_t n, int64_t offset, uint64_t *amount)
+int io_write(uint32_t io, char *data, uint32_t n, int64_t offset, uint64_t *amount, int64_t *new_offset)
 {
     (void)offset;
     if (io != GT_BADGE_CON) {
@@ -550,6 +552,7 @@ int io_write(uint32_t io, char *data, uint32_t n, int64_t offset, uint64_t *amou
     }
     (void)j_debug_write(data, n);
     *amount = n;
+    *new_offset = -1;
     return 0;
 }
 
@@ -558,9 +561,9 @@ int io_write(uint32_t io, char *data, uint32_t n, int64_t offset, uint64_t *amou
 static const uint8_t *stdin_bytes;
 static uint64_t stdin_at;
 
-int io_read(uint32_t io, char **data, uint32_t *n, int64_t offset, uint64_t amount);
+int io_read(uint32_t io, char **data, uint32_t *n, int64_t offset, uint64_t amount, int64_t *new_offset);
 
-int io_read(uint32_t io, char **data, uint32_t *n, int64_t offset, uint64_t amount)
+int io_read(uint32_t io, char **data, uint32_t *n, int64_t offset, uint64_t amount, int64_t *new_offset)
 {
     if (io != GT_BADGE_CON) {
         return 1100;
@@ -585,6 +588,7 @@ int io_read(uint32_t io, char **data, uint32_t *n, int64_t offset, uint64_t amou
         stdin_at += k;
     }
     *n = (uint32_t)k;
+    *new_offset = (int64_t)stdin_at; /* the stdin's file pointer, as this read left it */
     return 0;
 }
 
@@ -663,6 +667,7 @@ static int stub_exited[4];    /* stubfs, procstub, the second client, execstub: 
 static uint64_t execstub_kill(int anywhere);
 static uint64_t boot_counts(uint64_t which, struct j_msg *rep);
 static uint64_t victim_kill(int mid_request);
+static uint64_t stubfs_kill(void);
 int stub_register(uint32_t boot, int kind, uint32_t port);
 int stub_register(uint32_t boot, int kind, uint32_t port)
 {
@@ -737,8 +742,10 @@ static void serve_one(uint64_t ns)
         rep.r[0] = boot_counts(m.r[1], &rep);
     } else if (m.badge == GT_BADGE_BOOT && (uint32_t)m.r[0] == GT_BOOT_KILL) {
         /* The second client (its second word 0 or 1), or execstub (2: only
-         * inside a request; 3: wherever it is). */
-        rep.r[0] = m.r[1] == 2u || m.r[1] == 3u ? execstub_kill(m.r[1] == 3u) : victim_kill(m.r[1] != 0);
+         * inside a request; 3: wherever it is), or stubfs (4). */
+        rep.r[0] = m.r[1] == 4u                    ? stubfs_kill()
+                   : m.r[1] == 2u || m.r[1] == 3u ? execstub_kill(m.r[1] == 3u)
+                                                  : victim_kill(m.r[1] != 0);
 #endif
     } else if ((m.badge == GT_BADGE_CON && io_server != 0)
 #ifdef GT_FS
@@ -1071,9 +1078,9 @@ int node_S_file_check_access(uint32_t file, int *allowed)
 int hr_fsys_getroot(uint32_t fsys, uint32_t dotdot, uint32_t dotdotPoly, const uint32_t *uids,
                     uint32_t nuids, const uint32_t *gids, uint32_t ngids, int flags, int *do_retry,
                     char *retry_name, uint32_t *file);
-int hr_io_read(uint32_t io, char **data, uint32_t *n, int64_t offset, uint64_t amount);
+int hr_io_read(uint32_t io, char **data, uint32_t *n, int64_t offset, uint64_t amount, int64_t *new_offset);
 int hr_io_seek(uint32_t io, int64_t offset, int whence, int64_t *newp);
-int hr_io_write(uint32_t io, const char *data, uint32_t n, int64_t offset, uint64_t *amount);
+int hr_io_write(uint32_t io, const char *data, uint32_t n, int64_t offset, uint64_t *amount, int64_t *new_offset);
 int hr_io_stat(uint32_t io, void *st);
 unsigned long hr_stat_bytes(void);
 long long hr_stat_size(const void *st);
@@ -1090,12 +1097,15 @@ static char rbuf[4096];
 static uint8_t statbuf[512];
 
 /* io_read of `amount` at `offset` (-1: the file pointer): the bytes, as a
- * string's length, or -1 if refused. */
+ * string's length, or -1 if refused. hello_noff: the file pointer the
+ * reply reported (io.defs' new_offset, Phase 7 step 8). */
+static int64_t hello_noff;
 static int64_t hello_read(uint32_t file, int64_t offset, uint64_t amount, const char **got)
 {
     char *data = rbuf;
     uint32_t n = sizeof rbuf;
-    if (hr_io_read(file, &data, &n, offset, amount) != 0) {
+    hello_noff = -2;
+    if (hr_io_read(file, &data, &n, offset, amount, &hello_noff) != 0) {
         return -1;
     }
     *got = data;
@@ -1167,11 +1177,24 @@ static uint32_t hello_client(void)
     check(hr_io_seek(file, 0, HURD_SEEK_SET, &at) == 0 && at == 0, "hello: io_seek SEEK_SET");
     n = hello_read(file, -1, 5, &got);
     check(n == 5 && same(got, "Hello", 5), "hello: io_read at the pointer");
+    /* (Phase 7 step 8) The reply's new_offset is the file pointer, which
+     * io_seek (SEEK_CUR, 0) tells. */
+    int64_t noff1 = hello_noff;
+    check(noff1 == 5 && hr_io_seek(file, 0, HURD_SEEK_CUR, &at) == 0 && at == noff1,
+          "hello: io_read's reply doesn't report the file pointer");
     check(hr_io_seek(file, 2, HURD_SEEK_CUR, &at) == 0 && at == 7, "hello: io_seek SEEK_CUR");
     n = hello_read(file, -1, 100, &got);
     check(n == 7 && same(got, "world!\n", 7), "hello: io_read the rest");
+    int64_t noff2 = hello_noff;
+    check(noff2 == HELLO_LEN && hr_io_seek(file, 0, HURD_SEEK_CUR, &at) == 0 && at == noff2,
+          "hello: io_read's reply doesn't report the file pointer at the end");
     check(hr_io_seek(file, -1, HURD_SEEK_END, &at) == 0 && at == HELLO_LEN - 1u, "hello: io_seek SEEK_END");
     j_puts("hello: io_seek ok\n");
+    j_puts("hello: io_read's reply reports the file pointer (");
+    j_putu((uint64_t)noff1);
+    j_puts(" and ");
+    j_putu((uint64_t)noff2);
+    j_puts(", as io_seek) ok\n");
 
     check(hr_stat_bytes() <= sizeof statbuf, "hello: struct stat larger than the root's buffer");
     check(hr_io_stat(file, statbuf) == 0 && hr_stat_size(statbuf) == HELLO_LEN &&
@@ -1180,7 +1203,9 @@ static uint32_t hello_client(void)
     j_puts("hello: io_stat ok\n");
 
     uint64_t wrote = 77;
-    check(hr_io_write(file, "x", 1, 0, &wrote) == HURD_EBADF && wrote == 77, "hello: io_write not refused");
+    int64_t wnoff = 78;
+    check(hr_io_write(file, "x", 1, 0, &wrote, &wnoff) == HURD_EBADF && wrote == 77 && wnoff == 78,
+          "hello: io_write not refused");
     j_puts("hello: io_write refused ok\n");
 
     /* The plan's measurement, a MIG round trip against the raw IPC one
@@ -1686,6 +1711,28 @@ static uint64_t execstub_kill(int anywhere)
     stub[3].task = 0;
     j_puts(inside ? "glibcroot: execstub destroyed at the program's asking, inside a request\n"
                   : "glibcroot: execstub destroyed at the program's asking, between requests\n");
+    return e;
+}
+
+/* stubfs destroyed (the program asks: GT_BOOT_KILL with 4; glibctest's
+ * recover mode, Phase 7 step 8): every descriptor the program has on it,
+ * and its current and root directories, are a dead server's from then on.
+ * 0; 1 if there is none. */
+static uint64_t stubfs_kill(void)
+{
+    if (stub[0].task == 0) {
+        return 1;
+    }
+    uint64_t e = j_task_destroy(stub[0].task);
+    int more = 1;
+    for (unsigned i = 0; more && i < 1000u; i++) {
+        must(j_continue(1000, &more), "continue");
+    }
+    (void)j_cap_delete(stub[0].thread);
+    (void)j_cap_delete(stub[0].sc);
+    (void)j_cap_delete(stub[0].task);
+    stub[0].task = 0;
+    j_puts("glibcroot: stubfs destroyed at the program's asking\n");
     return e;
 }
 

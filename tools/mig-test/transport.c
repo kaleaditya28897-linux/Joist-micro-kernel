@@ -296,10 +296,10 @@ void jt_fail(const char *routine, int r, const char *what)
 
 kern_return_t io_seek(io_t io_object, loff_t offset, int whence, loff_t *newp);
 kern_return_t io_write(io_t io_object, const_data_t data, mach_msg_type_number_t dataCnt, loff_t offset,
-                       vm_size_t *amount);
+                       vm_size_t *amount, loff_t *new_offset);
 kern_return_t io_reauthenticate(io_t auth_object, mach_port_t rendezvous2);
 kern_return_t io_read(io_t io_object, data_t *data, mach_msg_type_number_t *dataCnt, loff_t offset,
-                      vm_size_t amount);
+                      vm_size_t amount, loff_t *new_offset);
 kern_return_t dir_lookup(file_t start_dir, const_string_t file_name, int flags, mode_t mode,
                          retry_type *do_retry, string_t retry_name, mach_port_t *result);
 
@@ -350,6 +350,7 @@ static void directed(void)
 {
     loff_t pos;
     vm_size_t amount;
+    loff_t noff; /* io.defs' new_offset (Phase 7 step 8) */
     jt_out_seed = 1;
     /* A routine's waittime (io_select's, interrupt_operation's) bounds its
      * Call, and only such a routine's: the stub passes it on. */
@@ -390,7 +391,7 @@ static void directed(void)
                joist_mig_put(&b, z, sizeof z - 4096u) == 0 && joist_mig_put(&b, z, 1u) == -1,
            1);
     static char big[JOIST_MIG_WINDOW_MAX + 1u];
-    expect("io_write, past what a call carries", io_write(7, big, sizeof big, 0, &amount), JOIST_MIG_ARRAY_TOO_LARGE);
+    expect("io_write, past what a call carries", io_write(7, big, sizeof big, 0, &amount, &noff), JOIST_MIG_ARRAY_TOO_LARGE);
     windows();
     exec_arrays(0);
     exec_arrays(1);
@@ -489,7 +490,8 @@ static long read_one(uint64_t s, vm_size_t amount, int *r)
     data_t data = small;
     mach_msg_type_number_t n = sizeof small;
     jt_out_seed = s;
-    *r = io_read(7, &data, &n, 0, amount);
+    loff_t noff;
+    *r = io_read(7, &data, &n, 0, amount, &noff);
     if (*r != KERN_SUCCESS) {
         return -1;
     }
@@ -503,18 +505,19 @@ static long read_one(uint64_t s, vm_size_t amount, int *r)
 static void windows(void)
 {
     vm_size_t amount;
+    loff_t noff; /* io.defs' new_offset (Phase 7 step 8) */
     static char data[100000];
     for (size_t i = 0; i < sizeof data; i++) {
         data[i] = (char)(i * 7u);
     }
     jt_out_seed = 1;
-    expect("io_write of 100000 bytes: through the read window, in two copies", io_write(7, data, sizeof data, 0, &amount),
+    expect("io_write of 100000 bytes: through the read window, in two copies", io_write(7, data, sizeof data, 0, &amount, &noff),
            KERN_SUCCESS);
     jt_tamper = T_SHORT;
-    expect("io_write, its server's copy short (a page not present)", io_write(7, data, sizeof data, 0, &amount),
+    expect("io_write, its server's copy short (a page not present)", io_write(7, data, sizeof data, 0, &amount, &noff),
            JOIST_MIG_BAD_ARGUMENTS);
     jt_tamper = T_GONE;
-    expect("io_write, its caller gone before the server's copy", io_write(7, data, sizeof data, 0, &amount), 11);
+    expect("io_write, its caller gone before the server's copy", io_write(7, data, sizeof data, 0, &amount, &noff), 11);
     jt_check_windows("io_write");
 
     /* io_read: a seed whose server returns more than fits in line. */

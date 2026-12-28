@@ -32,7 +32,10 @@
 #   mm-gone-bind-refused    servers/mm/mm.c: bind_nosenders fails at
 #                           MM_REQ_INIT. INIT must fail (MM_E_KERNEL), mm
 #                           never be ready: `mmroot-gone` stops at "mm's
-#                           INIT failed" and never says "started".
+#                           INIT failed" and never says "started"; and mm
+#                           itself must say on the console why it refused
+#                           (Phase 7 step 8: "mm: MM_REQ_INIT refused
+#                           (N): ..."; the root sees only the number).
 #
 # usage: tools/phase7/mm-mutants.sh OUT [NAME...]
 #   OUT   OUT/NAME/ gets each mutant's copy of the sources, OUT/unmutated/
@@ -114,8 +117,10 @@ refused() {
     case $first in *"BUILD FAILED"*) echo "$name: DID NOT BUILD ($OUT/$name/selftest.out)"; return 1 ;; esac
     if grep -a -q "mm: mm's INIT gave $MM_E_KERNEL_N" "$OUT/$name/selftest.out" &&
         grep -a -q "mm: FAILED: mm's INIT failed" "$OUT/$name/selftest.out" &&
+        grep -a -q "^mm: MM_REQ_INIT refused ($MM_E_KERNEL_N): its endpoint's no-senders could not be bound" "$OUT/$name/selftest.out" &&
         ! grep -a -q "mm: started, passive ok" "$OUT/$name/selftest.out"; then
         echo "caught   $name: mm's INIT gave MM_E_KERNEL ($MM_E_KERNEL_N) and mm never started; $first"
+        echo "         mm said: $(grep -a -m1 '^mm: MM_REQ_INIT refused' "$OUT/$name/selftest.out" | tr -d '\r')"
     else
         echo "SURVIVED $name: $first"; return 1
     fi

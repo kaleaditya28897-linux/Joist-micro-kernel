@@ -306,7 +306,8 @@ kern_return_t trivfs_S_io_write (trivfs_protid_t io_object,
 				 const_data_t data,
 				 mach_msg_type_number_t dataCnt,
 				 loff_t offset,
-				 vm_size_t *amount);
+				 vm_size_t *amount,
+				 loff_t *new_offset);
 
 kern_return_t trivfs_S_io_read (trivfs_protid_t io_object,
 				mach_port_t reply,
@@ -314,7 +315,8 @@ kern_return_t trivfs_S_io_read (trivfs_protid_t io_object,
 				data_t *data,
 				mach_msg_type_number_t *dataCnt,
 				loff_t offset,
-				vm_size_t amount);
+				vm_size_t amount,
+				loff_t *new_offset);
 
 kern_return_t trivfs_S_io_seek (trivfs_protid_t io_object,
 				mach_port_t reply,
