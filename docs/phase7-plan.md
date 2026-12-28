@@ -2638,3 +2638,101 @@ the replies of `io_read` and `io_write`.
   boots of 30 each; the 31 mutants of `mutants.sh` that touch a changed
   file and `mm-mutants.sh`'s four, each caught; glibc's test sets as
   step 7 left them (185, 240, 125, 166; malloc 80, 88).
+
+### Step 9: the design of the exit program, static (2026-12-28, accepted)
+
+The exit criterion (§11, this plan's Inputs): *a statically linked C
+program using files, `fork`, `exec`, signals and threads runs correctly
+against a stub filesystem.* Step 9 writes that program and makes it pass;
+step 11 runs it, and everything else, as the exit run.
+
+**1. The program: `user/exitprog/exitprog.c`, plain POSIX.** It includes
+only POSIX and pthread headers, nothing of Joist's or the Hurd's, so it is
+a program anyone could have written. One source, built two ways: statically
+for Joist with Joist's glibc, and natively on Linux in joist-dev2 with
+Linux's glibc. It prints one line per check (`files: dup shares the
+offset: ok`, or the value it got against the one it wanted) and exits 0
+only if every check passed. What it checks:
+- **Files:** create, `write`, `read`, `lseek`, `pread`, `pwrite`,
+  `ftruncate`, `fstat` and `stat`; `O_APPEND`; `rename`, `unlink`,
+  `mkdir`, `rmdir`; `opendir`/`readdir` (names sorted before printing);
+  `dup`/`dup2` sharing one offset; `fcntl`'s flags; stdio (`fopen`,
+  `fprintf`, `fgets`); a file mapped `MAP_SHARED` and `MAP_PRIVATE`,
+  `msync`, and `SIGBUS` past the file's end.
+- **`fork`:** a child that changes a file and exits with a status the
+  parent reads with `waitpid`; the child sharing the parent's offset; 16
+  children at once; a `fork` while another thread runs (the child has one
+  thread).
+- **`exec`:** a forked child execs the program itself in a child mode,
+  with arguments and an environment; a descriptor kept across `exec` and
+  read by the new program, one with `O_CLOEXEC` closed in it; `execve`
+  of a missing file (`ENOENT`) and of one without its execute bit
+  (`EACCES`) leaving the caller whole; `posix_spawn` with file actions
+  (`addopen`, `adddup2`) and its status.
+- **Signals:** an `SA_SIGINFO` handler for `SIGUSR1` sent by `kill` to
+  itself and to a child; `SIGCHLD`; `sigprocmask`, a pending signal,
+  `sigsuspend`; `alarm` and `setitimer`; `SIGSEGV` with `SEGV_MAPERR` and
+  `SEGV_ACCERR` and its `si_addr`, left by `siglongjmp`; `abort` in a
+  child (`WIFSIGNALED`, `SIGABRT`).
+- **Threads:** 8 threads counting under a mutex; a condition variable
+  between a producer and a consumer; `pthread_once`; `__thread` per
+  thread; `pthread_kill` to a thread with a handler; a signal to the
+  process taken by the one thread that leaves it unblocked; join values.
+- **Correctly means: what Linux says.** The two transcripts must be the
+  same, line for line. The program prints nothing that differs by system
+  (no process IDs, no addresses, no times); a line that must differ is a
+  fault in the program, not an exception to the rule.
+
+**2. On Joist.** `stubfs`'s archive holds `/bin/exitprog`; `glibcroot`
+starts it as it starts the test programs, with `stubfs`, `procstub` and
+`execstub`. A selftest `exitprog` on 1, 2 and 4 CPUs, KVM and emulated, in
+`kernel check`, which compares the serial log's transcript with Linux's,
+kept in the tree. Also `exitprog -j 4`: four copies at once by
+`posix_spawn`, each on its own files, which must each pass. In the step's
+runs: 30 boots on each of the six machines, and `-j 4` 10 boots on each.
+
+**3. What its runs find.** A check that fails on Joist and passes on
+Linux is a fault to mend, where it is in glibc's Joist files, the stubs or
+`mm` and needs no decision; otherwise it stops at a question for the
+owner. Every mutant of `tools/phase7/mutants.sh` and `mm-mutants.sh` is
+also run once under `exitprog`, as a measure of what it covers: the count
+it catches is reported, not required.
+
+**4. Step 8's four, as the owner decided (2026-12-28):** a dead server's
+`MACH_SEND_INVALID_DEST` and `MIG_SERVER_DIED` become `EIO` in Joist's
+`__hurd_fail` (`mkdir`, `unlink` and their like; the `recover` mode then
+checks them); generated stubs depending on their `.defs` under Clang; a
+selftest's image keyed by its programs' path, so a program from another
+directory can't stay in it; `fork-turn-wakes-one` 30 boots on 4 CPUs.
+
+**5. What earlier phases left to Phase 7, checked.** The Inputs list
+items left by Phases 5 and 6. Each gets its state in the Progress entry,
+with where it was done: `thread_set_tls` (step 2), locks as critical
+sections (step 3), `fd-read.c`'s loop and `fd-write.c`'s cap (step 4),
+`htl`'s stack (step 5), `pager_memcpy`'s recovery (step 5), `fork`'s
+window lock and file mappings (step 6), libports' 1 in 21 on 4 CPUs.
+Two are not done as far as the plan's entries show: robust mutexes seeing
+an owner's death (`htl/tst-robust*`), and thread arenas' heaps in regions
+("if measured worth it"). The step finds whether each holds today and
+proposes where each goes.
+
+**Not in it:** pipes, sockets and terminals (no `pflocal` or `term` until
+Phase 8; a `fork` and `exec` test without a pipe uses files); `#!`
+scripts and set-user-ID programs (Phase 8, step 7's design); dynamic
+linking (step 10).
+
+**Tests and numbers.** The program is its own test, against Linux. The
+selftests in `kernel check`; every run of the earlier steps again from
+the final tree; `exitprog`'s time on Joist (KVM, 1 CPU, the P53 quiet)
+against Linux's in joist-dev2, as a figure for the exit record, not a
+gate.
+
+**Accepted by the owner (2026-12-28), with each recommendation:**
+Linux's transcript is what "correctly" means; the exit without pipes;
+robust mutexes and arenas found and proposed by this step.
+
+**The questions as they were put:** (1) Linux's transcript as what "correctly"
+means (recommended), or the program's own checks alone? (2) The exit
+without pipes, since the criterion names files, `fork`, `exec`, signals
+and threads and Phase 8 brings `pflocal`? (3) Robust mutexes and arenas:
+found and proposed by this step (recommended), or left to the exit run?
