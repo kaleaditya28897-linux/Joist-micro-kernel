@@ -27,7 +27,9 @@ Three uses, each from `tools/p53/` in the repository:
 service `joist-dev2`, `tools/p53/sv/`; started at boot; `sv down` asks the
 guest to power off). The disk of Proxmox VM 114, moved: Debian 13.7 with
 the toolchain listed under VM 113 and 114 below, unchanged. 8 virtual CPUs,
-8 GB; QEMU's user-mode network with the guest's SSH on the P53's loopback
+9 GB (8 until 2026-10-29, 12 until 2026-12-29) and a balloon with free-page
+reporting, so the P53 gets back what the guest frees (the script says why);
+QEMU's user-mode network with the guest's SSH on the P53's loopback
 port 2222, reached as `ssh joist-dev2` (an alias that jumps through the
 P53); `tools/dev/remote.sh` uses it. KVM works inside it (for the
 self-tests that need a real CPU).
@@ -116,7 +118,7 @@ replaces. The Proxmox VMs 111, 112, 113 and 114 were then deleted.
 
 A Proxmox container on pve1 (Xeon E5-2670, 16 threads, 31 GB), made at the
 owner's suggestion for CBMC proofs that need more memory than joist-dev2's
-11 GB or the laptop's 23 GB (Phase 6's operations 31-33).
+9 GB (11 at the time) or the laptop's 23 GB (Phase 6's operations 31-33).
 
 | | |
 |---|---|

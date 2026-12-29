@@ -18,8 +18,19 @@
 # emulated 4-CPU self-test needs more than two cores; 2026-10-15 and -17;
 # see tools/p53/rc.local-bench and docs/testbed.md).
 #
-# 12 GB of memory (8 until 2026-10-29: CBMC's proofs of the scheduling calls
-# with two threads ran out) and a 100 GB disk (40 until the same day, grown
+# 9 GB of memory and a balloon with free-page reporting (2026-12-29): what
+# the guest frees goes back to the P53, so this process holds what the guest
+# uses, not all it has ever touched. With 12 GB and no balloon, QEMU grew
+# towards 12 GB over a long hand-off and, beside a host test's 7-14 GB, the
+# P53 (15.6 GB) ran out: its OOM killer took this VM on 2026-12-28. (8 GB
+# until 2026-10-29, 12 until 2026-12-29: CBMC's proofs of the scheduling
+# calls with two threads ran out at 8; big proofs now run on joist-cbmc.)
+# After the balloon was added OVMF put its own shell before the disk and
+# Debian's boot entry was gone: one was added again from OVMF's shell
+# (`bcfg boot add 0 fs0:\EFI\debian\shimx64.efi "debian"`, kept in
+# efivars.fd). Measured: 3 GB touched and freed in the guest, back on the
+# P53 within 15 s.
+# A 100 GB disk (40 until the same day, grown
 # online with QEMU's block_resize, then growpart and resize2fs in the guest:
 # room for decision 0026's bootstrap and LLVM builds).
 #
@@ -29,10 +40,11 @@
 # UEFI). The Debian cloud image has both boot paths.
 dir=/srv/joist/vms/joist-dev2
 exec taskset -c 0,1,6-11 qemu-system-x86_64 -name joist-dev2,debug-threads=on \
-    -machine q35,accel=kvm -cpu host -smp 8 -m 12288 \
+    -machine q35,accel=kvm -cpu host -smp 8 -m 9216 \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
     -drive if=pflash,format=raw,file=$dir/efivars.fd \
     -drive file=$dir/disk.qcow2,if=virtio,discard=unmap,cache=writeback \
+    -device virtio-balloon-pci,free-page-reporting=on \
     -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 \
     -device virtio-net-pci,netdev=n0,mac=02:00:00:00:00:03 \
     -display none -vga none \
