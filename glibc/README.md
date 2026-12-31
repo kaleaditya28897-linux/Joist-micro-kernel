@@ -88,7 +88,10 @@ Mach's `.defs` (`mach_port_allocate.c`, `RPC_mach_port_mod_refs.c`, ...).
   `tools/phase5/glibc-patches/0014`) when an RPC finds its server gone:
   until something restarts (Phase 9) it returns the POSIX error of the
   record's class (`EIO`; `ESTALE`, `ECONNRESET`), and no `SIGLOST` is
-  raised. `rpc-class.def`: the idempotency class of every routine MIG
+  raised. Everywhere else (a port a call looked up itself: `mkdir`,
+  `unlink`, `rename` and their like) `__hurd_fail` gives `EIO` for a
+  server gone, not the Hurd's `EIEIO` (Phase 7 step 9; one hook,
+  `tools/phase5/glibc-patches/0015`, defined in `sysdeps/joist/Makefile`). `rpc-class.def`: the idempotency class of every routine MIG
   generates a stub for, checked by the build against the stubs and
   against `docs/rpc-idempotency.md` (`rpc-class-check.sh`). The Hurd's
   `io.defs` is patched (`tools/phase5/hurd-patches/`): `io_read`'s and

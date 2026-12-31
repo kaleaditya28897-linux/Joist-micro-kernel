@@ -20,7 +20,7 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
        #  build; N a name: the normal kernel with user/N as the root task)
     n=$1; want=$2; shift 2
     ub="-fsanitize=undefined -fsanitize-trap=undefined"
-    mods=""; uextra=""; ubuild=build; ksizes=""; cpu=""; smp=""; tmo=""; xmake=""; mmflags=""; mem=""
+    mods=""; uextra=""; ubuild=build; ksizes=""; cpu=""; smp=""; tmo=""; xmake=""; mmflags=""; mem=""; xscript=""
     chk="-DRUN_CHECK_INVARIANTS"
     # Phase 3 step 9: NAME on 2 or 4 CPUs (smp2-NAME, smp4-NAME); with
     # "kvm" before the count, on the real CPU's (kvm-smp4-NAME), where
@@ -274,6 +274,24 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
             { echo "selftest $full: SKIPPED (STUBFS or GLIBCTEST unset: tools/phase7/stubs.sh)"; return; }
         xmake="GLIBC_MODE=$n STUBS=$STUBFS"
         [ "$n" != execlimits ] || xmake="$xmake EXECSTUB_ELF=execstub-slow" ;;
+    # Phase 7 step 9: the exit program (user/exitprog; the plan's design
+    # of step 9), the archive's /bin/exitprog ($STUBFS/exitprog.elf, which
+    # tools/phase7/stubs.sh builds with the stubs), started by glibcroot
+    # (GT_EXITPROG) through execstub with stubfs and procstub: the fork
+    # runs' image (the program has 16 children at once). Its transcript,
+    # the lines of the serial log between the root's "started" and "the
+    # program ended" that begin with one of its topics, must be Linux's
+    # (xscript), line for line. exitprog-j4: "exitprog -j 4", four copies
+    # at once (EXITPROG_JOBS).
+    exitprog|exitprog-j4) kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=40960u"; root=glibcroot; mem=512M
+        mods="$gmods stubfs fsarchive execstub procstub"
+        uextra="-DGT_FS -DGT_PROC -DGT_EXITPROG -DGT_TREE_TASKS=36u -DLD_LOG=8192u -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=32768u -DGT_MM_TABLES=160u"
+        mmflags="-DMM_MAX_TASKS=48u -DMM_TASK_PAGES=16384u -DMM_PAGES=32768u -DMM_CHILD_QUOTA=128u"; ubuild=build/$n; tmo=1500
+        ksizes="-DJOIST_MAX_OBJECTS=8192u -DJOIST_MAX_CSPACES=64u -DJOIST_MAX_THREADS=256u -DJOIST_MAX_LEAVES=512u -DJOIST_MAX_REGIONS=128u -DJOIST_MAX_BADGE_ACCTS=1024u -DROOT_BUDGET=16384u"
+        [ -n "${STUBFS:-}" ] && [ -n "${GLIBCTEST:-}" ] ||
+            { echo "selftest $full: SKIPPED (STUBFS or GLIBCTEST unset: tools/phase7/stubs.sh)"; return; }
+        xmake="GLIBC_MODE=exitprog STUBS=$STUBFS EXITPROG=$STUBFS/exitprog.elf"; xscript=../user/exitprog/exitprog.linux.txt
+        [ "$n" != exitprog-j4 ] || { xmake="$xmake EXITPROG_JOBS=4"; xscript=../user/exitprog/exitprog-j4.linux.txt; } ;;
     [0-9]*) kextra="-DJOIST_SELFTEST=$n"; root=hello ;;
     ubsan-[0-9]*) kextra="$ub -DJOIST_SELFTEST=${n#ubsan-}"; root=hello ;;
     ubsan-*) kextra="$ub"; root=${n#ubsan-} ;;
@@ -308,10 +326,18 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     ok=1
     [ "$st" -eq "$want" ] || ok=0
     for p in "$@"; do grep -a -q -- "$p" $log || ok=0; done
+    # The exit program's transcript against Linux's, line for line.
+    if [ -n "$xscript" ]; then
+        tr -d '\r' < $log | sed -n '/^glibcroot: started$/,/^glibcroot: the program ended$/p' |
+            grep -a -E '^(exitprog|files|fork|exec|signals|threads): ' > $log.transcript
+        cmp -s $xscript $log.transcript || ok=0
+    fi
     if [ $ok -eq 1 ]; then
         echo "selftest $n: ok ($(grep -a -m1 -E 'EXCEPTION|UBSAN|#BP|ping: [0-9]+ round|STACK SMASHED|sched: all ok|fault: all ok|cascade: (all ok|FAILED)|ipcbench: done|smp: (all ok|one CPU)|grow: all ok|faultinj: all ok|revoke: all ok|mm: (all ok|FAILED)|cow: (all ok|FAILED)|glibcroot: (all ok|FAILED)|root task (fault|exited|refused)|refused|sysfuzz: done' $log | tr -d '.' | sed 's/^joist: //'))"
     else
-        echo "selftest $n: FAILED (QEMU status $st, wanted $want)"; cat $log; fail=1
+        echo "selftest $n: FAILED (QEMU status $st, wanted $want)"
+        [ -z "$xscript" ] || { echo "its transcript against Linux's ($xscript: <):"; diff $xscript $log.transcript | head -60; }
+        cat $log; fail=1
     fi
 }
 run 1 5 "EXCEPTION 6 (#UD invalid opcode)" "rip 0xffffffff8"
@@ -592,13 +618,13 @@ run chk-kvm-smp2-cow3 1 "cow: all ok" "root task exited with code 0"
 # slice of libc's window region (decision 0032), which vm_deallocate and
 # vm_protect refuse.
 run glibc 1 "glibc: main reached" "glibc: malloc ok" "glibc: malloc in a region ok" "glibc: nanosleep ok" "glibc: fork refused ok" \
-    "glibc: getcwd with no root directory: 300 failures, each EIEIO, the heap in use as it was ok" \
+    "glibc: getcwd with no root directory: 300 failures, each EIO, the heap in use as it was ok" \
     "glibc: printf through the console" "glibc: a write past 4 KiB, whole ok" "glibc: a long write ok" "glibc: a long read ok" \
     "glibc: window region held ok" "glibc: stdin at its end ok" \
     "glibc: pthread_join ok" "glibc: mutex ok" "glibc: pid ok" "glibc: robust mutex excludes ok" \
     "glibc: a thread's write ok" "glibc: all ok" "glibcroot: exit status 0, code 0" \
     "glibcroot: all ok" "root task exited with code 0"
-run kvm-smp1-glibc 1 "glibc: a long read ok" "glibc: getcwd with no root directory: 300 failures, each EIEIO, the heap in use as it was ok" "glibc: all ok" "glibcroot: exit status 0, code 0" "glibcroot: all ok" "root task exited with code 0"
+run kvm-smp1-glibc 1 "glibc: a long read ok" "glibc: getcwd with no root directory: 300 failures, each EIO, the heap in use as it was ok" "glibc: all ok" "glibcroot: exit status 0, code 0" "glibcroot: all ok" "root task exited with code 0"
 run kvm-smp2-glibc 1 "glibc: a long read ok" "glibc: all ok" "glibcroot: exit status 0, code 0" "glibcroot: all ok" "root task exited with code 0"
 run kvm-smp4-glibc 1 "glibc: a long read ok" "glibc: all ok" "glibcroot: exit status 0, code 0" "glibcroot: all ok" "root task exited with code 0"
 run kvm-smp1-glibc-clockstop 1 "glibc: nanosleep ok" "glibc: a long read ok" "glibc: all ok" "glibcroot: all ok" "root task exited with code 0"
@@ -719,7 +745,7 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
         "files: names: getcwd at the root with a size of 1 ERANGE (no buffer, and a buffer: nothing written before it); with 2 it fits ok" \
         "files: names: 300 failing getcwd (NULL, n) off the root, each ERANGE, leave the port names and their references as they were ok" \
         "files: names: and the heap in use as it was (the array given back each time) ok" \
-        "files: names: 300 getcwd walks whose directory's io_identity fails (a null port), each EIEIO, leave the port names, their references and the heap in use as they were ok" \
+        "files: names: 300 getcwd walks whose directory's io_identity fails (a null port), each EIO, leave the port names, their references and the heap in use as they were ok" \
         "files: names: getcwd after chdir (to .., to a directory made, back to the root) ok" \
         "files: names: dir_rename into another directory and into the root (stubfs finds its own port by its name) ok" \
         "files: writable: 50 000 bytes in one write, the whole count ok" \
@@ -1018,6 +1044,7 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
         "fork: SIGCHLD with SA_SIGINFO: si_pid, si_status 5, si_code CLD_EXITED ok" \
         "fork: sigtimedwait for SIGCHLD (blocked), pending and waited for: si_pid, si_status, si_code CLD_EXITED ok" \
         "fork: kill of a group (kill (-pgrp)): the child and its two children ended by SIGTERM (theirs reaped by procstub) ok" \
+        "fork: a child whose six threads take and leave the proc port's cell all the while is ended by SIGTERM, 20 times (no thread is stopped with a cell's lock held) ok" \
         "fork: fork with mm out of pages for the children's page tables (its clone refused): EAGAIN ok" \
         "fork: once they are reaped, as many again (nothing left behind) ok" \
         "fork: and mm has every task back: as many children as before ok" \
@@ -1092,6 +1119,7 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
         "exec: fexecve: the program by its descriptor ok" \
         "exec: (a new program's write to its standard output)" \
         "exec: descriptors 0, 1 and 2 open in a new program, and its write to its standard output (the root's console, passed on by execve) ok" \
+        "exec: a new program (by execve, by posix_spawn) forks and waits at once: waitpid has the child and its status, three times ok" \
         "exec: execve with execstub gone: an error, the caller whole ok" \
         "exec: with execstub gone posix_spawn fails in the parent and leaves no child and no task ok" \
         "exec: the mode's end does not wait for its watchdog's sleep ok" \
@@ -1109,7 +1137,9 @@ done
 # one record a description (dup, dup2, close), the bound on a path, the
 # records across fork and exec; then the root destroys stubfs: read on
 # the descriptor is -1 with EIO (no Mach error, no SIGLOST), the same
-# through the current and the root directory, and the records say gone.
+# through the current and the root directory, and the records say gone;
+# and (step 9) mkdir, unlink, rmdir, rename, link and symlink, whose RPC is
+# on a port the call looked up, EIO too (__hurd_fail's, glibc-patches/0015).
 # 1, 2 and 4 CPUs, emulated and under KVM. Skipped where STUBFS or
 # GLIBCTEST is unset.
 for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
@@ -1162,6 +1192,7 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
         "recover: the current directory's record: gone, its path kept ok" \
         "recover: open of an absolute name (the root directory's server gone): -1 with EIO ok" \
         "recover: the root directory's record: gone ok" \
+        "recover: mkdir, unlink, rmdir, rename, link, symlink in the dead server's directories (a port the call looked up): -1 with EIO each ok" \
         "recover: still no SIGLOST ok" \
         "recover: close still closes, and ends the record ok" \
         "recover: all ok" \
@@ -1201,6 +1232,24 @@ for cpus in kvm-smp1- ${SELFTEST_LONG:+emu kvm-smp2- kvm-smp4-}; do
         "exec: after them mm's tasks as before (each caller cancelled its new task), its records sound ok" \
         "exec: and 8 more execs run, one after another: nothing of stubfs's 8 is left taken ok" \
         "execlimits: all ok" \
+        "glibcroot: all ok" \
+        "root task exited with code 0"
+done
+# Phase 7 step 9: the exit program (user/exitprog/exitprog.c; the plan's
+# exit criterion and its design of step 9): a plain POSIX program using
+# files, fork, exec, signals and threads, statically linked with Joist's
+# glibc, run from stubfs's archive (/bin/exitprog) with stubfs, procstub
+# and execstub. It must exit 0, and its transcript must be the one the
+# same source gives on Linux (user/exitprog/exitprog.linux.txt, made by
+# tools/phase7/exitprog-linux.sh), line for line. 1, 2 and 4 CPUs,
+# emulated and under KVM. Skipped where STUBFS or GLIBCTEST is unset.
+for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
+    run ${cpus}exitprog 1 \
+        "glibcroot: the program built by execstub from /bin/exitprog (stubfs's archive)" \
+        "exitprog: its directory is empty at the end, and removed: ok" \
+        "exitprog: [0-9]* checks, all ok" \
+        "procstub: pid 2 marked its exit, status 0" \
+        "glibcroot: exit status 0, code 0" \
         "glibcroot: all ok" \
         "root task exited with code 0"
 done

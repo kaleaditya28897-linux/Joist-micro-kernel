@@ -136,6 +136,11 @@ EXECSTUB_ELF ?= execstub
 $(BUILD)/execstub.elf: $(STUBS)/$(EXECSTUB_ELF).elf
 	@mkdir -p $(@D)
 	cp $< $@
+# Phase 7 step 9: EXITPROG names the exit program's ELF (user/exitprog,
+# built outside by ../tools/phase7/exitprog.sh): the archive's
+# /bin/exitprog, in the images that name it (the "exitprog" selftests;
+# the others' archives are as they were).
+EXITPROG ?=
 # /big.bin: more than a window carries (JOIST_MIG_WINDOW_MAX, 8 MiB), for
 # the read in one call that fd-read.c must loop for. FSARCHIVE names
 # another archive to use instead (tools/phase5/glibc-tests-run.sh: a
@@ -147,10 +152,11 @@ $(BUILD)/fsarchive.elf: $(FSARCHIVE)
 	@mkdir -p $(@D)
 	cp $< $@
 else
-$(BUILD)/fsarchive.elf: $(GLIBCTEST)
+$(BUILD)/fsarchive.elf: $(GLIBCTEST) $(EXITPROG)
 	@mkdir -p $(@D)
 	rm -rf $(BUILD)/fsarchive && mkdir -p $(BUILD)/fsarchive/etc $(BUILD)/fsarchive/data/sub $(BUILD)/fsarchive/bin
 	[ -z "$(GLIBCTEST)" ] || { cp $(GLIBCTEST) $(BUILD)/fsarchive/bin/program && chmod 755 $(BUILD)/fsarchive/bin/program; }
+	[ -z "$(EXITPROG)" ] || { cp $(EXITPROG) $(BUILD)/fsarchive/bin/exitprog && chmod 755 $(BUILD)/fsarchive/bin/exitprog; }
 	printf 'Hello from the archive.\n' > $(BUILD)/fsarchive/hello.txt
 	printf 'joist\n' > $(BUILD)/fsarchive/etc/hostname
 	printf 'one\ntwo\nthree\n' > $(BUILD)/fsarchive/data/sub/lines.txt
@@ -196,14 +202,45 @@ GLIBC_STDIN_BYTES ?= 204800
 # (Phase 5 step 10; docs/phase5-data/step10-ioread/), "tlsbench" the cost
 # of setting the TLS base and of htl's thread creation (Phase 7 step 2).
 GLIBC_MODE ?= joist
+# Phase 7 step 9: with GLIBC_MODE=exitprog the program is the exit program,
+# started as "/bin/exitprog" with no environment, or with EXITPROG_JOBS=N
+# as "/bin/exitprog -j N" (N copies at once); with EXITPROG_TIMED set, as
+# "/bin/exitprog -t" (its last line then its time: a measurement, not the
+# selftest, whose transcript has no such line).
+EXITPROG_JOBS ?=
+EXITPROG_TIMED ?=
 $(BUILD)/glibcargs.elf:
 	@mkdir -p $(@D)
+ifeq ($(GLIBC_MODE),exitprog)
+	{ printf 'a /bin/exitprog\n'; [ -z "$(EXITPROG_JOBS)" ] || printf 'a -j\na %s\n' $(EXITPROG_JOBS); \
+	  [ -z "$(EXITPROG_TIMED)" ] || printf 'a -t\n'; \
+	  printf 'i %s\n' $(GLIBC_STDIN_BYTES); } > $@
+else
 	printf 'a glibctest\na %s\ne JOIST=phase5\ne JOIST_STDIN=%s\ni %s\n' \
 	    $(GLIBC_MODE) $(GLIBC_STDIN_BYTES) $(GLIBC_STDIN_BYTES) > $@
+endif
 $(BUILD)/glibcstdin.elf:
 	@mkdir -p $(@D)
 	python3 -c 'import sys; n = int(sys.argv[1]); sys.stdout.buffer.write(bytes((i * 2654435761 & 0xffffffff) >> 24 for i in range(n)))' \
 	    $(GLIBC_STDIN_BYTES) > $@
+
+# Phase 7 step 9 (the owner's answer 15 to step 8): the programs built
+# outside are keyed by where they come from, not by their time alone. A
+# copy here was made again only if the file named was newer than it: name a
+# second directory whose programs are older, and the image kept the first
+# one's and said nothing. programs.key holds the paths, written only when
+# they change; every copy, the archive and the root that links their
+# objects depend on it.
+programs-key = GLIBCTEST=$(abspath $(GLIBCTEST)) GLIBC_CONSOLE=$(abspath $(GLIBC_CONSOLE)) \
+	GLIBC_HELLO=$(abspath $(GLIBC_HELLO)) GLIBC_FS=$(abspath $(GLIBC_FS)) STUBS=$(abspath $(STUBS)) \
+	STUBFS_ELF=$(STUBFS_ELF) EXECSTUB_ELF=$(EXECSTUB_ELF) EXITPROG=$(abspath $(EXITPROG)) \
+	PAGERTEST=$(abspath $(PAGERTEST)) FSARCHIVE=$(abspath $(FSARCHIVE))
+.PHONY: programs-key-check
+$(BUILD)/programs.key: programs-key-check
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(programs-key)' | cmp -s - $@ || printf '%s\n' '$(programs-key)' > $@
+$(BUILD)/stubfs.elf $(BUILD)/procstub.elf $(BUILD)/execstub.elf $(BUILD)/fsarchive.elf $(BUILD)/glibctest.elf \
+    $(BUILD)/pagertest.elf $(BUILD)/glibcroot.elf: $(BUILD)/programs.key
 
 # The memory manager: its loop and its library, from servers/mm.
 $(BUILD)/mmlib.o: $(MM)/mmlib.c $(MM)/mmlib.h

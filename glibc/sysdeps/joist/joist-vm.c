@@ -451,6 +451,21 @@ __jv_deallocate (struct jv_table *t, uint64_t addr, uint64_t size)
   return JV_OK;
 }
 
+/* Whether a shared file's reservation has a page in [PAGE, PAGE + PAGES):
+   mm's refusal (1) of W for such a range, which the table has found
+   reserved throughout, is its capability's, made without MM_PAGER_W (a
+   file open to read alone): mprotect's EACCES (Phase 7 step 9).  */
+static int
+shared_file_in (const struct jv_table *t, uint64_t page, uint64_t pages)
+{
+  uint64_t end = page + pages;
+  for (uint32_t i = first_after (t, page); i < t->n && t->r[i].page < end;
+       i++)
+    if ((t->r[i].file & JV_FILE_SHARED) != 0)
+      return 1;
+  return 0;
+}
+
 int
 __jv_vm_protect (struct jv_table *t, uint64_t addr, uint64_t size,
 		 uint32_t prot)
@@ -466,7 +481,10 @@ __jv_vm_protect (struct jv_table *t, uint64_t addr, uint64_t size,
   int e = __jv_can_protect (t, page, pages);
   if (e != JV_OK)
     return e;
-  e = mm_result (__joist_vm_mm (JV_MM_PROTECT, page, pages, perms));
+  int r = __joist_vm_mm (JV_MM_PROTECT, page, pages, perms);
+  if (r == 1 && (perms & JV_MM_W) && shared_file_in (t, page, pages))
+    return JV_PROTECTION_FAILURE;	/* no write through its capability */
+  e = mm_result (r);
   if (e != JV_OK)
     return e;
   __jv_protect (t, page, pages, prot);

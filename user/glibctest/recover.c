@@ -531,19 +531,44 @@ static void killed(void)
     errno = 0;
     ok = stat("/rd", &st) == -1 && errno == EIO;
     check(ok, "stat of an absolute name: EIO");
-    /* (Not the skeleton's: an RPC on a directory port a look-up gave, which
+    /* Not the skeleton's: an RPC on a directory port a look-up gave, which
      * is neither a descriptor nor the current or the root directory's use
-     * (mkdir, unlink: the directory split off the name), fails as before
-     * the skeleton. Told, not checked.) */
+     * (mkdir, unlink, rmdir, rename, link, symlink: the directory split
+     * off the name). __hurd_fail's (Phase 7 step 9, the owner's answer 5
+     * to step 8): EIO for a server gone, not the Hurd's EIEIO, and no Mach
+     * error. */
+    int en[6], rn[6];
     errno = 0;
-    n = mkdir("new", 0755);
-    e = errno;
+    rn[0] = mkdir("new", 0755);
+    en[0] = errno;
     errno = 0;
-    int n2 = unlink("/rec.txt");
-    char line[200];
-    (void)snprintf(line, sizeof line, "recover: (mkdir and unlink in a dead server's directory: %d errno 0x%x, %d errno 0x%x)\n",
-                   n, (unsigned)e, n2, (unsigned)errno);
-    gt_say(line);
+    rn[1] = unlink("/rec.txt");
+    en[1] = errno;
+    errno = 0;
+    rn[2] = rmdir("/rd/sub");
+    en[2] = errno;
+    errno = 0;
+    rn[3] = rename("/rec.txt", "/rec2.txt");
+    en[3] = errno;
+    errno = 0;
+    rn[4] = link("/rec.txt", "/rec3.txt");
+    en[4] = errno;
+    errno = 0;
+    rn[5] = symlink("rec.txt", "/rec4.txt");
+    en[5] = errno;
+    ok = 1;
+    for (int i = 0; i < 6; i++) {
+        ok = ok && rn[i] == -1 && en[i] == EIO;
+    }
+    if (!ok) {
+        char line[240];
+        (void)snprintf(line, sizeof line,
+                       "recover: (mkdir, unlink, rmdir, rename, link, symlink in a dead server's directory: %d 0x%x, %d 0x%x, %d 0x%x, %d 0x%x, %d 0x%x, %d 0x%x; EIO is 0x%x)\n",
+                       rn[0], (unsigned)en[0], rn[1], (unsigned)en[1], rn[2], (unsigned)en[2], rn[3], (unsigned)en[3], rn[4],
+                       (unsigned)en[4], rn[5], (unsigned)en[5], (unsigned)EIO);
+        gt_say(line);
+    }
+    check(ok, "mkdir, unlink, rmdir, rename, link, symlink in the dead server's directories (a port the call looked up): -1 with EIO each");
     check(siglost_seen == 0, "still no SIGLOST");
 
     /* A descriptor of a dead server still closes, and its number is free. */

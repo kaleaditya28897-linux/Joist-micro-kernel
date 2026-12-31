@@ -338,6 +338,36 @@
 -- replace
 			      perms,
 
+== vm-protect-refusal-not-eacces sysdeps/joist/joist-vm.c
+-- find
+  if (r == 1 && (perms & JV_MM_W) && shared_file_in (t, page, pages))
+-- replace
+  if (0)
+
+== vm-protect-eacces-without-w sysdeps/joist/joist-vm.c
+-- find
+  if (r == 1 && (perms & JV_MM_W) && shared_file_in (t, page, pages))
+-- replace
+  if (r == 1 && shared_file_in (t, page, pages))
+
+== vm-protect-eacces-private-too sysdeps/joist/joist-vm.c
+-- find
+  if (r == 1 && (perms & JV_MM_W) && shared_file_in (t, page, pages))
+-- replace
+  if (r == 1 && (perms & JV_MM_W))
+
+== vm-protect-shared-first-entry-only sysdeps/joist/joist-vm.c
+-- find
+  for (uint32_t i = first_after (t, page); i < t->n && t->r[i].page < end;
+       i++)
+    if ((t->r[i].file & JV_FILE_SHARED) != 0)
+      return 1;
+  return 0;
+-- replace
+  uint32_t i = first_after (t, page);
+  return i < t->n && t->r[i].page < end
+	 && (t->r[i].file & JV_FILE_SHARED) != 0;
+
 == vm-sync-private-too sysdeps/joist/joist-vm.c
 -- find
       if ((t->r[i].file & JV_FILE_SHARED) != 0)

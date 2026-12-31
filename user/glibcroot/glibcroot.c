@@ -181,7 +181,12 @@ _Static_assert(GT_STACK_PAGES >= 1u && GT_STACK_PAGES <= 768u, "the stack must f
 #define GT_MOD_PROCSTUB 7u   /* GT_PROC */
 #define GT_BADGE_EXEC  9u    /* execstub's bootstrap port */
 #define GT_SLOT_EXEC   14u   /* stubfs's start-up name for execstub's port (user/stubfs/stubfs.c) */
-/* The program's file in stubfs's archive, which execstub loads. */
+/* The program's file in stubfs's archive, which execstub loads. Built
+ * with GT_EXITPROG (Phase 7 step 9) it is the archive's /bin/exitprog
+ * (user/exitprog, the exit program; module 2 has its arguments). */
+#if defined(GT_EXITPROG) && !defined(GT_PROGRAM)
+#define GT_PROGRAM "bin/exitprog"
+#endif
 #ifndef GT_PROGRAM
 #define GT_PROGRAM "bin/program"
 #endif

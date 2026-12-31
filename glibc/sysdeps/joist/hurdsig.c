@@ -944,6 +944,33 @@ _hurdsig_abort_rpcs (struct hurd_sigstate *ss, int signo, int sigthread,
    which every RPC of the signal thread's takes).  One found in one is let
    run on and stopped again; it holds no lock of a thread stopped before
    it (those were stopped outside every section), so this ends.  */
+/* Is the lock of one of the process's port cells (_hurd_ports) held?  */
+static int
+ports_lock_held (void)
+{
+  if (_hurd_ports == NULL)
+    return 0;
+  for (unsigned int i = 0; i < (unsigned int) _hurd_nports; i++)
+    if (__spin_lock_locked (&_hurd_ports[i].lock))
+      return 1;
+  return 0;
+}
+
+/* Nor with the lock of one of the process's port cells held (Phase 7
+   step 9): the signal thread goes on to use them (_hurd_exit's and
+   suspend's proc port, a core file's directories), and a cell's lock in a
+   stopped thread's hands is waited for for ever.  Seen in the exit
+   program's "a child ended by SIGTERM" (3 boots of about 1100 on 2
+   emulated CPUs with the host busy): the child, still in fork_child's
+   _hurd_port_free with the proc port's cell locked, was stopped there,
+   and its signal thread waited in _hurd_exit's _hurd_port_get; the child
+   never ended and its parent waited for it.  A cell's lock is held for a
+   few instructions and nothing waits inside it, so a thread stopped
+   while any cell's lock is held is let run on like one in a section:
+   when it is stopped with none held it holds none, and can take none.
+   (The Hurd, stopping the threads by proc_dostop, has the same window;
+   its critical section, in which the cells' locks are taken, keeps a
+   handler out, not the process's end.)  */
 static void
 stop_thread (struct hurd_sigstate *ss)
 {
@@ -954,8 +981,11 @@ stop_thread (struct hurd_sigstate *ss)
     {
       if (__thread_suspend (ss->thread) != KERN_SUCCESS)
 	return;
-      if (rec == NULL || ss->thread == fault_served || i >= 100000
-	  || __atomic_load_n (&rec->crit, __ATOMIC_RELAXED) == 0)
+      if (ss->thread == fault_served || i >= 100000)
+	return;
+      if ((rec == NULL
+	   || __atomic_load_n (&rec->crit, __ATOMIC_RELAXED) == 0)
+	  && !ports_lock_held ())
 	return;
       (void) __thread_resume (ss->thread);
       __sched_yield ();	/* Joist: Mach's swtch_pri is no call of its */

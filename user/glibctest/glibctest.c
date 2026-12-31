@@ -514,7 +514,7 @@ int main(int argc, char **argv)
         (void)snprintf(line, sizeof line, "glibc: (getcwd with no root directory: errno %d; the heap in use %lu, then %lu bytes)\n", ce,
                        (unsigned long)h0, (unsigned long)h1);
         say(line);
-        check(cfail && ce == EIEIO && h1 == h0, "getcwd with no root directory: 300 failures, each EIEIO, the heap in use as it was");
+        check(cfail && ce == EIO && h1 == h0, "getcwd with no root directory: 300 failures, each EIO, the heap in use as it was");
     }
 
     /* stdout is the root's console: io_write through joistmig's stubs. A

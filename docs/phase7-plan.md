@@ -2736,3 +2736,26 @@ means (recommended), or the program's own checks alone? (2) The exit
 without pipes, since the criterion names files, `fork`, `exec`, signals
 and threads and Phase 8 brings `pflocal`? (3) Robust mutexes and arenas:
 found and proposed by this step (recommended), or left to the exit run?
+
+### Step 9: the exit program, static (2026-12-28)
+
+- **Built:** `user/exitprog/exitprog.c`, 39 checks of files, `fork`, `exec`, signals and threads in plain POSIX, static with Joist's glibc and native on Linux; its Linux transcripts in the tree (`tools/phase7/exitprog-linux.sh`). `/bin/exitprog` in `stubfs`'s archive, started by `glibcroot`; the `exitprog` selftest on six machines compares the transcript with Linux's line for line.
+- **Found and mended:** (1) a new program's task starts with one run of page tables more (`mm_child_begin`); (2) `mprotect` to write of a shared read-only mapping of a file open for writing; (3) exec's names entered before the pre-init hooks (`init-first.c`), so a new program's IPC buffers are in their region; (4) a thread is not left stopped with a port cell's lock held when a signal ends the process (`stop_thread`): a hang seen 5 times in about 2 500 boots, always with the host busy. Each with a test that fails before it; (4)'s fails on 1 CPU only.
+- **Step 8's four:** `EIO` from `__hurd_fail` for a dead server (patch 0015); stubs depend on their `.defs` under Clang (0016); a selftest's image keyed by its programs' paths; `fork-turn-wakes-one` 19 of 30 boots on 4 CPUs.
+- **Runs:** `exitprog` 0 of 180 boots (the two `si_pid` lines in every boot; the `SIGCHLD` line in 2); `-j 4` 0 of 60; `exec`, `recover`, `fork` 30 of 30; `signals`, `stacks`, `forkfill`, `execlimits` all ok; glibc's sets 185, 240, 125, 166 and malloc 80, 88, no test different from step 8's; model check 450 tests, 599 mutations caught, refine as step 8; `glibc/test` 133, procstub 92, stubfs 38, execstub 52, mig-test 39 mutations; `mutants.sh` 87 and `mm-mutants.sh` 5, of which one `exitprog` boot catches 12 and 2. `exitprog` takes 1.56 s on Joist and 1.35 s on Linux (0.39 and 0.19 s without its timers).
+- **Inputs:** all done but four: robust mutexes (proposed: `pid2task` through the process server, step 10 or Phase 8); thread arenas (measured: a fresh page costs the same as in the main arena's region; proposed: stay on `mmap`); `pager_memcpy` itself still has no preemptor; libports' 1 in 21 not explained, not seen since step 3.
+- **Left open:** `si_pid` of a signal from `kill` (the owner's: it needs a protocol change; `kernel check` fails on it); `-j 4` against mm's 48 tasks; a reaped child's `SIGCHLD` arriving late; a way for a task to ask mm for page tables; the core dump's path under fault (4)'s class.
+- **`kernel check`:** exit 2; 197 selftests, 191 ok, the six `exitprog`
+  runs failed on the two `si_pid` lines only.
+- **The owner's answers (2026-12-31), each as recommended:** (1) `si_pid`:
+  the sender's pid in `msg_sig_post`'s code for a signal from `kill` now,
+  `kill` through the process server with Phase 8's `proc`; (2) `-j 4`
+  keeps mm's 48 tasks, its "children at once" sized to the copies; (3)
+  `procstub` answers a wait only after that child's `SIGCHLD` post was
+  tried (step 6's design changed); (4) mm lending tables on a fault in a
+  region's range: a design item for step 10 or Phase 8, the fixed run
+  kept now; (5) robust mutexes by `pid2task` through `procstub` in step
+  10, a dead owner thread in a live process a known limit; arenas stay on
+  `mmap`; `pager_memcpy`'s preemptor and libports' 1 in 21 to step 11;
+  (6) the core dump's path checked in step 11. Items 1-3 and the stubs'
+  mutations under a memory limit go to a follow-up hand-off.

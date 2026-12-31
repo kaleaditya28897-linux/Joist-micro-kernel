@@ -485,6 +485,27 @@ static int child_main(int argc, char **argv)
         int open3 = (fcntl(0, F_GETFD) == 0) | (fcntl(1, F_GETFD) == 0) << 1 | (fcntl(2, F_GETFD) == 0) << 2;
         _exit(open3 | (write(1, l, sizeof l - 1u) == (ssize_t)(sizeof l - 1u)) << 3);
     }
+    if (strcmp(c, "forkwait") == 0) {
+        /* Phase 7 step 9 (the exit program's find): a new program forks
+         * and waits at once, no call between that writes its IPC buffer:
+         * proc_wait's reply, more words than the registers hold, must
+         * reach it (it was lost: the new program's buffers were
+         * vm_allocate's pages, read-only after the fork; glibc's
+         * sysdeps/joist/init-first.c). Three times: the first is the one
+         * that failed. */
+        for (int i = 0; i < 3; i++) {
+            pid_t g = fork();
+            if (g == 0) {
+                _exit(40 + i);
+            }
+            int st = -1;
+            errno = 0;
+            pid_t w = waitpid(g, &st, 0);
+            ccheck(g > 0 && w == g && WIFEXITED(st) && WEXITSTATUS(st) == 40 + i,
+                   "fork, then waitpid with no call between: the child and its status");
+        }
+        child_exit(73);
+    }
     if (strcmp(c, "exit") == 0 && argc == 4) {
         _exit(atoi(argv[3]));
     }
@@ -1711,6 +1732,17 @@ static void test_relatives(void)
         note("descriptors 0 to 2 open in a new program, and its write: the bits", std, 15);
     }
     check(std == 15, "descriptors 0, 1 and 2 open in a new program, and its write to its standard output (the root's console, passed on by execve)");
+    /* A new program that forks and waits at once (Phase 7 step 9), started
+     * by execve and by posix_spawn. */
+    char *fw[] = {"glibctest", "execchild", "forkwait", NULL};
+    int fw1 = wait_code(fork_exec(fw));
+    pid_t sp = -1;
+    int fw2 = posix_spawn(&sp, PROG, NULL, NULL, fw, environ) == 0 ? wait_code(sp) : -1001;
+    if (fw1 != 73 || fw2 != 73) {
+        note("a new program's fork and waitpid at once: its exit codes", fw1, fw2);
+    }
+    check(fw1 == 73 && fw2 == 73,
+          "a new program (by execve, by posix_spawn) forks and waits at once: waitpid has the child and its status, three times");
 }
 
 /* ---- 10 ---- */

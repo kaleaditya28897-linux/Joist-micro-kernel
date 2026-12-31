@@ -125,6 +125,12 @@ endif
 # every file that has them.
 CPPFLAGS += -D_HURD_FD_SERVER_GONE=__joist_recover_fd \
 	    -D_HURD_PORT_SERVER_GONE=__joist_recover_port
+# Everywhere else (Phase 7 step 9; the owner's answer 5 to step 8): an RPC
+# on a port a call looked up itself (mkdir, unlink, rename and their like:
+# the directory split off the name) that finds its server gone gives EIO
+# from __hurd_fail, not the Hurd's EIEIO (glibc-patches/0015's hook), as
+# the two hooks above do for a descriptor's and a directory's.
+CPPFLAGS += -D_HURD_FAIL_SERVER_GONE=EIO
 
 # Every routine MIG generated a stub for has a line in rpc-class.def, and
 # every line a stub; and docs/rpc-idempotency.md says the same

@@ -1339,6 +1339,70 @@ static int empty(pid_t *pids, int n)
     return ok;
 }
 
+/* Phase 7 step 9: a process ended by a signal while its threads are in a
+ * port cell's lock.  The signal thread stops every thread and then uses
+ * the proc port itself (_hurd_exit): a thread stopped with that cell's
+ * lock held made it wait for ever, and the process never ended (seen in
+ * the exit program, a child killed while still in fork's last steps).
+ * Here six threads of the child do nothing but take and leave the proc
+ * port's cell (_hurd_ports_use with a function that does nothing): more
+ * threads than CPUs, so that some are off their CPU wherever the timer
+ * found them, the cell's lock held as likely as not (a thread stopped
+ * while it runs on another CPU stops where it enters the kernel, and
+ * holds no lock there). */
+static error_t pc_nothing(mach_port_t port)
+{
+    (void)port;
+    return 0;
+}
+static void *pc_spin(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        (void)_hurd_ports_use(INIT_PORT_PROC, pc_nothing);
+    }
+    return NULL;
+}
+static void test_portcell(void)
+{
+    enum { PC_ROUNDS = 20, PC_THREADS = 6 };
+    int ended = 0;
+    at = "port cells";
+    for (int i = 0; i < PC_ROUNDS; i++) {
+        shared_reset();
+        pid_t p = fork();
+        if (p == 0) {
+            pthread_t t;
+            for (int k = 0; k < PC_THREADS - 1; k++) {
+                (void)pthread_create(&t, NULL, pc_spin, NULL);
+            }
+            __atomic_fetch_add(&sh->count, 1, __ATOMIC_SEQ_CST);
+            (void)pc_spin(NULL);
+        }
+        uint64_t end = now_ns() + 5000000000ull;
+        while (sh->count < 1 && now_ns() < end) {
+            ms(1);
+        }
+        ms(1);
+        if (p <= 0 || kill(p, SIGTERM) != 0) {
+            break;
+        }
+        int st = -1;
+        pid_t w = 0;
+        end = now_ns() + 10000000000ull;
+        while ((w = waitpid(p, &st, WNOHANG)) == 0 && now_ns() < end) {
+            ms(1);
+        }
+        if (w != p || !WIFSIGNALED(st) || WTERMSIG(st) != SIGTERM) {
+            note("the round and the child that did not end by SIGTERM in 10 s", i + 1, (long)p);
+            break; /* (the child is left as it is: nothing ends it) */
+        }
+        ended++;
+    }
+    check(ended == PC_ROUNDS, "a child whose six threads take and leave the proc port's cell all the while is ended by "
+                              "SIGTERM, 20 times (no thread is stopped with a cell's lock held)");
+}
+
 static void suicide(void)
 {
     (void)sys4(K_SYS_TASK_DESTROY, 1, 0, 0, 0);
@@ -1592,6 +1656,7 @@ int fork_mode(const char *mode)
     test_sigchld();
     test_deaf();
     test_kill();
+    test_portcell();
     test_failures(0);
     done = 1;
     (void)pthread_join(wd, NULL);

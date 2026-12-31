@@ -113,6 +113,17 @@ static void m_map_file(uint64_t a, uint64_t n, int pr, int shared)
         kind[p] = (unsigned char)(JV_FILE | (shared ? JV_FILE_SHARED : 0u));
     }
 }
+/* Whether a shared file's page is in [a, a + n). */
+static int m_shared_in(uint64_t a, uint64_t n)
+{
+    for (uint64_t p = a; p < a + n; p++) {
+        if ((kind[p] & JV_FILE_SHARED) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void m_hold(uint64_t a, uint64_t n)
 {
     m_reserve(a, n, JV_PROT_READ | JV_PROT_WRITE);
@@ -637,6 +648,43 @@ static void directed_files(void)
     CHECK(agree() == 0);
 }
 
+/* Phase 7 step 9: vm_protect and a shared file's capability. */
+static void directed_protect_shared(void)
+{
+    uint64_t at;
+    model_init();
+    mm.answer = 0;
+    /* vm_protect (Phase 7 step 9): mm's refusal of W for a range with a
+     * shared file's page is a protection failure (its capability lacks
+     * write: mprotect's EACCES), wherever in the range the page is; of
+     * anything else, and for a private file's or anonymous pages, what it
+     * was; the table unchanged. A private file's page at 30, a shared
+     * file's at 31 and 32, an anonymous one at 34. */
+    at = PG(30);
+    CHECK(__jv_map_file(&T, &at, PG(1), 0, 0, JV_PROT_READ, 0, 0, 9) == JV_OK);
+    m_map_file(30, 1, 1, 0);
+    at = PG(31);
+    CHECK(__jv_map_file(&T, &at, PG(2), 0, 0, JV_PROT_READ, 1, 0, 9) == JV_OK);
+    m_map_file(31, 2, 1, 1);
+    at = PG(34);
+    CHECK(__jv_allocate(&T, &at, PG(1), 0, 0, JV_PROT_READ) == JV_OK);
+    m_reserve(34, 1, 1);
+    mm.answer = 1;
+    CHECK(__jv_vm_protect(&T, PG(32), PG(1), JV_PROT_READ | JV_PROT_WRITE) == JV_PROTECTION_FAILURE);
+    CHECK(__jv_vm_protect(&T, PG(30), PG(2), JV_PROT_READ | JV_PROT_WRITE) == JV_PROTECTION_FAILURE);
+    CHECK(__jv_vm_protect(&T, PG(32), PG(1), JV_PROT_READ | JV_PROT_EXECUTE) == JV_INVALID_ADDRESS);
+    CHECK(__jv_vm_protect(&T, PG(32), PG(1), 0) == JV_INVALID_ADDRESS);
+    CHECK(__jv_vm_protect(&T, PG(30), PG(1), JV_PROT_READ | JV_PROT_WRITE) == JV_INVALID_ADDRESS);
+    CHECK(__jv_vm_protect(&T, PG(34), PG(1), JV_PROT_READ | JV_PROT_WRITE) == JV_INVALID_ADDRESS);
+    mm.answer = 5;
+    CHECK(__jv_vm_protect(&T, PG(32), PG(1), JV_PROT_READ | JV_PROT_WRITE) == JV_FAILURE);
+    mm.answer = 0;
+    CHECK(agree() == 0);
+    CHECK(__jv_vm_protect(&T, PG(32), PG(1), JV_PROT_READ | JV_PROT_WRITE) == JV_OK);
+    m_protect(32, 1, 3);
+    CHECK(agree() == 0);
+}
+
 static int predict_perms(uint32_t pr)
 {
     if ((pr & 6u) == 6u) {
@@ -927,7 +975,9 @@ static void property_calls(unsigned seeds)
             } else if (mm_req != 0) {
                 CHECK(mm.calls == 1 && mm.req == mm_req && mm.page == a && mm.pages == n &&
                       (mm_req == JV_MM_UNMAP || mm.perms == (uint32_t)perms));
-                w = mach_of(mm.answer);
+                w = mm_req == JV_MM_PROTECT && mm.answer == 1 && (perms & (int)JV_MM_W) && m_shared_in(a, n)
+                        ? JV_PROTECTION_FAILURE
+                        : mach_of(mm.answer);
             } else {
                 CHECK(mm.calls == 0);
             }
@@ -980,6 +1030,7 @@ int main(int argc, char **argv)
     directed_calls();
     directed_hold();
     directed_files();
+    directed_protect_shared();
     property_calls(seeds);
     static const char *const names[5] = {"anywhere", "anywhere", "fixed", "release", "protect"};
     for (unsigned op = 1; op < 5; op++) {

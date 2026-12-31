@@ -1,0 +1,47 @@
+exitprog: files, fork, exec, signals and threads
+exitprog: a directory of its own, made and entered: ok
+files: create, write, lseek, read: ok
+files: pread and pwrite leave the offset; a hole reads as zeros: ok
+files: ftruncate, shorter and longer: ok
+files: fstat and stat: ok
+files: O_APPEND writes at the end wherever the offset is: ok
+files: rename, unlink; an unlinked file read through its descriptor: ok
+files: mkdir, rmdir: ok
+files: opendir, readdir (the names sorted: . .. a b c sub), rewinddir: ok
+files: dup and dup2 share one offset; a second open has its own: ok
+files: fcntl: F_GETFL, F_SETFL, F_GETFD, F_SETFD, F_DUPFD: ok
+files: stdio: fopen, fprintf, fgets, fscanf, fseek, append: ok
+files: mmap: MAP_SHARED and the file see each other, MAP_PRIVATE keeps its writes; msync: ok
+files: mmap past the file's end: zeros on its last page, SIGBUS (BUS_ADRERR, si_addr) beyond: ok
+fork: a child changes a file and exits 7; waitpid has its status: ok
+fork: the child shares the parent's offset: ok
+fork: 16 children at once, each waited for with its own status: ok
+fork: fork while another thread runs: the child has the one thread that forked: ok
+exec: the new program's arguments are the ones execve was given: ok
+exec: its environment is the one execve was given: ok
+exec: its current directory is the old program's: ok
+exec: across exec: a caught signal is the default again, an ignored one ignored, the mask kept: ok
+exec: fork, then execve of the program itself with arguments and an environment; its exit status: ok
+exec: a descriptor kept across exec: read by the new program from the old one's offset: ok
+exec: a descriptor with O_CLOEXEC is closed in the new program: ok
+exec: the descriptors after the new program: one offset with the kept one, the others still open here: ok
+exec: execve of a missing file (ENOENT) and of one without its execute bit (EACCES) leave the caller whole: ok
+exec: posix_spawn with file actions (addopen, adddup2, addclose); its exit status: ok
+signals: an SA_SIGINFO handler for SIGUSR1 sent by kill to itself: ok
+signals: and sent by kill to a child, which sees its parent as the sender: ok
+signals: SIGCHLD when a child exits: CLD_EXITED, its process ID and status: ok
+signals: sigprocmask, a pending signal, sigsuspend: ok
+signals: alarm: SIGALRM after a second; alarm (0) takes one back: ok
+signals: setitimer: SIGALRM after 30 ms and then every 20 ms, until it is stopped: ok
+signals: SIGSEGV at an address with nothing mapped: SEGV_MAPERR, si_addr; left by siglongjmp: ok
+signals: SIGSEGV at a page that may not be written: SEGV_ACCERR, si_addr; mprotect: ok
+signals: abort in a child: WIFSIGNALED, SIGABRT; a child ended by SIGTERM: ok
+threads: 8 threads count to 160000 under a mutex: ok
+threads: a condition variable between a producer and a consumer, 5000 items through a buffer of 4: ok
+threads: pthread_once from 8 threads at once: ok
+threads: a __thread variable is each thread's own: ok
+threads: pthread_kill: the handler runs on the thread the signal was sent to: ok
+threads: a signal to the process is taken by the one thread that leaves it unblocked: ok
+threads: pthread_join gives each thread's value: ok
+exitprog: its directory is empty at the end, and removed: ok
+exitprog: 39 checks, all ok

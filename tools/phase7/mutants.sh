@@ -427,6 +427,34 @@
 #                           read
 #   recover-stubfs-write-offset-old  user/stubfs/stubfs.c: io_write's
 #
+# Phase 7 step 9 (the exit program's finds, each mend's mutant, the fault
+# put back). The first two built as programs for the `stubfs` selftest,
+# the third for `exec`, which must fail with each; and every mutant's set
+# now has the exit program too (exitprog.elf: a glibc mutant's linked with
+# its glibc), for the `exitprog` selftest, which measures what it sees of
+# each:
+#
+#   mmap-shared-read-object  sysdeps/joist/mmap.c: a MAP_SHARED mapping
+#                           made to read takes the read-only object though
+#                           the file is open to write (mprotect can never
+#                           open it to writes)
+#   vm-protect-refusal-raw  sysdeps/joist/joist-vm.c: mm's refusal of W
+#                           for a shared file's pages goes back as it is
+#                           (mprotect: errno 1, not EACCES)
+#   startup-names-after-hooks  sysdeps/joist/init-first.c, hurdstartup.c:
+#                           exec's names entered in libc's table in
+#                           _hurd_startup, after the pre-init hooks and
+#                           their RPC (a new program's IPC buffers are
+#                           vm_allocate's pages: a fork, then waitpid at
+#                           once, loses proc_wait's reply)
+#   stop-thread-cell-lock-ignored  sysdeps/joist/hurdsig.c: a thread is
+#                           left stopped for the process's end with a port
+#                           cell's lock held, as until step 9: the signal
+#                           thread waits for the lock in _hurd_exit and the
+#                           process never ends (the fork selftest's "a
+#                           child whose six threads ..." on 1 CPU; on
+#                           more, under KVM, not caught)
+#
 # and a build that is no mutant, made only when named, for the measurement
 # of what an open costs without its io_stat (with it the `recover`
 # selftest fails as with recover-open-no-stat: the file's record has no
@@ -440,10 +468,11 @@
 #   BINS  the directory with the unmutated glibctest.elf (and its
 #         .console.o), stubfs.elf and fsroot.o
 #   OUT   OUT/NAME/ gets each mutant's set (glibctest.elf, its .console.o,
-#         stubfs.elf, stubfs-extra.elf, procstub.elf, fsroot.o): the
+#         stubfs.elf, stubfs-extra.elf, procstub.elf, fsroot.o,
+#         exitprog.elf): the
 #         selftest's GLIBCTEST and STUBFS. OUT/NAME-wg is the copy of
 #         GLIBCWORK of each of glibc's mutants.
-#   $5... (optional) the mutants to build; without, all eighty-three (the
+#   $5... (optional) the mutants to build; without, all eighty-seven (the
 #         three of getcwd's leaks too with GETCWD_LEAK_MUTANTS=1).
 # The working tree is never touched. Then, where QEMU is, from kernel/, for
 # each NAME (a build directory of its own, or make keeps the last ELFs):
@@ -559,9 +588,46 @@ glibc_mutant() { # NAME FILE FIND REPLACE [FILE FIND REPLACE]...
     rm -rf "$OUT/$name" "$M"
     mkdir -p "$OUT/$name"
     cp -a "$W" "$M"
-    # (The copy's own paths: its build was configured in $W.)
-    grep -rIl --null -F "$W" "$M/build" "$M/bin" 2>/dev/null | xargs -0 -r sed -i "s|$W|$M|g"
-    cp -r "$repo/glibc/sysdeps/joist/." "$M/src/glibc-2.43/sysdeps/joist/"
+    # (The copy's own paths: its build was configured in $W.  Each file's
+    # time kept, and Joist's sources copied only where they differ (Phase
+    # 7 step 9): make then makes again what the mutant changes and no
+    # more.  With new times on config.make, on every dependency file and
+    # on all of sysdeps/joist, each mutant rebuilt the whole of glibc.)
+    python3 - "$W" "$M" "$repo/glibc/sysdeps/joist" <<'PY' || return 1
+import os, sys
+w, m, joist = sys.argv[1:]
+a, b = w.encode(), m.encode()
+for top in (os.path.join(m, 'build'), os.path.join(m, 'bin')):
+    for root, dirs, files in os.walk(top):
+        for f in files:
+            p = os.path.join(root, f)
+            if os.path.islink(p):
+                continue
+            with open(p, 'rb') as fh:
+                data = fh.read()
+            if b'\0' in data[:4096] or a not in data:
+                continue
+            st = os.stat(p)
+            with open(p, 'wb') as fh:
+                fh.write(data.replace(a, b))
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+dst = os.path.join(m, 'src', 'glibc-2.43', 'sysdeps', 'joist')
+for root, dirs, files in os.walk(joist):
+    rel = os.path.relpath(root, joist)
+    os.makedirs(os.path.join(dst, rel), exist_ok=True)
+    for f in files:
+        s, d = os.path.join(root, f), os.path.join(dst, rel, f)
+        with open(s, 'rb') as fh:
+            data = fh.read()
+        try:
+            with open(d, 'rb') as fh:
+                same = fh.read() == data
+        except OSError:
+            same = False
+        if not same:
+            with open(d, 'wb') as fh:
+                fh.write(data)
+PY
     shift
     while [ $# -ge 3 ]; do
         swap "$M/src/glibc-2.43/sysdeps/joist/$1" "$2" "$3" || return 1
@@ -589,6 +655,9 @@ glibc_mutant() { # NAME FILE FIND REPLACE [FILE FIND REPLACE]...
     sh "$repo/tools/phase5/glibc-test.sh" "$M" "$OUT/$name/glibctest.elf" > "$OUT/$name/glibctest.log" 2>&1 ||
         { echo "$name: glibctest DID NOT BUILD ($OUT/$name/glibctest.log)"; return 1; }
     cp "$BINS/stubfs.elf" "$BINS/stubfs-extra.elf" "$BINS/procstub.elf" "$BINS/execstub.elf" "$BINS/fsroot.o" "$OUT/$name/"
+    # The exit program (Phase 7 step 9) with the mutant's glibc.
+    sh "$here/exitprog.sh" "$M" "$OUT/$name" > "$OUT/$name/exitprog.log" 2>&1 ||
+        { echo "$name: exitprog DID NOT BUILD ($OUT/$name/exitprog.log)"; return 1; }
     echo "$name: built in $OUT/$name"
 }
 
@@ -920,8 +989,8 @@ MUTANT_STOPS=
 ' '	  if (0)
 ' || r=1
 ! wanted exec-names-left-fixed || glibc_mutant exec-names-left-fixed hurdstartup.c \
-    '    (void) __jn_inherit (t, (uint32_t *) d->portarray, d->portarraysize);
-    (void) __jn_inherit (t, (uint32_t *) d->dtable, d->dtablesize);
+    '  (void) __jn_inherit (t, (uint32_t *) d->portarray, d->portarraysize);
+  (void) __jn_inherit (t, (uint32_t *) d->dtable, d->dtablesize);
 ' '' || r=1
 ! wanted exec-names-inherited-fixed || glibc_mutant exec-names-inherited-fixed joist-names.c \
     '      e->kind = JN_SEND;	/* an ordinary right, counted */' '      e->kind = JN_FIXED;' \
@@ -1036,6 +1105,25 @@ PAUSE_ON='#define JOIST_SIG_TEST_PAUSE 1'
         if (offset == -1) {
             po->off = at + (loff_t)cnt;
         }' || r=1
+# Phase 7 step 9.
+! wanted mmap-shared-read-object || glibc_mutant mmap-shared-read-object mmap.c \
+    '	    if (!copy && wobj != robj
+		&& MACH_PORT_VALID (robj) && MACH_PORT_VALID (wobj))' '	    if (0)' || r=1
+! wanted vm-protect-refusal-raw || glibc_mutant vm-protect-refusal-raw joist-vm.c \
+    '  if (r == 1 && (perms & JV_MM_W) && shared_file_in (t, page, pages))' \
+    '  if (0 && shared_file_in (t, page, pages))' || r=1
+! wanted startup-names-after-hooks || glibc_mutant startup-names-after-hooks init-first.c \
+    '  __joist_startup_names (argptr);
+' '' hurdstartup.c '  _hurd_init_dtable = d->dtable;
+' '  _hurd_init_dtable = d->dtable;
+#ifndef SHARED
+  __joist_startup_names (argptr);
+#endif
+' || r=1
+! wanted stop-thread-cell-lock-ignored || glibc_mutant stop-thread-cell-lock-ignored hurdsig.c \
+    '	  && !ports_lock_held ())
+' '	  )
+' || r=1
 # (No mutant: only when named.)
 named() { [ "$ONLY" != "  " ] && wanted "$1"; }
 ! named recover-no-stat-at-open || glibc_mutant recover-no-stat-at-open joist-recover.h \

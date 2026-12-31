@@ -442,7 +442,11 @@ void mm_task_gone(struct mm *m, uint32_t t);
  * bumped each time a record there is taken. */
 uint64_t mm_id(const struct mm *m, uint32_t t);
 /* Child c, made by mm_task_add_child and its badge given, pending for
- * parent from now on; `empty`: its builder open (TASK_NEW), else a clone. */
+ * parent from now on; `empty`: its builder open (TASK_NEW), else a clone.
+ * An empty child, a new program's task, is lent one run of tables more
+ * than its first (kops.donate), for the maps the program makes itself;
+ * without a run to lend, or room for it under its tree's ceiling, it has
+ * its first alone. */
 void mm_child_begin(struct mm *m, uint32_t parent, uint32_t c, int empty);
 /* MM_REQ_CLONE_DONE from task t: its pending child named by id cid, its
  * index in *c, no longer pending, and no builder acts on it again. how 0:

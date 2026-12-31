@@ -1,0 +1,28 @@
+mach: the stubs' dependency files with clang, which names the target "-.o"
+
+Joist, Phase 7 step 9 (docs/phase7-plan.md, step 9's design, point 4;
+the owner's answer 14 to step 8).  The .udeps of an interface are made
+from the compiler's -M of the .defs on its standard input, the target
+then rewritten to the stamp, the headers and the server stubs.  GCC
+names that target "-", Clang "-.o": the rewrite did not match, every
+.udeps had a rule for a file "-.o", and no generated stub depended on
+its .defs: a changed .defs left its stubs as they were in a work
+directory built before.  The rewrite takes both.  (The .udeps depend
+on this file, so each is made again once.)
+
+---
+--- a/mach/Machrules
++++ b/mach/Machrules
+@@ -135,9 +135,11 @@
+   $(objpfx)%.udeps: $(..)mach/Machrules
+ 	$(make-target-directory)
+ # We must use $(CFLAGS) to get -O flags that affect #if's in header files.
++# The compiler names the target of its standard input "-" (GCC) or "-.o"
++# (Clang): either becomes the stubs' targets.
+ 	$(include-%.defs) | \
+ 	$(CC) $(CFLAGS) $(CPPFLAGS) -M -x c - | \
+-	sed -e 's,- *:,$(.udeps-targets):,' \
++	sed -e 's,-\(\.o\)* *:,$(.udeps-targets):,' \
+ 	    $(sed-remove-objpfx) > $@.new
+ 	mv -f $@.new $@
+ .udeps-targets = $@ $(@:.udeps=.ustamp) $(@:.udeps=.uh) $(@:.udeps=.__h) \

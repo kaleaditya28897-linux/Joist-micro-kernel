@@ -1,0 +1,26 @@
+hurd: __hurd_fail: a hook for the error of a server found gone
+
+Joist, Phase 7 step 9 (docs/phase7-plan.md, step 9's design, point 4;
+the owner's answer 5 to step 8).  One hook, nothing unless defined.
+_HURD_FAIL_SERVER_GONE: the error __hurd_fail gives for
+MACH_SEND_INVALID_DEST and MIG_SERVER_DIED, in place of EIEIO.  Joist
+defines it as EIO (sysdeps/joist/Makefile): the calls that make their
+RPC on a port they looked up themselves (mkdir, unlink, rename and
+their like), which step 8's two hooks do not reach, then fail as the
+descriptors' calls do.  Without it the code is what it was.
+
+---
+--- a/hurd/hurd.h
++++ b/hurd/hurd.h
+@@ -59,7 +59,11 @@
+     case EMACH_SEND_INVALID_DEST:
+     case EMIG_SERVER_DIED:
+       /* The server has disappeared!  */
++#ifdef _HURD_FAIL_SERVER_GONE
++      err = (error_t) _HURD_FAIL_SERVER_GONE;
++#else
+       err = (error_t) EIEIO;
++#endif
+       break;
+ 
+     case KERN_NO_SPACE:

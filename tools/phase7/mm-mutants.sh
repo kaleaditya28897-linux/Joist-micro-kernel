@@ -37,13 +37,32 @@
 #                           (Phase 7 step 8: "mm: MM_REQ_INIT refused
 #                           (N): ..."; the root sees only the number).
 #
+# Phase 7 step 9 (the exit program's find, the mend's mutant):
+#
+#   mm-new-program-no-run   servers/mm/mmlib.c: a new program's task
+#                           (MM_REQ_TASK_NEW: exec's) starts with its
+#                           first run of page tables alone, as before the
+#                           mend. glibc's start in the new program then
+#                           finds no table for a region it maps itself:
+#                           first seen as the exit program's copies dying
+#                           before main (the break's first extent); with
+#                           the names entered before the first RPC (the
+#                           same step) it is the IPC buffers' region that
+#                           can't be made, and a new program that forks
+#                           and waits at once loses the wait's reply. In
+#                           the `exec` selftest on 2 CPUs under KVM the
+#                           line "a new program ... forks and waits at
+#                           once" must not say ok, where the unmutated
+#                           copy's does. GLIBCTEST and STUBFS as the
+#                           selftest has them.
+#
 # usage: tools/phase7/mm-mutants.sh OUT [NAME...]
 #   OUT   OUT/NAME/ gets each mutant's copy of the sources, OUT/unmutated/
 #         the copy the third is compared with. The working tree is never
 #         touched, and no selftest runs in it.
-#   The first two need QEMU; the third QEMU and GLIBCTEST and STUBFS, as
-#   kernel/test/selftest.sh has them (without them it is built and says
-#   that it was not run). BOOTS (default 5), SLOWER (default 10).
+#   The first two need QEMU; the third and step 9's QEMU and GLIBCTEST
+#   and STUBFS, as kernel/test/selftest.sh has them (without them each is
+#   made and says that it was not run). BOOTS (default 5), SLOWER (default 10).
 #   MM_MUTANTS_CPUS: the machine of `mmroot-gone` (default none: emulated,
 #   1 CPU; "kvm-smp2-" and the like as selftest.sh names them).
 # Each line says "caught" or "SURVIVED"; exit 1 if any survived, did not
@@ -161,4 +180,36 @@ budget_mutant() {
     fi
 }
 ! wanted mm-watcher-helpers-budget || budget_mutant || r=1
+
+# Step 9: the exitprog selftest (2 CPUs, KVM) in the mutant's copy and in
+# an unmutated one: the new program's line ok there, not ok here.
+newprog_mutant() {
+    name=mm-new-program-no-run
+    copy $name
+    swap "$OUT/$name/servers/mm/mmlib.c" '        (void)grow_tables(m, c); /* (tables_short: set anew by each fault that reads it) */' \
+        '        (void)c;' || { echo "$name: NOT MADE"; return 1; }
+    [ -n "${GLIBCTEST:-}" ] && [ -n "${STUBFS:-}" ] ||
+        { echo "$name: made in $OUT/$name; NOT RUN (GLIBCTEST and STUBFS are not set)"; return 1; }
+    copy unmutated
+    line='exec: a new program (by execve, by posix_spawn) forks and waits at once: waitpid has the child and its status, three times '
+    for c in unmutated $name; do
+        (cd "$OUT/$c/kernel" && sed -n '1,/^run 1 5 /p' test/selftest.sh | sed '$d' > build-fn.sh &&
+            fail=0 && . ./build-fn.sh &&
+            { run kvm-smp2-exec 1 "exec: all ok" "root task exited with code 0"
+              tr -d '\r' < "$log" | grep -a -F "$line" > exec-line.out; }) > "$OUT/$c/selftest.out" 2>&1
+        case $(head -1 "$OUT/$c/selftest.out") in
+        *"BUILD FAILED"*) echo "$name: DID NOT BUILD ($OUT/$c/selftest.out)"; return 1 ;;
+        *SKIPPED*) echo "$name: NOT RUN: $(head -1 "$OUT/$c/selftest.out")"; return 1 ;;
+        esac
+    done
+    u=$(cat "$OUT/unmutated/kernel/exec-line.out" 2>/dev/null); m=$(cat "$OUT/$name/kernel/exec-line.out" 2>/dev/null)
+    if [ "$u" != "${line}ok" ]; then
+        echo "$name: NOT COMPARED: the unmutated copy's line is not ok: '$u' ($OUT/unmutated/selftest.out)"; return 1
+    fi
+    if [ "$m" = "${line}ok" ]; then
+        echo "SURVIVED $name: the new program's line is ok with it too"; return 1
+    fi
+    echo "caught   $name: unmutated '${u#"$line"}'; with it: '$(printf '%s' "${m#"$line"}" | cut -c1-150)'"
+}
+! wanted mm-new-program-no-run || newprog_mutant || r=1
 exit $r

@@ -939,7 +939,8 @@ static void names(void)
      * returned with the array it had allocated): the walk asked of a null
      * port, with no buffer, size 0 and size 64. One of each first, as
      * above; then 300: errno the failure's each time (the send to a null
-     * port: EIEIO), the port names, their references and the heap in use
+     * port: EIO, __hurd_fail's on Joist since Phase 7 step 9; EIEIO
+     * before), the port names, their references and the heap in use
      * as they were. */
     {
         extern char *_hurd_canonicalize_directory_name_internal(file_t thisdir, char *buf, size_t size);
@@ -957,7 +958,7 @@ static void names(void)
         for (int i = 0; i < 300; i++) {
             errno = 0;
             char *lf = _hurd_canonicalize_directory_name_internal(nodir, nobuf, i % 2 != 0 ? zero : some);
-            if (lf != NULL || errno != EIEIO) {
+            if (lf != NULL || errno != EIO) {
                 nfail = 0;
                 free(lf);
             }
@@ -968,8 +969,8 @@ static void names(void)
                        "files: (names: 300 getcwd walks from a null port: errno %d; port names %u, then %u; their references %lu, then %lu; the heap in use %lu, then %lu bytes)\n",
                        ne, qn0, qn1, qr0, qr1, (unsigned long)qh0, (unsigned long)qh1);
         gt_say(line);
-        check(nfail && ne == EIEIO && qn0 != 0 && qn1 == qn0 && qr1 == qr0 && qh1 == qh0,
-              "names: 300 getcwd walks whose directory's io_identity fails (a null port), each EIEIO, leave the port names, their references and the heap in use as they were");
+        check(nfail && ne == EIO && qn0 != 0 && qn1 == qn0 && qr1 == qr0 && qh1 == qh0,
+              "names: 300 getcwd walks whose directory's io_identity fails (a null port), each EIO, leave the port names, their references and the heap in use as they were");
     }
     char *g3 = chdir("..") == 0 ? getcwd(cwd, sizeof cwd) : NULL;
     int ok3 = g3 != NULL && strcmp(g3, "/data") == 0;
@@ -1100,6 +1101,29 @@ static void mapped(void)
     }
     check(grown && s != MAP_FAILED && munmap(s, M_BYTES) == 0 && pread(fd, &one, 1, 3u * PG + 1u) == 1 && one == 'Z',
           "mmap: a shared write is in the file after munmap");
+    /* A shared mapping made to read, of a file open to read and write:
+     * mprotect may make it writable (POSIX: the protection the file's open
+     * mode allows), and the write is the file's; of a file open to read
+     * alone it may not (Phase 7 step 9: the exit program's find). */
+    unsigned char *ro = fd >= 0 ? mmap(NULL, PG, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    int opened = ro != MAP_FAILED && ro[10] == 'S' && mprotect(ro, PG, PROT_READ | PROT_WRITE) == 0;
+    if (opened) {
+        ro[60] = 'M';
+    } else {
+        note("mprotect (a shared mapping made to read, the file open to write)", ro != MAP_FAILED, errno);
+    }
+    check(opened && msync(ro, PG, MS_SYNC) == 0 && pread(fd2, &one, 1, 60) == 1 && one == 'M' &&
+              mprotect(ro, PG, PROT_READ) == 0 && ro[60] == 'M' && munmap(ro, PG) == 0,
+          "mmap: a shared mapping made to read, its file open to write: mprotect opens it, the write is the file's");
+    ro = fd2 >= 0 ? mmap(NULL, PG, PROT_READ, MAP_SHARED, fd2, 0) : MAP_FAILED;
+    errno = 0;
+    int refused = ro != MAP_FAILED && mprotect(ro, PG, PROT_READ | PROT_WRITE) == -1;
+    e = errno;
+    if (!refused || e != EACCES) {
+        note("mprotect (a shared mapping of a file open to read)", refused, e);
+    }
+    check(refused && e == EACCES && ro[60] == 'M' && munmap(ro, PG) == 0,
+          "mmap: a shared mapping of a file open to read: mprotect to write is refused (EACCES)");
     /* What can't be mapped. */
     int dir = open("/tmp", O_RDONLY);
     bad = dir >= 0 ? mmap(NULL, PG, PROT_READ, MAP_PRIVATE, dir, 0) : NULL;

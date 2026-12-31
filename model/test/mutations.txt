@@ -604,6 +604,12 @@ mmft-short-not-counted @@ ../servers/mm/mmlib.c @@ m->tables_short = g->pages + 
 mmkg-region-map-not-grown @@ ../servers/mm/mmlib.c @@ if (e == MM_KE_NOMEM && grow_tables(m, m->kreg[j].task)) { @@ if (0) {
 mmkg-region-map-grows-another @@ ../servers/mm/mmlib.c @@ if (e == MM_KE_NOMEM && grow_tables(m, m->kreg[j].task)) { @@ if (e == MM_KE_NOMEM && grow_tables(m, (m->kreg[j].task + 1u) % MM_MAX_TASKS)) {
 mmkg-region-map-not-retried @@ ../servers/mm/mmlib.c @@ if (e == MM_KE_NOMEM && grow_tables(m, m->kreg[j].task)) { @@ if (e == MM_KE_NOMEM && grow_tables(m, m->kreg[j].task) && 0) {
+# A new program's task (TASK_NEW) begins with one run of tables more than
+# its first, for the maps it makes itself (Phase 7 step 9: an exec's new
+# program could not map its break's first extent).
+mmnp-new-program-no-run @@ ../servers/mm/mmlib.c @@ (void)grow_tables(m, c); @@ (void)c;
+mmnp-clone-child-given-a-run @@ ../servers/mm/mmlib.c @@     if (empty) { @@     if (empty >= 0) {
+mmnp-run-to-the-parent @@ ../servers/mm/mmlib.c @@ (void)grow_tables(m, c); @@ (void)grow_tables(m, parent);
 # cspace_grow for another task (decision 0036)
 grow-task-no-control @@ ../kernel/core/cspace.c @@ e = joist__control_cap(k, cs, task_slot, JOIST_OBJ_TASK, &obj); @@ e = joist__control_cap(k, cs, task_slot, JOIST_OBJ_TASK, &obj); if (e == JOIST_E_RIGHTS) { obj = joist__slot_c(k, cs, task_slot)->obj - 1u; e = JOIST_OK; }
 grow-task-caller-pays @@ ../kernel/core/cspace.c @@ cs = k->obj[obj].target - 1u; @@ k->cs[cs].quota--; cs = k->obj[obj].target - 1u; k->cs[cs].quota++;

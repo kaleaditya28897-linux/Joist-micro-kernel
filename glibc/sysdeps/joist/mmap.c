@@ -23,7 +23,15 @@
    robj == wobj, would refuse every read-write mapping of a file opened
    read-write (EACCES).  Now, with both valid, a MAP_SHARED mapping uses the
    writable object and a MAP_PRIVATE one the read-only object (it never
-   writes the file), the other deallocated.  */
+   writes the file), the other deallocated.
+
+   Phase 7 step 9 (the exit program's find): the same for a MAP_SHARED
+   mapping made with PROT_READ or PROT_NONE.  With the read-only object,
+   mprotect could never open it to writes (mm refuses W on a shared mapping
+   whose capability lacks MM_PAGER_W), which POSIX allows where the file is
+   open to write, and the Hurd, whose two objects are one port there, too.
+   A file open to read alone gives no writable object, and mprotect is
+   refused as before.  */
 
 #include <sys/types.h>
 #include <sys/mman.h>
@@ -110,6 +118,18 @@ __mmap (void *addr, size_t len, int prot, int flags, int fd, off_t offset)
             max_vmprot = VM_PROT_READ|VM_PROT_EXECUTE;
             if (wobj == robj)
               max_vmprot |= VM_PROT_WRITE;
+	    if (!copy && wobj != robj
+		&& MACH_PORT_VALID (robj) && MACH_PORT_VALID (wobj))
+	      {
+		/* Joist: two objects for one file open to write.  A shared
+		   mapping takes the writable one, as below, so that mprotect
+		   may open it to writes later (the Hurd's one object for
+		   both allows it by max_vmprot).  */
+		max_vmprot |= VM_PROT_WRITE;
+		memobj = wobj;
+		__mach_port_deallocate (__mach_task_self (), robj);
+		break;
+	      }
 	    memobj = robj;
 	    if (MACH_PORT_VALID (wobj))
 	      __mach_port_deallocate (__mach_task_self (), wobj);

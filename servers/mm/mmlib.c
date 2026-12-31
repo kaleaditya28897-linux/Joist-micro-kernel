@@ -2270,6 +2270,22 @@ void mm_child_begin(struct mm *m, uint32_t parent, uint32_t c, int empty)
 {
     m->child[c] = (struct mm_child){.parent = mm_id(m, parent),
                                     .build = empty ? MM_BUILD_OPEN : MM_BUILD_NONE};
+    /* A new program's task starts with one run of tables more than its
+     * first (Phase 7 step 9). mm lends a run when a map of its own finds
+     * the task's tables spent (grow_tables); the maps a program makes
+     * itself, of its regions' extents (0030: glibc's break, its windows),
+     * are the kernel's and the task's alone, and nothing grows the tables
+     * for them. A program the root's loader starts has 32 pages for them
+     * (LD_TABLE_PAGES) and a clone's child has what its parent's layout
+     * made mm lend; an exec's new task had its first 16 alone, and whether
+     * its start could map the break's first extent hung on how many of
+     * them its image and stack had left: the exit program's could not (18
+     * needed), and glibc's start has no other memory to turn to. Charged
+     * and given back as any run; where none can be lent the task starts
+     * with its first run, as before. */
+    if (empty) {
+        (void)grow_tables(m, c); /* (tables_short: set anew by each fault that reads it) */
+    }
 }
 
 /* Child c's build over: nothing opens it again. */

@@ -1430,6 +1430,60 @@ JT_TEST(mm_tables_at_most_MM_TABLE_GROWS_a_task)
     JT_CHECK(clean());
 }
 
+/* A new program's task (TASK_NEW: mm_child_begin with `empty`) starts with
+ * one run more than its first (Phase 7 step 9): the maps a program makes
+ * itself, of its regions' extents, are not mm's, and mm never grows the
+ * tables for them. A clone's child has none lent at its beginning. */
+JT_TEST(mm_tables_a_new_programs_task_starts_with_one_run_more)
+{
+    setup();
+    grow_world(3);
+    uint32_t r = m.task[e].tree, kid = 99, kid2 = 99;
+    JT_REQUIRE(joist_task_create(&k, root, 20, TC) == JOIST_OK && joist_space_donate(&k, root, TC, MEMC) == JOIST_OK &&
+               mm_task_add_child(&m, TC, e, &kid) == MM_OK);
+    JT_REQUIRE(m.task[kid].tree == r && m.task[kid].ngrow == 0 && m.tree[r].tables == 0);
+    mm_child_begin(&m, e, kid, 1);
+    JT_CHECK(donates == 1 && m.task[kid].ngrow == 1 && m.tree[r].tables == MM_TABLE_GROW);
+    JT_CHECK(m.task[e].ngrow == 0);
+    /* A clone's child: nothing lent until a map of mm's needs it. */
+    JT_REQUIRE(joist_task_create(&k, root, 20, TD) == JOIST_OK && joist_space_donate(&k, root, TD, MEMD) == JOIST_OK &&
+               mm_task_add_child(&m, TD, e, &kid2) == MM_OK);
+    mm_child_begin(&m, e, kid2, 0);
+    JT_CHECK(donates == 1 && m.task[kid2].ngrow == 0 && m.tree[r].tables == MM_TABLE_GROW);
+    /* The run comes back with the task, as any run. */
+    JT_REQUIRE(joist_task_destroy(&k, root, TC) == JOIST_OK);
+    mm_task_gone(&m, kid);
+    JT_CHECK(undonates == 1 && nback == 1 && m.tree[r].tables == 0);
+    JT_CHECK(clean());
+}
+
+/* ... held to its tree's ceiling as any run, and then the task begins with
+ * its first run alone; the same with no run left to lend. */
+JT_TEST(mm_tables_a_new_programs_run_is_held_to_the_ceiling)
+{
+    setup();
+    grow_world(1);
+    uint32_t kid = 99, kid2 = 99;
+    const struct mm_tree *g = &m.tree[m.task[e].tree];
+    JT_REQUIRE(joist_task_create(&k, root, 20, TC) == JOIST_OK && joist_space_donate(&k, root, TC, MEMC) == JOIST_OK &&
+               mm_task_add_child(&m, TC, e, &kid) == MM_OK);
+    JT_REQUIRE(mm_set_limit(&m, e, 0, ceil_with(g->pages + g->tables + MM_TABLE_GROW - 1u), MM_MAX_TASKS) == MM_OK);
+    mm_child_begin(&m, e, kid, 1);
+    JT_CHECK(donates == 0 && m.task[kid].ngrow == 0 && g->tables == 0);
+    JT_CHECK(m.child[kid].build == MM_BUILD_OPEN); /* begun all the same */
+    /* With room, the one run there is goes to it; the next new task finds
+     * none, and begins without. */
+    JT_REQUIRE(mm_set_limit(&m, e, 0, ceil_with(g->pages + g->tables + 4u * MM_TABLE_GROW), MM_MAX_TASKS) == MM_OK);
+    mm_child_begin(&m, e, kid, 1);
+    JT_CHECK(donates == 1 && m.task[kid].ngrow == 1 && g->tables == MM_TABLE_GROW);
+    JT_REQUIRE(joist_task_create(&k, root, 20, TD) == JOIST_OK && joist_space_donate(&k, root, TD, MEMD) == JOIST_OK &&
+               mm_task_add_child(&m, TD, e, &kid2) == MM_OK);
+    mm_child_begin(&m, e, kid2, 1);
+    JT_CHECK(donates == 2 && m.task[kid2].ngrow == 0 && g->tables == MM_TABLE_GROW &&
+             m.child[kid2].build == MM_BUILD_OPEN);
+    JT_CHECK(clean());
+}
+
 JT_TEST(mm_tables_come_back_when_the_task_goes)
 {
     setup();

@@ -21,6 +21,10 @@
 #   OUT/fsroot.o          glibcroot's side (GLIBC_FS): stubreg.defs' server, by
 #                         which a stub hands the root its first port, and
 #                         fs.defs' user stubs (its file_exec_paths)
+#   OUT/exitprog.elf      user/exitprog, Phase 7's exit program (step 9),
+#                         by tools/phase7/exitprog.sh, run here last: the
+#                         archive's /bin/exitprog in the "exitprog"
+#                         selftests, which find it in this directory
 #
 # A routine a stub doesn't define is answered MIG_BAD_ID (EOPNOTSUPP to
 # glibc; 0034: "a missing piece shows as an error, never as a wrong
@@ -193,3 +197,5 @@ for c in stubregServer fsUser; do
 done
 ld.lld -r -o "$OUT/fsroot.o" "$G/stubregServer.o" "$G/fsUser.o"
 ls -l "$OUT/fsroot.o"
+# Phase 7 step 9: the exit program, which runs on these stubs.
+sh "$here/exitprog.sh" "$W" "$OUT"

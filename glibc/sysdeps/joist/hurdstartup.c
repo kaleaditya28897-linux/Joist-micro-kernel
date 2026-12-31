@@ -37,6 +37,36 @@ mach_msg_type_number_t _hurd_init_dtablesize;
 
 extern void __mach_init (void);
 
+#ifndef SHARED
+/* exec (Phase 7 step 7, the design's item 6): the arrays' names past the
+   start-up ones are ordinary send rights, each with as many references
+   as the arrays name it (joist-names.h's __jn_inherit), so that closing
+   the last descriptor of a port deletes the capability.  Before any name
+   is allocated: called by _hurd_stack_setup (Joist's init-first.c) before
+   the pre-init hooks, one of which makes an RPC, and an RPC allocates
+   names (Phase 7 step 9: in _hurd_startup until then, after the hooks,
+   and the first RPC's region took one of exec's names).  ARGPTR as
+   _hurd_startup's; the block itself is read there as it always was.  A
+   static program's start-up only, as the pid below: dynamic programs are
+   step 10's, and their table is ld.so's.  */
+void
+attribute_hidden
+__joist_startup_names (void **argptr)
+{
+  intptr_t *argcptr = (intptr_t *) argptr;
+  char **argv = (char **) &argcptr[1];
+  char **envp = &argv[argcptr[0] + 1];
+  int envc = 0;
+  while (envp[envc] != NULL)
+    envc++;
+  struct hurd_startup_data *d = (void *) &envp[envc + 1];
+  struct jn_table *t = __joist_ports_lock ();
+  (void) __jn_inherit (t, (uint32_t *) d->portarray, d->portarraysize);
+  (void) __jn_inherit (t, (uint32_t *) d->dtable, d->dtablesize);
+  __joist_ports_unlock ();
+}
+#endif
+
 void
 _hurd_startup (void **argptr, void (*main) (intptr_t *data, void *ctx),
 	       void *ctx)
@@ -53,23 +83,9 @@ _hurd_startup (void **argptr, void (*main) (intptr_t *data, void *ctx),
   _hurd_init_dtable = d->dtable;
   _hurd_init_dtablesize = d->dtablesize;
 
-  /* exec (Phase 7 step 7, the design's item 6): the arrays' names past
-     the start-up ones are ordinary send rights, each with as many
-     references as the arrays name it (joist-names.h's __jn_inherit), so
-     that closing the last descriptor of a port deletes the capability.
-     Before any name is allocated: nothing has made one yet (__mach_init
-     and what ran before it use the start-up names alone).  The block
-     itself is read as it always was.  A static program's start-up only,
-     as the pid below: dynamic programs are step 10's, and their table is
-     ld.so's.  */
-#ifndef SHARED
-  {
-    struct jn_table *t = __joist_ports_lock ();
-    (void) __jn_inherit (t, (uint32_t *) d->portarray, d->portarraysize);
-    (void) __jn_inherit (t, (uint32_t *) d->dtable, d->dtablesize);
-    __joist_ports_unlock ();
-  }
-#endif
+  /* (exec's names, the arrays': entered in libc's table by
+     __joist_startup_names, above, which init-first.c calls before the
+     pre-init hooks: Phase 7 step 9.)  */
 
 #ifndef SHARED
   /* No proc server to give the program its pid: its starter does, through
