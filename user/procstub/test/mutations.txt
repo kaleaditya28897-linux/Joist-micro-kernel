@@ -327,6 +327,7 @@ if (par >= 0) {
 == newids-orphan-untold proctab.c
 -- find
                 c->ppid = 1;
+                c->chld = PT_CHLD_NONE; /* nobody is told of it now */
             }
             changed = 1;
         }
@@ -334,6 +335,7 @@ if (par >= 0) {
     ids_after(t, &b);
 -- replace
                 c->ppid = 1;
+                c->chld = PT_CHLD_NONE; /* nobody is told of it now */
             }
             changed = 1;
         }
@@ -630,3 +632,118 @@ if (par >= 0) {
 -- find
     t->p[c].root = 0;
 -- replace
+
+# Phase 7 step 9's follow-up (step 6's design as the owner changed it,
+# 2026-12-31): a wait reports nothing of a child before that child's
+# SIGCHLD post was tried. The first is main's procstub before the change.
+
+== chld-wait-before-sigchld proctab.c
+-- find
+        if (c->chld != PT_CHLD_NONE) {
+            continue; /* its SIGCHLD first: nothing of it to report yet */
+        }
+-- replace
+
+== chld-notify-not-owed proctab.c
+-- find
+    p->n_status = status;
+    t->p[c].chld = PT_CHLD_OWED;
+-- replace
+    p->n_status = status;
+
+== chld-notice-leaves-owed proctab.c
+-- find
+                if (t->p[c].used && t->p[c].ppid == p->pid && t->p[c].chld == PT_CHLD_OWED) {
+                    t->p[c].chld = PT_CHLD_TRYING;
+                }
+-- replace
+
+== chld-notice-other-parents proctab.c
+-- find
+                if (t->p[c].used && t->p[c].ppid == p->pid && t->p[c].chld == PT_CHLD_OWED) {
+-- replace
+                if (t->p[c].used && t->p[c].chld == PT_CHLD_OWED) {
+
+== chld-tried-another-process proctab.c
+-- find
+    if (!valid(t, k) || t->p[k].pid != whose) {
+        return;
+    }
+    for (uint32_t c = 0; c < PROCSTUB_PROCS; c++) {
+-- replace
+    if (!valid(t, k)) {
+        return;
+    }
+    whose = t->p[k].pid;
+    for (uint32_t c = 0; c < PROCSTUB_PROCS; c++) {
+
+== chld-tried-index-unchecked proctab.c
+-- find
+    if (!valid(t, k) || t->p[k].pid != whose) {
+        return;
+    }
+    for (uint32_t c = 0; c < PROCSTUB_PROCS; c++) {
+-- replace
+    if (t->p[k].pid != whose) {
+        return;
+    }
+    for (uint32_t c = 0; c < PROCSTUB_PROCS; c++) {
+
+== chld-tried-frees-owed proctab.c
+-- find
+        if (t->p[c].used && t->p[c].ppid == whose && t->p[c].chld == PT_CHLD_TRYING) {
+-- replace
+        if (t->p[c].used && t->p[c].ppid == whose && t->p[c].chld != PT_CHLD_NONE) {
+
+== chld-tried-other-parents proctab.c
+-- find
+        if (t->p[c].used && t->p[c].ppid == whose && t->p[c].chld == PT_CHLD_TRYING) {
+-- replace
+        if (t->p[c].used && t->p[c].chld == PT_CHLD_TRYING) {
+
+== chld-orphan-still-owes proctab.c
+-- find
+                c->ppid = 1;
+                c->chld = PT_CHLD_NONE; /* nobody is told of it now */
+-- replace
+                c->ppid = 1;
+
+== chld-kept-notice-after-wait proctab.c
+-- find
+            me->notice = 0;
+            me->late = 0;
+-- replace
+
+== chld-kept-notice-any-child proctab.c
+-- find
+        if ((c->zombie || (c->stopped && !c->reported && (options & PT_WUNTRACED))) && me->notice &&
+            me->n_pid == c->pid) {
+-- replace
+        if ((c->zombie || (c->stopped && !c->reported && (options & PT_WUNTRACED))) && me->notice) {
+
+== chld-kept-notice-unreported-child proctab.c
+-- find
+        if ((c->zombie || (c->stopped && !c->reported && (options & PT_WUNTRACED))) && me->notice &&
+            me->n_pid == c->pid) {
+-- replace
+        if (me->notice && me->n_pid == c->pid) {
+
+== chld-kept-notice-keeps-late proctab.c
+-- find
+            me->notice = 0;
+            me->late = 0;
+-- replace
+            me->notice = 0;
+
+== chld-msgport-not-owed-again proctab.c
+-- find
+        if (c >= 0 && c != i && t->p[c].ppid == t->p[i].pid) {
+            t->p[c].chld = PT_CHLD_OWED;
+        }
+-- replace
+
+== chld-msgport-any-process proctab.c
+-- find
+        if (c >= 0 && c != i && t->p[c].ppid == t->p[i].pid) {
+-- replace
+        if (c >= 0 && c != i) {

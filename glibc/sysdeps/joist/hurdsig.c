@@ -850,7 +850,8 @@ write_corefile (int signo, const struct hurd_signal_detail *detail)
   err = __crash_dump_task (coreserver,
 			   __mach_task_self (),
 			   file,
-			   signo, detail->code, detail->error,
+			   signo, joist_sigcode_plain (detail->code),
+			   detail->error,
 			   detail->exc, detail->exc_code, detail->exc_subcode,
 			   _hurd_ports[INIT_PORT_CTTYID].port,
 			   MACH_MSG_TYPE_COPY_SEND);
@@ -1066,7 +1067,8 @@ post_suspend (int signo, struct machine_thread_all_state *thread_state,
 	     ({
 	       __proc_dostop (port, _hurd_msgport_thread);
 	       hurdsig_reply (reply);
-	       __proc_mark_stop (port, signo, detail->code);
+	       __proc_mark_stop (port, signo,
+				 joist_sigcode_plain (detail->code));
 	     }));
   hurdsig_reply (reply);
   _hurd_stopped = 1;
@@ -1395,7 +1397,8 @@ post_signal (struct hurd_sigstate *ss,
 	     signal.  Instead of resuming and suspending again, just
 	     notify the proc server of the new stop signal.  */
 	  error_t err = __USEPORT (PROC, __proc_mark_stop
-				   (port, signo, detail->code));
+				   (port, signo,
+				    joist_sigcode_plain (detail->code)));
 	  assert_perror (err);
 	}
       else
@@ -2011,8 +2014,11 @@ _S_msg_sig_post (mach_port_t me,
   /* Joist: as the int it is (SI_TIMER and its like are negative).  The
      Hurd's widens the natural_t to exc_subcode's long without the sign,
      so on x86-64 a preemptor for SI_TIMER (setitimer's reload) never
-     matches.  */
-  d.code = d.exc_subcode = (int) sigcode;
+     matches.  A kill's code has its sender's pid in it (joist-sigcode.h),
+     which is the siginfo's alone (trampoline.c, sigtimedwait.c): a
+     preemptor's range sees SI_USER, as before.  */
+  d.code = (int) sigcode;
+  d.exc_subcode = joist_sigcode_plain (d.code);
   d.exc = 0;
 
   /* Post the signal to a global receiver thread (or mark it pending in
@@ -2046,8 +2052,11 @@ _S_msg_sig_post_untraced (mach_port_t me,
   /* Joist: as the int it is (SI_TIMER and its like are negative).  The
      Hurd's widens the natural_t to exc_subcode's long without the sign,
      so on x86-64 a preemptor for SI_TIMER (setitimer's reload) never
-     matches.  */
-  d.code = d.exc_subcode = (int) sigcode;
+     matches.  A kill's code has its sender's pid in it (joist-sigcode.h),
+     which is the siginfo's alone (trampoline.c, sigtimedwait.c): a
+     preemptor's range sees SI_USER, as before.  */
+  d.code = (int) sigcode;
+  d.exc_subcode = joist_sigcode_plain (d.code);
   d.exc = 0;
 
   /* Post the signal to the designated signal-receiving thread.  This will

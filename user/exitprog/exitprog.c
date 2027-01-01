@@ -16,16 +16,20 @@
  * with "exitprog: ", by which a boot's serial log gives the transcript
  * back.
  *
- * usage: exitprog [-d DIR] [-t]      the checks, in a new directory DIR
+ * usage: exitprog [-d DIR] [-t] [-c N]  the checks, in a new directory DIR
  *                                    (default exitprog.d) under the current
  *                                    one, removed again at the end;
  *                                    -t: the time it took, as a last line
  *                                    (which differs by system: never in a
- *                                    transcript that is compared)
- *        exitprog -j N               N copies at once by posix_spawn, each
- *                                    in its own directory with its output
- *                                    in its own file; their transcripts
- *                                    one after the other
+ *                                    transcript that is compared);
+ *                                    -c N: it is one of N copies, so its
+ *                                    "children at once" are 16 divided by
+ *                                    N, and the N copies have 16 among
+ *                                    them at most
+ *        exitprog -j N               N copies at once by posix_spawn (each
+ *                                    with -c N), each in its own directory
+ *                                    with its output in its own file;
+ *                                    their transcripts one after the other
  *        exitprog --child WHAT ...   what it runs itself as (exec, spawn)
  *
  * No pipes, sockets or terminals (Phase 8): where two processes must meet,
@@ -208,6 +212,7 @@ static long pagesz;
  * does. 4096 is this program's own bound for the two names it builds.) */
 enum { NAME_MAX_HERE = 4096 };
 static char self[NAME_MAX_HERE]; /* this program's file, from the root */
+static int copies_of = 1;        /* -c N: this run is one of N copies */
 
 static void msleep(long ms)
 {
@@ -836,8 +841,12 @@ static void fork_tests(void)
     okc("unlink", unlink("k2"));
     done("the child shares the parent's offset");
 
-    enum { KIDS = 16 };
-    pid_t kid[KIDS];
+    /* 16 at once; as one of N copies (-c N), 16 divided by N, so that the
+     * copies together ask for no more processes than one run alone (the
+     * owner, 2026-12-31). The line says how many. */
+    enum { KIDS_MOST = 16 };
+    const int KIDS = KIDS_MOST / copies_of > 0 ? KIDS_MOST / copies_of : 1;
+    pid_t kid[KIDS_MOST];
     int forked = 0;
     for (int i = 0; i < KIDS; i++) {
         kid[i] = fork();
@@ -862,7 +871,7 @@ static void fork_tests(void)
     eq("children forked", forked, KIDS);
     eq("none has ended before it is told", waitpid(-1, NULL, WNOHANG), 0);
     okc("the file they wait for", put_file("go", "", 0, 0644));
-    int seen[KIDS] = {0}, reaped = 0;
+    int seen[KIDS_MOST] = {0}, reaped = 0;
     for (int i = 0; i < forked; i++) {
         int st = 0;
         pid_t r = wait_for(-1, &st);
@@ -896,7 +905,9 @@ static void fork_tests(void)
         okc("unlink", unlink(name));
     }
     okc("unlink", unlink("go"));
-    done("16 children at once, each waited for with its own status");
+    char line[80];
+    snprintf(line, sizeof line, "%d children at once, each waited for with its own status", KIDS);
+    done(line);
 
     pthread_t t;
     atomic_store(&spin_stop, 0);
@@ -1834,7 +1845,8 @@ static int run_all(const char *dir, int timed)
 }
 
 /* -j N: N copies at once, each in its own directory, its lines in its own
- * file; then their transcripts, one after the other. */
+ * file, each told it is one of N (-c N); then their transcripts, one
+ * after the other. */
 static int run_copies(int n)
 {
     enum { MOST = 16 };
@@ -1847,11 +1859,12 @@ static int run_copies(int n)
     }
     say("exitprog: %d copies at once", n);
     for (int i = 0; i < n; i++) {
-        char dir[32], out[32];
+        char dir[32], out[32], of[16];
         posix_spawn_file_actions_t fa;
         snprintf(dir, sizeof dir, "exitprog.d%d", i + 1);
         snprintf(out, sizeof out, "exitprog.out%d", i + 1);
-        char *av[] = {self, (char *)"-d", dir, NULL};
+        snprintf(of, sizeof of, "%d", n);
+        char *av[] = {self, (char *)"-d", dir, (char *)"-c", of, NULL};
         pid[i] = -1;
         int e = posix_spawn_file_actions_init(&fa);
         if (e == 0) {
@@ -1953,8 +1966,10 @@ int main(int argc, char **argv)
             copies = atoi(argv[++i]);
         } else if (strcmp(argv[i], "-t") == 0) {
             timed = 1;
+        } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc && atoi(argv[i + 1]) >= 1) {
+            copies_of = atoi(argv[++i]);
         } else {
-            say("usage: exitprog [-d DIR] [-t] | exitprog -j N");
+            say("usage: exitprog [-d DIR] [-t] [-c N] | exitprog -j N");
             return 2;
         }
     }

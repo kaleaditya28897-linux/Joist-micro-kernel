@@ -326,6 +326,16 @@ static int wait_(int i, int32_t pid, int options, int32_t *got, int *st)
     return pt_wait(T, i, pid, options, &q, got, st, &sc);
 }
 
+/* The notifier's turn for the parent A: its notice taken (the only one
+ * there, or the first from A on) and the post tried. */
+static void told(int a)
+{
+    int32_t pid = -7;
+    int code = -7, st = -7;
+    CHECK(pt_notice(T, (uint32_t)a, &pid, &code, &st) == a);
+    pt_notice_tried(T, a, T->p[a].pid);
+}
+
 static void test_child(void)
 {
     fresh();
@@ -401,9 +411,12 @@ static void test_wait(void)
      * after a new stop. */
     CHECK(pt_mark_stop(T, c, 19, 0) == 0);
     CHECK(wait_(a, -1, PT_WNOHANG, &got, &st) == EAGAIN_);
+    told(a);
+    CHECK(wait_(a, -1, PT_WNOHANG, &got, &st) == EAGAIN_);
     CHECK(wait_(a, -1, PT_WUNTRACED, &got, &st) == 0 && got == 3 && st == ((19 << 8) | 0x7f));
     CHECK(wait_(a, -1, PT_WUNTRACED | PT_WNOHANG, &got, &st) == EAGAIN_);
     CHECK(pt_mark_cont(T, c) == 0 && pt_mark_stop(T, c, 21, 0) == 0);
+    told(a);
     CHECK(wait_(a, 3, PT_WUNTRACED, &got, &st) == 0 && got == 3 && st == ((21 << 8) | 0x7f));
     /* It exits (marked), then its task goes: a zombie, its status kept,
      * reaped by the wait, gone from the table. */
@@ -419,16 +432,19 @@ static void test_wait(void)
     pt_died(T, c, gone, &ng); /* twice: nothing */
     CHECK(ng == 0 && T->p[c].zombie);
     CHECK(wait_(a, 4, 0, &got, &st) == ECHILD_);
+    told(a);
     CHECK(wait_(a, 3, PT_WNOHANG, &got, &st) == 0 && got == 3 && st == (3 << 8));
     CHECK(!T->p[c].used && pt_by_pid(T, 3) == -1 && pt_check(T));
     CHECK(wait_(a, -1, 0, &got, &st) == ECHILD_);
     /* A child whose task goes with no exit marked: killed by SIGKILL. */
     CHECK(pt_child(T, a, 8, &q) == 0 && pt_task2proc(T, a, 8, &q) == 0);
     pt_died(T, q, gone, &ng);
+    told(a);
     CHECK(wait_(a, 0, 0, &got, &st) == 0 && got == 4 && st == 9);
     /* By process group: a child of a's group, one of none. */
     CHECK(pt_child(T, a, 9, &q) == 0 && pt_task2proc(T, a, 9, &q) == 0);
     pt_died(T, q, gone, &ng);
+    told(a);
     CHECK(wait_(a, -3, 0, &got, &st) == ECHILD_ && wait_(a, -2, 0, &got, &st) == 0 && got == 5);
     /* A child in a group of its own (as proc_setpgrp would make it; not
      * served yet, so put by hand): not the caller's group's (0), its own
@@ -465,6 +481,7 @@ static void test_died(void)
     /* The orphan's death: reaped at once (pid 1's). */
     pt_died(T, c, gone, &ng);
     CHECK(ng == 1 && gone[0] == c && !T->p[c].used && pt_check(T));
+    told(a);
     CHECK(wait_(a, -1, 0, &got, &st) == 0 && got == 3 && st == 9 && pt_check(T));
     /* The first process dies with a zombie child and a live one. */
     CHECK(pt_child(T, a, 5, &b) == 0 && pt_task2proc(T, a, 5, &q) == 0);
@@ -511,6 +528,145 @@ static void test_notice(void)
     CHECK(pt_check(T));
 }
 
+/* Phase 7 step 9's follow-up (step 6's design as the owner changed it,
+ * 2026-12-31): a wait reports nothing of a child before that child's
+ * SIGCHLD post was tried. */
+static void test_chld(void)
+{
+    fresh();
+    int gone[PROCSTUB_PROCS];
+    uint32_t ng;
+    int32_t got, pid = -7;
+    int st, q, code = -7, nst = -7;
+    int a = pt_new(T, -1), b = 0, c = 0, d = 0;
+    CHECK(pt_child(T, a, 1, &b) == 0 && pt_task2proc(T, a, 1, &q) == 0); /* 3 */
+    CHECK(pt_child(T, a, 2, &c) == 0 && pt_task2proc(T, a, 2, &q) == 0); /* 4 */
+    CHECK(pt_child(T, a, 3, &d) == 0 && pt_task2proc(T, a, 3, &q) == 0); /* 5 */
+    CHECK(T->p[b].chld == PT_CHLD_NONE);
+    /* A child dies: a zombie whose SIGCHLD is owed. No wait reports it,
+     * by its pid, by any, by its group; WNOHANG says "not yet". */
+    CHECK(pt_mark_exit(T, b, 1 << 8, 0) == 0);
+    pt_died(T, b, gone, &ng);
+    CHECK(T->p[b].zombie && T->p[b].chld == PT_CHLD_OWED && T->p[a].notice && pt_check(T));
+    CHECK(wait_(a, 3, 0, &got, &st) == PT_WAIT_LATER && got == -7 && T->p[b].used);
+    CHECK(wait_(a, -1, 0, &got, &st) == PT_WAIT_LATER && wait_(a, 0, 0, &got, &st) == PT_WAIT_LATER);
+    CHECK(wait_(a, -1, PT_WNOHANG, &got, &st) == EAGAIN_ && wait_(a, -1, PT_WUNTRACED, &got, &st) == PT_WAIT_LATER);
+    /* The notice taken: being tried, still not reported. */
+    CHECK(pt_notice(T, 0, &pid, &code, &nst) == a && pid == 3 && T->p[b].chld == PT_CHLD_TRYING && pt_check(T));
+    CHECK(wait_(a, 3, 0, &got, &st) == PT_WAIT_LATER && wait_(a, -1, PT_WNOHANG, &got, &st) == EAGAIN_ && T->p[b].used);
+    /* Tried for another process, or one that is none: nothing. */
+    pt_notice_tried(T, a, 3);
+    pt_notice_tried(T, b, 2);
+    for (unsigned k = 0; k < NBAD; k++) {
+        pt_notice_tried(T, bad_index[k], 2);
+        pt_notice_tried(T, bad_index[k], 0x5a5a5a5a);
+    }
+    CHECK(T->p[b].chld == PT_CHLD_TRYING && wait_(a, 3, 0, &got, &st) == PT_WAIT_LATER);
+    /* A second child dies while the first's post is on its way: owed, a
+     * notice of its own; the first's try ending frees the first alone. */
+    pt_died(T, c, gone, &ng);
+    CHECK(T->p[c].chld == PT_CHLD_OWED && T->p[a].notice && T->p[a].n_pid == 4);
+    pt_notice_tried(T, a, 2);
+    CHECK(T->p[b].chld == PT_CHLD_NONE && T->p[c].chld == PT_CHLD_OWED && pt_check(T));
+    CHECK(wait_(a, 4, 0, &got, &st) == PT_WAIT_LATER);
+    CHECK(wait_(a, -1, 0, &got, &st) == 0 && got == 3 && st == (1 << 8) && !T->p[b].used);
+    CHECK(wait_(a, -1, PT_WNOHANG, &got, &st) == EAGAIN_ && T->p[a].notice); /* (the second's notice is not this child's: kept) */
+    /* Two children at once are one SIGCHLD (signals don't queue): one
+     * try frees both. */
+    pt_died(T, d, gone, &ng);
+    CHECK(T->p[d].chld == PT_CHLD_OWED && T->p[a].n_pid == 5);
+    CHECK(pt_notice(T, 0, &pid, &code, &nst) == a && pid == 5);
+    CHECK(T->p[c].chld == PT_CHLD_TRYING && T->p[d].chld == PT_CHLD_TRYING && pt_notice(T, 0, &pid, &code, &nst) == -1);
+    pt_notice_tried(T, a, 2);
+    CHECK(T->p[c].chld == PT_CHLD_NONE && T->p[d].chld == PT_CHLD_NONE);
+    CHECK(wait_(a, 5, 0, &got, &st) == 0 && got == 5 && wait_(a, -1, 0, &got, &st) == 0 && got == 4);
+    CHECK(wait_(a, -1, 0, &got, &st) == ECHILD_ && pt_check(T));
+
+    /* A stop the same: told to WUNTRACED after its SIGCHLD, not before;
+     * with SA_NOCLDSTOP there is none to wait for. A stopped child that
+     * dies before its stop's post ended owes its death's. */
+    CHECK(pt_child(T, a, 1, &b) == 0 && pt_task2proc(T, a, 1, &q) == 0); /* 6 */
+    CHECK(pt_mark_stop(T, b, 19, 0) == 0 && T->p[b].chld == PT_CHLD_OWED);
+    CHECK(wait_(a, -1, PT_WUNTRACED, &got, &st) == PT_WAIT_LATER && !T->p[b].reported);
+    CHECK(wait_(a, -1, PT_WUNTRACED | PT_WNOHANG, &got, &st) == EAGAIN_);
+    CHECK(pt_notice(T, 0, &pid, &code, &nst) == a && code == PT_CLD_STOPPED && T->p[b].chld == PT_CHLD_TRYING);
+    CHECK(pt_mark_exit(T, b, 2 << 8, 0) == 0);
+    pt_died(T, b, gone, &ng);
+    CHECK(T->p[b].chld == PT_CHLD_OWED);
+    pt_notice_tried(T, a, 2); /* the stop's: not the death's */
+    CHECK(T->p[b].chld == PT_CHLD_OWED && wait_(a, -1, 0, &got, &st) == PT_WAIT_LATER);
+    told(a);
+    CHECK(wait_(a, -1, 0, &got, &st) == 0 && got == 6 && st == (2 << 8));
+    CHECK(pt_child(T, a, 1, &b) == 0 && pt_task2proc(T, a, 1, &q) == 0); /* 7 */
+    CHECK(pt_mod_stopchild(T, a, 0) == 0 && pt_mark_stop(T, b, 19, 0) == 0 && T->p[b].chld == PT_CHLD_NONE && !T->p[a].notice);
+    CHECK(wait_(a, -1, PT_WUNTRACED, &got, &st) == 0 && got == 7 && st == ((19 << 8) | 0x7f));
+    CHECK(pt_mod_stopchild(T, a, 1) == 0 && pt_mark_cont(T, b) == 0 && pt_mark_stop(T, b, 20, 0) == 0);
+    /* (its post fails: the notice kept names a child that a wait without
+     * WUNTRACED doesn't report, so that wait leaves the notice; the wait
+     * that reports the stop takes it) */
+    CHECK(pt_notice(T, 0, &pid, &code, &nst) == a && pid == 7 && code == PT_CLD_STOPPED);
+    pt_notice_failed(T, a, 2, pid, code, nst);
+    pt_notice_tried(T, a, 2);
+    CHECK(T->p[a].notice && T->p[a].late && T->p[b].chld == PT_CHLD_NONE);
+    CHECK(wait_(a, 7, PT_WNOHANG, &got, &st) == EAGAIN_ && T->p[a].notice && T->p[a].late);
+    CHECK(wait_(a, 7, PT_WUNTRACED, &got, &st) == 0 && st == ((20 << 8) | 0x7f) && T->p[b].used);
+    CHECK(!T->p[a].notice && !T->p[a].late && pt_check(T));
+
+    /* The post failed (the parent didn't answer in time): that was the
+     * try, the wait goes on; and the notice kept for the parent's next
+     * message port goes with the child the wait reports, so its SIGCHLD
+     * never comes after the wait. A kept notice of another child stays. */
+    pt_died(T, b, gone, &ng);
+    CHECK(pt_notice(T, 0, &pid, &code, &nst) == a && pid == 7);
+    pt_notice_failed(T, a, 2, pid, code, nst);
+    pt_notice_tried(T, a, 2);
+    CHECK(T->p[a].notice && T->p[a].late && T->p[b].chld == PT_CHLD_NONE && pt_check(T));
+    CHECK(pt_child(T, a, 4, &c) == 0 && pt_task2proc(T, a, 4, &q) == 0); /* 8 */
+    CHECK(wait_(a, 8, PT_WNOHANG, &got, &st) == EAGAIN_ && T->p[a].notice && T->p[a].late);
+    CHECK(wait_(a, 7, 0, &got, &st) == 0 && got == 7 && st == 9 && !T->p[a].notice && !T->p[a].late && pt_check(T));
+    CHECK(pt_set_msgport(T, a) == 0 && pt_notice(T, 0, &pid, &code, &nst) == -1);
+    /* Kept and not waited for: when the parent sets a message port the
+     * notice is tried anew, and the child's wait comes after it again. */
+    pt_died(T, c, gone, &ng);
+    CHECK(pt_notice(T, 0, &pid, &code, &nst) == a && pid == 8);
+    pt_notice_failed(T, a, 2, pid, code, nst);
+    pt_notice_tried(T, a, 2);
+    CHECK(T->p[c].chld == PT_CHLD_NONE && T->p[a].late);
+    CHECK(pt_set_msgport(T, a) == 0 && T->p[c].chld == PT_CHLD_OWED && !T->p[a].late && pt_check(T));
+    CHECK(wait_(a, 8, 0, &got, &st) == PT_WAIT_LATER);
+    told(a);
+    CHECK(wait_(a, 8, 0, &got, &st) == 0 && got == 8);
+    /* (a kept notice that names no child of the process's: nothing owed) */
+    pt_notice_failed(T, a, 2, 2, PT_CLD_EXITED, 0);
+    CHECK(T->p[a].notice && pt_set_msgport(T, a) == 0 && T->p[a].chld == PT_CHLD_NONE && pt_check(T));
+
+    /* A parent in an exec (fresh: no message port): its child's SIGCHLD
+     * stays owed until the new program sets one and the post was tried. */
+    fresh();
+    a = pt_new(T, -1);
+    CHECK(pt_child(T, a, 1, &b) == 0 && pt_task2proc(T, a, 1, &q) == 0 && pt_set_msgport(T, b) == 0);
+    CHECK(pt_child(T, b, 2, &c) == 0 && pt_task2proc(T, b, 2, &q) == 0 && pt_set_msgport(T, c) == 0);
+    CHECK(pt_reassign(T, b, 7) == 0 && T->p[b].fresh);
+    pt_died(T, c, gone, &ng);
+    CHECK(T->p[c].chld == PT_CHLD_OWED && pt_notice(T, 0, &pid, &code, &nst) == -1 && pt_check(T));
+    CHECK(wait_(b, -1, 0, &got, &st) == PT_WAIT_LATER);
+    CHECK(pt_set_msgport(T, b) == 0 && T->p[c].chld == PT_CHLD_OWED && wait_(b, -1, 0, &got, &st) == PT_WAIT_LATER);
+    told(b);
+    CHECK(wait_(b, -1, 0, &got, &st) == 0 && got == 4);
+    /* The parent dies first: its live child is pid 1's and owes nobody;
+     * its zombie is reaped. */
+    CHECK(pt_child(T, b, 3, &c) == 0 && pt_task2proc(T, b, 3, &q) == 0);
+    CHECK(pt_child(T, b, 4, &d) == 0 && pt_task2proc(T, b, 4, &q) == 0);
+    CHECK(pt_mark_stop(T, c, 19, 0) == 0 && T->p[c].chld == PT_CHLD_OWED);
+    pt_died(T, d, gone, &ng);
+    CHECK(T->p[d].chld == PT_CHLD_OWED);
+    pt_died(T, b, gone, &ng);
+    CHECK(ng == 1 && gone[0] == d && T->p[c].ppid == 1 && T->p[c].chld == PT_CHLD_NONE && pt_check(T));
+    /* A zombie parent is told nothing: nothing owed to it. (A zombie has
+     * no children: this is a death its parent never hears of.) */
+    CHECK(T->p[b].zombie && T->p[b].chld == PT_CHLD_OWED && T->p[a].n_pid == 3);
+}
+
 /* Phase 7 step 7: proc_reassign (an exec's new task) and proc_mark_exec. */
 static void test_reassign(void)
 {
@@ -527,6 +683,12 @@ static void test_reassign(void)
     CHECK(pt_set_arg_locations(T, b, 0x1000, 0x2000) == 0 && pt_setowner(T, b, 42, 0) == 0);
     CHECK(pt_mark_stop(T, c, 19, 0) == 0 && T->p[b].notice && pt_mod_stopchild(T, b, 0) == 0);
     CHECK(pt_mark_stop(T, b, 20, 0) == 0 && T->p[b].stopped);
+    /* (its stop reported to its parent, so that "reported" is there to be
+     * forgotten) */
+    int32_t rpid;
+    int rq, rst, rcode;
+    told(a);
+    CHECK(pt_wait(T, a, 3, PT_WUNTRACED, &rq, &rpid, &rst, &rcode) == 0 && rpid == 3 && T->p[b].reported);
     struct pt_table copy = *T;
     /* Refused, nothing changed: no identity; a task that is a live
      * process's, its own too. */
@@ -565,7 +727,9 @@ static void test_reassign(void)
     CHECK(pt_set_msgport(T, b) == 0 && !T->p[b].fresh);
     CHECK(pt_notice(T, 0, &pid, &code, &st) == b && pid == 4 && code == PT_CLD_EXITED && st == 3);
     CHECK(pt_newids(T, 0, &ppid, &pg, &o) == b && ppid == 2 && pg == 3);
-    /* Its child is waitable still. */
+    /* Its child is waitable still, once that post was tried. */
+    CHECK(pt_wait(T, b, -1, 0, &q, &pid, &st, &code) == PT_WAIT_LATER);
+    pt_notice_tried(T, b, 3);
     CHECK(pt_wait(T, b, -1, 0, &q, &pid, &st, &code) == 0 && pid == 4 && st == 3 << 8);
     /* Again (a chain of execs); then its exit marked: refused, as for a
      * zombie, nothing changed. */
@@ -762,6 +926,7 @@ static void test_setpgrp(void)
     CHECK(pt_newids(T, 0, &ppid, &pg, &o) == -1);
     int32_t got;
     int st, sc;
+    told(a);
     CHECK(pt_wait(T, a, 3, 0, &q, &got, &st, &sc) == 0 && got == 3);
     CHECK(pt_newids(T, 0, &ppid, &pg, &o) == d && ppid == 1 && pg == 3 && o == 1);
     CHECK(pt_newids(T, 0, &ppid, &pg, &o) == -1 && pt_check(T));
@@ -800,6 +965,8 @@ struct model {
     int newids;
     /* Phase 7 step 7 */
     int execd, late, ids_late;
+    /* Phase 7 step 9's follow-up */
+    int chld;
 };
 
 static struct model m[PROCSTUB_PROCS];
@@ -814,14 +981,15 @@ static int m_by_pid(int32_t pid)
     return -1;
 }
 
-static void m_notify(int par, int32_t pid, int code, int status)
+static void m_notify(int par, int c, int code, int status)
 {
     if (!m[par].zombie) {
         m[par].late = 0;
         m[par].notice = 1;
-        m[par].n_pid = pid;
+        m[par].n_pid = m[c].pid;
         m[par].n_code = code;
         m[par].n_status = status;
+        m[c].chld = PT_CHLD_OWED;
     }
 }
 
@@ -873,7 +1041,7 @@ static void test_random(unsigned seed)
     for (unsigned step = 0; step < 400; step++) {
         int i = (int)(rnd() % (PROCSTUB_PROCS + 2)) - 1; /* -1 .. PROCS */
         int good = i >= 0 && (uint32_t)i < PROCSTUB_PROCS && m[i].used;
-        switch (rnd() % 24) {
+        switch (rnd() % 27) {
         case 0: {
             int parent = rnd() % 4 == 0 ? -1 : i;
             int okp = parent == -1 || (good && !m[i].zombie);
@@ -915,9 +1083,9 @@ static void test_random(unsigned seed)
                     d->zombie = 1;
                     int st = d->status;
                     if ((st & 0x7f) == 0) {
-                        m_notify(par, d->pid, PT_CLD_EXITED, (st >> 8) & 0xff);
+                        m_notify(par, i, PT_CLD_EXITED, (st >> 8) & 0xff);
                     } else {
-                        m_notify(par, d->pid, (st & 0x80) ? PT_CLD_DUMPED : PT_CLD_KILLED, st & 0x7f);
+                        m_notify(par, i, (st & 0x80) ? PT_CLD_DUMPED : PT_CLD_KILLED, st & 0x7f);
                     }
                 }
                 /* Orphans to pid 1, generation by generation. */
@@ -936,6 +1104,7 @@ static void test_random(unsigned seed)
                             want[nw++] = (int)k;
                         } else {
                             m[k].ppid = 1;
+                            m[k].chld = PT_CHLD_NONE;
                         }
                         changed = 1;
                     }
@@ -1003,7 +1172,7 @@ static void test_random(unsigned seed)
                 m[i].status = (signo << 8) | 0x7f;
                 int par = m_by_pid(m[i].ppid);
                 if (par >= 0 && !m[par].nostop) {
-                    m_notify(par, m[i].pid, PT_CLD_STOPPED, signo);
+                    m_notify(par, i, PT_CLD_STOPPED, signo);
                 }
             }
             break;
@@ -1119,12 +1288,16 @@ static void test_random(unsigned seed)
                     continue;
                 }
                 any = 1;
-                if (c->zombie || (c->stopped && !c->reported && (options & PT_WUNTRACED))) {
+                /* (nothing of a child before its SIGCHLD was tried) */
+                if (c->chld == PT_CHLD_NONE && (c->zombie || (c->stopped && !c->reported && (options & PT_WUNTRACED)))) {
                     hit = (int)k;
                 }
             }
             if (hit >= 0) {
                 CHECK(r == 0 && q == hit && got == m[hit].pid && st == m[hit].status);
+                if (m[i].notice && m[i].n_pid == m[hit].pid) {
+                    m[i].notice = m[i].late = 0; /* the kept notice of the child reported */
+                }
                 if (m[hit].zombie) {
                     m_ids_before();
                     m[hit] = (struct model){0};
@@ -1153,6 +1326,11 @@ static void test_random(unsigned seed)
             if (want >= 0) {
                 CHECK(pid == m[want].n_pid && code == m[want].n_code && st == m[want].n_status);
                 m[want].notice = 0;
+                for (unsigned k = 0; k < PROCSTUB_PROCS; k++) {
+                    if (m[k].used && m[k].ppid == m[want].pid && m[k].chld == PT_CHLD_OWED) {
+                        m[k].chld = PT_CHLD_TRYING;
+                    }
+                }
             } else {
                 CHECK(pid == -7 && code == -7 && st == -7);
             }
@@ -1167,6 +1345,10 @@ static void test_random(unsigned seed)
                 m[i].nostop = !doit;
             } else if (r == 0) {
                 m[i].fresh = m[i].late = m[i].ids_late = 0;
+                int c = m[i].notice ? m_by_pid(m[i].n_pid) : -1;
+                if (c >= 0 && c != i && m[c].ppid == m[i].pid) {
+                    m[c].chld = PT_CHLD_OWED; /* the kept notice is tried anew */
+                }
             }
             break;
         }
@@ -1281,6 +1463,21 @@ static void test_random(unsigned seed)
             }
             break;
         }
+        case 24:
+        case 25: {
+            /* A notice's post was tried: for the process there, or
+             * another pid. */
+            int32_t whose = good && rnd() % 4 != 0 ? m[i].pid : any32(0, next + 1);
+            pt_notice_tried(T, i, whose);
+            if (good && whose == m[i].pid) {
+                for (unsigned k = 0; k < PROCSTUB_PROCS; k++) {
+                    if (m[k].used && m[k].ppid == whose && m[k].chld == PT_CHLD_TRYING) {
+                        m[k].chld = PT_CHLD_NONE;
+                    }
+                }
+            }
+            break;
+        }
         default: {
             uint64_t u = 7, v = 7, a = rnd(), e = rnd();
             int r = pt_set_arg_locations(T, i, a, e);
@@ -1301,7 +1498,7 @@ static void test_random(unsigned seed)
                                  p->task == m[k].task && (!p->exited && !p->stopped ? 1 : p->status == m[k].status) &&
                                  !p->fresh == !m[k].fresh && !p->nostopchild == !m[k].nostop && !p->execd == !m[k].execd &&
                                  !p->late == !m[k].late && !p->ids_late == !m[k].ids_late &&
-                                 !p->reported == !m[k].reported &&
+                                 !p->reported == !m[k].reported && p->chld == m[k].chld &&
                                  (!p->notice || (p->n_pid == m[k].n_pid && p->n_code == m[k].n_code && p->n_status == m[k].n_status))));
         }
         if (failed > 20) {
@@ -1325,6 +1522,7 @@ int main(int argc, char **argv)
     test_wait();
     test_died();
     test_notice();
+    test_chld();
     test_setpgrp();
     test_reassign();
     test_failed();

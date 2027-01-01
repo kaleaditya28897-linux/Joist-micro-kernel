@@ -801,6 +801,137 @@ static void test_wait(void)
     check(r == -1 && e == EINTR && h_count == 1 && l3.r == 0, "pause: ended by pthread_kill's signal, EINTR");
 }
 
+/* ---- 1b. a kill's sender (Phase 7 step 9's follow-up) ---- */
+
+/* kill's code carries the sender's pid (sysdeps/joist/kill.c,
+ * joist-sigcode.h): si_pid in a handler's siginfo_t and in
+ * sigwaitinfo's, delivered at once, kept while pending, and for any
+ * signal's number (SIGCHLD's too, whose codes from procstub mean a
+ * child). A signal that no kill sent names nobody: raise and
+ * pthread_kill (-1, as on the Hurd). */
+static volatile int s_n, s_code;
+static volatile pid_t s_pid;
+static void h_sender(int s, siginfo_t *si, void *uc)
+{
+    (void)s;
+    (void)uc;
+    s_pid = si->si_pid;
+    s_code = si->si_code;
+    __atomic_add_fetch(&s_n, 1, __ATOMIC_SEQ_CST);
+}
+
+static void s_reset(void)
+{
+    s_n = 0;
+    s_code = -99;
+    s_pid = 0;
+}
+
+/* A preemptor for SI_USER's code alone (the signal thread calls it): the
+ * signal is counted and ignored. */
+static volatile int s_preempted;
+static volatile long s_preempt_code;
+static sighandler_t s_preempt(struct hurd_signal_preemptor *pe, struct hurd_sigstate *ss, int *signo,
+                              struct hurd_signal_detail *detail)
+{
+    (void)pe;
+    (void)ss;
+    (void)signo;
+    s_preempt_code = detail->exc_subcode;
+    __atomic_add_fetch(&s_preempted, 1, __ATOMIC_SEQ_CST);
+    return SIG_IGN;
+}
+
+static void test_sender(void)
+{
+    pid_t me = getpid();
+    sigset_t two, was;
+    sigemptyset(&two);
+    sigaddset(&two, SIGUSR2);
+    s_reset();
+    int r = act(SIGUSR2, h_sender, 0) == 0 && kill(me, SIGUSR2) == 0;
+    int now = r && s_n == 1 && s_code == SI_USER && s_pid == me;
+    check(now, "kill of itself: si_pid is the sender's process ID (its own), si_code SI_USER");
+    if (!now) {
+        note("kill of itself: si_pid, its pid", (long)s_pid, (long)me);
+        note("kill of itself: si_code, handlers run", s_code, s_n);
+    }
+
+    /* Blocked and pending, then let in: the same. */
+    s_reset();
+    (void)sigprocmask(SIG_BLOCK, &two, &was);
+    r = kill(me, SIGUSR2) == 0 && s_n == 0;
+    (void)sigprocmask(SIG_SETMASK, &was, NULL);
+    int kept = r && s_n == 1 && s_code == SI_USER && s_pid == me;
+    /* Pending and taken by sigwaitinfo; and waited for by sigtimedwait,
+     * sent 40 ms later by another thread. */
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    s_reset();
+    (void)sigprocmask(SIG_BLOCK, &two, &was);
+    r = kill(me, SIGUSR2) == 0 && sigwaitinfo(&two, &si) == SIGUSR2;
+    int pend = r && s_n == 0 && si.si_signo == SIGUSR2 && si.si_code == SI_USER && si.si_pid == me;
+    pthread_t th;
+    struct later l = {.ms = 40, .sig = SIGUSR2, .to_process = 1, .r = -1};
+    struct timespec ts = {.tv_sec = 5, .tv_nsec = 0};
+    siginfo_t si2;
+    memset(&si2, 0, sizeof si2);
+    (void)pthread_create(&th, NULL, later_run, &l);
+    r = sigtimedwait(&two, &si2, &ts);
+    (void)pthread_join(th, NULL);
+    int waited = r == SIGUSR2 && l.r == 0 && s_n == 0 && si2.si_code == SI_USER && si2.si_pid == me;
+    (void)sigprocmask(SIG_SETMASK, &was, NULL);
+    check(kept && pend && waited,
+          "the sender kept while the signal is pending, and given by sigwaitinfo (pending) and sigtimedwait (waited for)");
+    if (!(kept && pend && waited)) {
+        note("kept, pending", kept, pend);
+        note("waited for; its si_pid", waited, (long)si2.si_pid);
+    }
+
+    /* SIGCHLD sent by kill is a kill's: its sender, SI_USER (not read as
+     * procstub's code of a child). */
+    s_reset();
+    r = act(SIGCHLD, h_sender, 0) == 0 && kill(me, SIGCHLD) == 0;
+    int chld = r && s_n == 1 && s_code == SI_USER && s_pid == me;
+    (void)signal(SIGCHLD, SIG_DFL);
+    check(chld, "SIGCHLD sent by kill: si_pid the sender, si_code SI_USER");
+    if (!chld) {
+        note("SIGCHLD by kill: si_pid, si_code", (long)s_pid, s_code);
+    }
+
+    /* What matches a signal's code against a range sees SI_USER, as
+     * before the sender was in the code: a preemptor for code 0 alone
+     * takes a kill's signal, and the handler doesn't run. */
+    static struct hurd_signal_preemptor pe;
+    memset(&pe, 0, sizeof pe);
+    sigemptyset(&pe.signals);
+    sigaddset(&pe.signals, SIGUSR2);
+    pe.first = pe.last = 0;
+    pe.preemptor = s_preempt;
+    pe.handler = SIG_IGN;
+    s_reset();
+    s_preempted = 0;
+    s_preempt_code = -99;
+    hurd_preempt_signals(&pe);
+    r = kill(me, SIGUSR2) == 0;
+    hurd_unpreempt_signals(&pe);
+    int pre = r && s_preempted == 1 && s_preempt_code == 0 && s_n == 0;
+    r = kill(me, SIGUSR2) == 0 && s_n == 1 && s_pid == me;
+    check(pre && r, "a preemptor for code 0 (SI_USER) alone takes a kill's signal: the sender is the siginfo's alone");
+    if (!(pre && r)) {
+        note("preempted, the code it saw", s_preempted, s_preempt_code);
+        note("handlers run, after it", s_n, r);
+    }
+
+    /* No kill's: nobody. */
+    s_reset();
+    r = raise(SIGUSR2) == 0 && s_n == 1 && s_pid == -1;
+    s_reset();
+    int r2 = pthread_kill(pthread_self(), SIGUSR2) == 0 && s_n == 1 && s_pid == -1;
+    check(r && r2, "raise and pthread_kill name no sender: si_pid -1");
+    (void)signal(SIGUSR2, SIG_DFL);
+}
+
 /* ---- 4. pthread_kill to a thread that waits ---- */
 
 #define ID_SLOW      47001u /* sleep r[1] ms; EINTR if interrupted */
@@ -3610,6 +3741,7 @@ int signals_mode(const char *mode)
     test_basic();
     test_mask();
     test_wait();
+    test_sender();
     test_altstack();
     test_pthread_kill();
     test_names_lock();

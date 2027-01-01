@@ -4,7 +4,8 @@
 # Phase 7 step 3: the critical-section count (test_crit.c), and the
 # buckets' locks as critical sections (test_gsync.c, crit_host.h); Phase 7
 # step 8: the client-recovery skeleton (test_recover.c) and the RPCs'
-# classification against the document (rpc-class-check.sh).
+# classification against the document (rpc-class-check.sh); Phase 7 step
+# 9's follow-up: a signal's code between processes (test_sigcode.c).
 #
 #   make           the tests, plain build
 #   make check     ... and under ASan, UBSan, MSan and TSan
@@ -31,8 +32,13 @@ SIGNALS  ?= 200000
 VM       := $(SRC_DIR)/joist-vm.c test_vm.c
 VM_SMALL := -DJV_MAX=6u -DJV_USER_PAGES=64ull -DJV_LO=8ull -DJV_HI=48ull
 RECOVER  := $(SRC_DIR)/joist-recover.c test_recover.c
+SIGCODE  := test_sigcode.c
 # The document the RPCs' table is checked against.
 RPC_DOC  ?= ../../docs/rpc-idempotency.md
+
+# mutate.sh's alone: a mutant's test is linked with tools/mutate/memlimit.c,
+# which says when an allocation is refused under the run's memory limit.
+MEMLIMIT ?=
 
 VARIANTS := plain asan ubsan msan tsan
 SAN_plain :=
@@ -48,21 +54,25 @@ all: test
 define variant
 $(BUILD)/$(1)/test-gsync: $(GSYNC) $(SRC_DIR)/joist-gsync.h notif_host.h crit_host.h
 	@mkdir -p $$(@D)
-	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) -include crit_host.h $(SAN_$(1)) $(GSYNC) -o $$@ -lpthread
+	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) -include crit_host.h $(SAN_$(1)) $(GSYNC) $$(MEMLIMIT) -o $$@ -lpthread
 $(BUILD)/$(1)/test-crit: $(CRIT) $(SRC_DIR)/joist-thread.h $(SRC_DIR)/joist-gsync.h
 	@mkdir -p $$(@D)
-	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(SAN_$(1)) $(CRIT) -o $$@ -lpthread
+	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(SAN_$(1)) $(CRIT) $$(MEMLIMIT) -o $$@ -lpthread
 $(BUILD)/$(1)/test-vm: $(VM) $(SRC_DIR)/joist-vm.h $(SRC_DIR)/joist-sys.h
 	@mkdir -p $$(@D)
-	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(VM_SMALL) $(SAN_$(1)) $(VM) -o $$@
+	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(VM_SMALL) $(SAN_$(1)) $(VM) $$(MEMLIMIT) -o $$@
 $(BUILD)/$(1)/test-recover: $(RECOVER) $(SRC_DIR)/joist-recover.h $(SRC_DIR)/rpc-class.def
 	@mkdir -p $$(@D)
-	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(SAN_$(1)) $(RECOVER) -o $$@
-$(1): $(BUILD)/$(1)/test-gsync $(BUILD)/$(1)/test-vm $(BUILD)/$(1)/test-crit $(BUILD)/$(1)/test-recover
+	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(SAN_$(1)) $(RECOVER) $$(MEMLIMIT) -o $$@
+$(BUILD)/$(1)/test-sigcode: $(SIGCODE) $(SRC_DIR)/joist-sigcode.h
+	@mkdir -p $$(@D)
+	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(SAN_$(1)) $(SIGCODE) $$(MEMLIMIT) -o $$@
+$(1): $(BUILD)/$(1)/test-gsync $(BUILD)/$(1)/test-vm $(BUILD)/$(1)/test-crit $(BUILD)/$(1)/test-recover $(BUILD)/$(1)/test-sigcode
 	./$(BUILD)/$(1)/test-gsync $$(SEEDS) $$(THREADS)
 	./$(BUILD)/$(1)/test-vm
 	./$(BUILD)/$(1)/test-crit $$(SIGNALS)
 	./$(BUILD)/$(1)/test-recover
+	./$(BUILD)/$(1)/test-sigcode
 endef
 $(foreach v,$(VARIANTS),$(eval $(call variant,$(v))))
 

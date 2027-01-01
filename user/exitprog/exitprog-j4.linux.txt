@@ -18,7 +18,7 @@ files: mmap: MAP_SHARED and the file see each other, MAP_PRIVATE keeps its write
 files: mmap past the file's end: zeros on its last page, SIGBUS (BUS_ADRERR, si_addr) beyond: ok
 fork: a child changes a file and exits 7; waitpid has its status: ok
 fork: the child shares the parent's offset: ok
-fork: 16 children at once, each waited for with its own status: ok
+fork: 4 children at once, each waited for with its own status: ok
 fork: fork while another thread runs: the child has the one thread that forked: ok
 exec: the new program's arguments are the ones execve was given: ok
 exec: its environment is the one execve was given: ok
@@ -67,7 +67,7 @@ files: mmap: MAP_SHARED and the file see each other, MAP_PRIVATE keeps its write
 files: mmap past the file's end: zeros on its last page, SIGBUS (BUS_ADRERR, si_addr) beyond: ok
 fork: a child changes a file and exits 7; waitpid has its status: ok
 fork: the child shares the parent's offset: ok
-fork: 16 children at once, each waited for with its own status: ok
+fork: 4 children at once, each waited for with its own status: ok
 fork: fork while another thread runs: the child has the one thread that forked: ok
 exec: the new program's arguments are the ones execve was given: ok
 exec: its environment is the one execve was given: ok
@@ -116,7 +116,7 @@ files: mmap: MAP_SHARED and the file see each other, MAP_PRIVATE keeps its write
 files: mmap past the file's end: zeros on its last page, SIGBUS (BUS_ADRERR, si_addr) beyond: ok
 fork: a child changes a file and exits 7; waitpid has its status: ok
 fork: the child shares the parent's offset: ok
-fork: 16 children at once, each waited for with its own status: ok
+fork: 4 children at once, each waited for with its own status: ok
 fork: fork while another thread runs: the child has the one thread that forked: ok
 exec: the new program's arguments are the ones execve was given: ok
 exec: its environment is the one execve was given: ok
@@ -165,7 +165,7 @@ files: mmap: MAP_SHARED and the file see each other, MAP_PRIVATE keeps its write
 files: mmap past the file's end: zeros on its last page, SIGBUS (BUS_ADRERR, si_addr) beyond: ok
 fork: a child changes a file and exits 7; waitpid has its status: ok
 fork: the child shares the parent's offset: ok
-fork: 16 children at once, each waited for with its own status: ok
+fork: 4 children at once, each waited for with its own status: ok
 fork: fork while another thread runs: the child has the one thread that forked: ok
 exec: the new program's arguments are the ones execve was given: ok
 exec: its environment is the one execve was given: ok

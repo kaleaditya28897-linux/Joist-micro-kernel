@@ -19,6 +19,10 @@ BUILD    := build
 SEEDS    ?= 200
 SRC      := ../fstree.c test_fstree.c
 
+# mutate.sh's alone: a mutant's test is linked with tools/mutate/memlimit.c,
+# which says when an allocation is refused under the run's memory limit.
+MEMLIMIT ?=
+
 VARIANTS := plain asan ubsan msan
 SAN_plain :=
 SAN_asan  := -fsanitize=address
@@ -47,7 +51,7 @@ $(BUILD)/tar.ustar:
 define variant
 $(BUILD)/$(1)/test-fstree: $(SRC) ../fstree.h
 	@mkdir -p $$(@D)
-	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(SAN_$(1)) $(SRC) -o $$@
+	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(SAN_$(1)) $(SRC) $$(MEMLIMIT) -o $$@
 $(1): $(BUILD)/$(1)/test-fstree $(BUILD)/tar.ustar
 	./$(BUILD)/$(1)/test-fstree $(BUILD)/tar.ustar $$(SEEDS)
 endef

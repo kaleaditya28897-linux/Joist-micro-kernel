@@ -29,6 +29,18 @@ struct pt_errors {
 #define PT_WNOHANG 1
 #define PT_WUNTRACED 2
 
+/* A child's own SIGCHLD to its parent (step 6's design as the owner
+ * changed it, 2026-12-31): owed from the child's death or stop, when the
+ * parent's notice is set for it, until the notifier takes that notice
+ * (pt_notice); being tried from then until the post has been answered,
+ * refused or timed out (pt_notice_tried). A wait reports nothing of a
+ * child whose SIGCHLD is owed or being tried: it is answered after the
+ * post was tried, so no handler sees, after the wait returned, the
+ * SIGCHLD of a child already waited for. */
+#define PT_CHLD_NONE 0
+#define PT_CHLD_OWED 1
+#define PT_CHLD_TRYING 2
+
 /* SIGCHLD's si_code (glibc's <bits/siginfo-consts.h>). */
 enum { PT_CLD_EXITED = 1, PT_CLD_KILLED, PT_CLD_DUMPED, PT_CLD_TRAPPED, PT_CLD_STOPPED, PT_CLD_CONTINUED };
 
@@ -57,6 +69,8 @@ struct pt_proc {
     int execd;        /* it has called exec (proc_reassign, proc_mark_exec) */
     int late;         /* its notice couldn't be sent: kept until it sets a message port */
     int ids_late;     /* the same, of its msg_proc_newids */
+    /* Phase 7 step 9's follow-up (a wait after the SIGCHLD): */
+    int chld;         /* its own SIGCHLD to its parent: PT_CHLD_NONE, _OWED or _TRYING */
 };
 
 struct pt_table {
@@ -117,7 +131,9 @@ int pt_task2proc(struct pt_table *t, int i, uint64_t task, int *q);
  * known (the first processes', made at start). */
 int pt_pid2task(const struct pt_table *t, int i, int32_t pid, int *q);
 /* proc_setmsgport: I has a message port now (fresh no more; what was kept
- * for it, or failed, is to be sent). */
+ * for it, or failed, is to be sent). The child a kept notice names has
+ * its SIGCHLD owed again: that notice is tried anew, and a wait for the
+ * child comes after it. */
 int pt_set_msgport(struct pt_table *t, int i);
 /* proc_mod_stopchild: DOIT 0, no SIGCHLD to I when a child stops. */
 int pt_mod_stopchild(struct pt_table *t, int i, int doit);
@@ -136,7 +152,12 @@ void pt_died(struct pt_table *t, int i, int *gone, uint32_t *ngone);
  *   0: a child Q (*Q) to report, its pid, status and sigcode in *PID_OUT,
  *      *STATUS, *SIGCODE: a zombie (it leaves the table: *Q is no record
  *      after) or a stop not reported before (WUNTRACED; reported now);
- *   PT_WAIT_LATER: children match, none to report: the caller waits;
+ *      a notice kept for I that names the child goes with the report
+ *      (one that failed and waits for a message port: its SIGCHLD would
+ *      come after the wait);
+ *   PT_WAIT_LATER: children match, none to report: the caller waits (a
+ *      child whose SIGCHLD is owed or being tried is none to report yet:
+ *      the caller's wait is tried again after pt_notice_tried);
  *   eagain: the same with WNOHANG (glibc's wait4 makes it 0);
  *   echild: no child matches; einval: bad options, or no caller.
  * PID: > 0 that child, -1 any, 0 any of I's group, < -1 any of group -PID.*/
@@ -147,8 +168,16 @@ int pt_wait(struct pt_table *t, int i, int32_t pid, int options, int *q, int32_t
  * the notice taken (cleared), the child's pid, si_code and si_status in
  * *PID, *CODE, *STATUS; or -1. Not one with no message port to send it to
  * yet (fresh: a fork's child, or a process in an exec) nor one whose
- * notice failed (late): theirs wait for pt_set_msgport. */
+ * notice failed (late): theirs wait for pt_set_msgport. Every child of
+ * the parent's whose SIGCHLD was owed is being tried from now (signals
+ * don't queue: the one post stands for each of them). */
 int pt_notice(struct pt_table *t, uint32_t from, int32_t *pid, int *code, int *status);
+/* The post of a notice pt_notice gave for record K (then process WHOSE)
+ * was tried: answered, refused, timed out, or there was no port to send
+ * it to. The children of K's whose SIGCHLD was being tried owe none now
+ * (the caller then tries K's held waits again). Nothing if K is no longer
+ * that process. */
+void pt_notice_tried(struct pt_table *t, int k, int32_t whose);
 
 /* proc_setpgrp of I: process PID (0: I; else a child of I's) into group
  * PGID (0: its pid), the Hurd's rules (proc/pgrp.c): esrch if PID is

@@ -45,7 +45,12 @@
  * dropped when the waiter dies; so is a proc_getmsgport of a fork's child
  * that has set no message port yet. SIGCHLD is sent by a thread of its
  * own (the notifier) with a timeout of 100 ms, the parent's task
- * capability its proof: the serving thread never sends it.
+ * capability its proof: the serving thread never sends it. A wait for a
+ * child is answered only after that child's SIGCHLD post was tried (the
+ * owner's change to step 6's design, 2026-12-31; proctab.h's PT_CHLD_*):
+ * the notifier answers the parent's held waits when its post has been
+ * answered, refused or timed out, so a parent that doesn't answer costs
+ * its own wait 100 ms more, and nobody else anything.
  *
  * It trusts no argument. The process a request is for is the one whose
  * port it came to (libports finds the record by the port's badge; a port
@@ -938,10 +943,16 @@ static void *notifier(void *arg)
             from = (uint32_t)k + 1u;
         }
         mach_port_t mp = msgports[k], ref = tasks[k];
-        if (!MACH_PORT_VALID(mp) || !MACH_PORT_VALID(ref)) {
-            continue; /* no message port, or no proof: nobody to tell */
-        }
         int32_t whose = table.p[k].pid;
+        if (!MACH_PORT_VALID(mp) || !MACH_PORT_VALID(ref)) {
+            /* No message port, or no proof: nobody to tell. That was
+             * the try: the parent's waits for those children go on. */
+            if (!ids) {
+                pt_notice_tried(&table, k, whose);
+                waits_check();
+            }
+            continue;
+        }
         mach_port_mod_refs(mach_task_self(), mp, MACH_PORT_RIGHT_SEND, 1);
         mach_port_mod_refs(mach_task_self(), ref, MACH_PORT_RIGHT_SEND, 1);
         pthread_mutex_unlock(&lock);
@@ -959,6 +970,15 @@ static void *notifier(void *arg)
             pt_newids_failed(&table, k, whose);
         } else if (err) {
             pt_notice_failed(&table, k, whose, pid, code, status);
+        }
+        if (!ids) {
+            /* The post was tried (answered, refused or timed out): the
+             * parent's waits for the children it stood for are answered
+             * now, never before it (the owner, 2026-12-31: no handler
+             * sees, after a wait returned, the SIGCHLD of a child
+             * already waited for). */
+            pt_notice_tried(&table, k, whose);
+            waits_check();
         }
     }
     return NULL;

@@ -988,35 +988,60 @@ static void test_caps(void)
     }
 }
 
-static volatile int usr1_n, usr2_n;
-static void on_usr1(int sig)
+/* (SA_SIGINFO since Phase 7 step 9's follow-up: a kill's sender, si_pid,
+ * and its si_code, of the latest signal taken.) */
+static volatile int usr1_n, usr2_n, usr1_code, usr2_code;
+static volatile pid_t usr1_pid, usr2_pid;
+static void on_usr1(int sig, siginfo_t *si, void *ctx)
 {
     (void)sig;
+    (void)ctx;
+    usr1_pid = si->si_pid;
+    usr1_code = si->si_code;
     usr1_n++;
 }
-static void on_usr2(int sig)
+static void on_usr2(int sig, siginfo_t *si, void *ctx)
 {
     (void)sig;
+    (void)ctx;
+    usr2_pid = si->si_pid;
+    usr2_code = si->si_code;
     usr2_n++;
 }
 
 static void test_msgport(void)
 {
     at = "msgport";
-    (void)signal(SIGUSR1, on_usr1);
-    (void)signal(SIGUSR2, on_usr2);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_flags = SA_SIGINFO;
+    (void)sigemptyset(&sa.sa_mask);
+    sa.sa_sigaction = on_usr1;
+    (void)sigaction(SIGUSR1, &sa, NULL);
+    sa.sa_sigaction = on_usr2;
+    (void)sigaction(SIGUSR2, &sa, NULL);
     usr1_n = usr2_n = 0;
+    usr1_pid = usr2_pid = 0;
+    usr1_code = usr2_code = -99;
     shared_reset();
+    pid_t me = getpid();
     pid_t p = fork();
     if (p == 0) {
         ccheck(usr1_n == 0, "no signal yet");
         ccheck(kill(getpid(), SIGUSR1) == 0 && usr1_n == 1, "its own kill: its message port answers");
+        /* Who sent each, as the child's handler saw it: for the parent's
+         * checks (the shared page), so that the lines above keep their
+         * own meaning. */
+        sh->word = (int)usr1_pid;
+        sh->gpid[0] = usr1_code;
         sh->ready = 1;
         uint64_t end = now_ns() + 5000000000ull;
         while (usr1_n < 2 && now_ns() < end) {
             ms(2);
         }
         ccheck(usr1_n == 2, "the parent's kill (SIGUSR1) taken");
+        sh->word2 = (int)usr1_pid;
+        sh->gpid[1] = usr1_code;
         ccheck(kill(getppid(), SIGUSR2) == 0, "kill of its parent");
         child_exit(0);
     }
@@ -1030,6 +1055,17 @@ static void test_msgport(void)
         ms(2);
     }
     check(usr2_n == 1, "kill of the parent by its child (SIGUSR2)");
+    /* The sender's pid (Phase 7 step 9's follow-up: kill's code carries
+     * it, sysdeps/joist/joist-sigcode.h). */
+    int sent = p > 0 && sh->word == (int)p && sh->gpid[0] == SI_USER && sh->word2 == (int)me && sh->gpid[1] == SI_USER &&
+               usr2_pid == p && usr2_code == SI_USER;
+    check(sent, "a kill's sender: si_pid is the child's own for its own kill, its parent's for the parent's, the child's "
+                "in the parent's handler; si_code SI_USER each");
+    if (!sent) {
+        note("si_pid in the child: of its own kill, of its parent's", (long)sh->word, (long)sh->word2);
+        note("si_pid in the parent of the child's kill; the child", (long)usr2_pid, (long)p);
+        note("the parent; si_code in the parent", (long)me, (long)usr2_code);
+    }
 }
 
 /* ---- 5. SIGCHLD ---- */
@@ -1177,6 +1213,72 @@ static void test_sigchld(void)
           "a parent that ignores SIGCHLD: unharmed; waitpid gives the status or ECHILD");
     note("SIG_IGN: waitpid gave (pid, errno)", (long)(w == p ? 1 : w), (long)(w == p ? 0 : errno));
     (void)signal(SIGCHLD, SIG_DFL);
+}
+
+
+/* ---- 5b. no SIGCHLD of a child already waited for (Phase 7 step 9's
+ * follow-up; step 6's design as the owner changed it, 2026-12-31) ----
+ *
+ * procstub answers a wait for a child only after that child's SIGCHLD
+ * post was tried, so the handler runs before waitpid returns the child,
+ * never after. Before that change the notifier posted after the wait was
+ * answered, and on 2 and 4 CPUs the handler often saw the child that
+ * waitpid had just returned (step 9's exit program, "SIGCHLD when a child
+ * exits"). LATE_ROUNDS children one after another, each waited for; the
+ * handler counts a SIGCHLD whose child was waited for already. */
+enum { LATE_ROUNDS = 300 };
+static volatile pid_t late_first, late_reaped; /* this test's children: the first; the last waited for */
+static volatile int late_seen, late_n;
+static volatile pid_t late_pid;
+static void on_late(int sig, siginfo_t *si, void *ctx)
+{
+    (void)sig;
+    (void)ctx;
+    late_seen++;
+    /* (Pids go up and are never used again, and the children come one
+     * after another: every child of this test up to the last one waited
+     * for has been waited for.) */
+    if (si->si_pid >= late_first && si->si_pid <= late_reaped) {
+        late_pid = si->si_pid;
+        late_n++;
+    }
+}
+
+static void test_sigchld_wait(void)
+{
+    at = "sigchld after wait";
+    struct sigaction sa, old;
+    ms(200); /* (the other tests' children's notices first) */
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_late;
+    sa.sa_flags = SA_SIGINFO;
+    (void)sigemptyset(&sa.sa_mask);
+    late_first = late_reaped = 0;
+    late_seen = late_n = 0;
+    late_pid = 0;
+    (void)sigaction(SIGCHLD, &sa, &old);
+    int ok = 1, rounds = 0;
+    for (int i = 0; i < LATE_ROUNDS && ok; i++) {
+        pid_t p = fork();
+        if (p == 0) {
+            _exit(i & 0x3f);
+        }
+        if (i == 0) {
+            late_first = p; /* (0 until now: no signal counted before it) */
+        }
+        int st = -1;
+        pid_t w = p > 0 ? reap(p, &st, 0) : -1;
+        late_reaped = p; /* waitpid has returned it: its SIGCHLD may not come from here on */
+        ok = p > 0 && w == p && WIFEXITED(st) && WEXITSTATUS(st) == (i & 0x3f);
+        rounds += ok;
+    }
+    ms(200); /* (a late one of the last children) */
+    (void)sigaction(SIGCHLD, &old, NULL);
+    check(ok && rounds == LATE_ROUNDS && late_n == 0,
+          "300 children one after another, each waited for: no SIGCHLD of a child already waited for (procstub answers a wait "
+          "after the child's SIGCHLD)");
+    note("SIGCHLD of a child already waited for: how many, the last one's pid", (long)late_n, (long)late_pid);
+    note("SIGCHLD taken in all, of children", (long)late_seen, (long)rounds);
 }
 
 static void test_deaf(void)
@@ -1654,6 +1756,7 @@ int fork_mode(const char *mode)
     test_caps();
     test_msgport();
     test_sigchld();
+    test_sigchld_wait();
     test_deaf();
     test_kill();
     test_portcell();

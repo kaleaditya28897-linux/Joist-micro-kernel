@@ -282,7 +282,8 @@ run() { # N EXPECTED_STATUS "grep pattern"...   (N numeric: a kernel selftest
     # the lines of the serial log between the root's "started" and "the
     # program ended" that begin with one of its topics, must be Linux's
     # (xscript), line for line. exitprog-j4: "exitprog -j 4", four copies
-    # at once (EXITPROG_JOBS).
+    # at once (EXITPROG_JOBS), each with 4 children at once: 16 in all, as
+    # the plain run has (mm's 48 tasks hold them).
     exitprog|exitprog-j4) kextra="-DRUN_POOL_FRAMES=2u -DRUN_POOL_PAGES=40960u"; root=glibcroot; mem=512M
         mods="$gmods stubfs fsarchive execstub procstub"
         uextra="-DGT_FS -DGT_PROC -DGT_EXITPROG -DGT_TREE_TASKS=36u -DLD_LOG=8192u -DGT_WAIT_NS=1200000000000ull -DGT_POOL_PAGES=32768u -DGT_MM_TABLES=160u"
@@ -808,6 +809,11 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
         "signals: kill of itself (the message port from procstub): SA_SIGINFO's handler ran before kill returned, si_signo, si_code SI_USER ok" \
         "signals: the signal itself is blocked inside its handler, another isn't ok" \
         "signals: and not after it ok" \
+        "signals: kill of itself: si_pid is the sender's process ID (its own), si_code SI_USER ok" \
+        "signals: the sender kept while the signal is pending, and given by sigwaitinfo (pending) and sigtimedwait (waited for) ok" \
+        "signals: SIGCHLD sent by kill: si_pid the sender, si_code SI_USER ok" \
+        "signals: a preemptor for code 0 (SI_USER) alone takes a kill's signal: the sender is the siginfo's alone ok" \
+        "signals: raise and pthread_kill name no sender: si_pid -1 ok" \
         "signals: kill of its process group (proc_getpgrppids) reaches it ok" \
         "signals: kill with signal 0: 0; of a pid nobody has: ESRCH ok" \
         "signals: kill with a signal number out of range: EINVAL ok" \
@@ -1015,8 +1021,10 @@ done
 # children take every lock, make threads and fork again; a thread stopped
 # holding a descriptor's cell; pthread_atfork's
 # order; the child's capability space read slot by slot; a descriptor's
-# shared offset; kill of a child, of the parent and of a group, SIGCHLD's
-# siginfo (a handler's and sigtimedwait's), a parent that ignores it, a deaf parent; proc_pid2task's
+# shared offset; kill of a child, of the parent and of a group, each with
+# its sender's pid (step 9's follow-up); SIGCHLD's
+# siginfo (a handler's and sigtimedwait's), none of a child already waited
+# for (step 9's follow-up), a parent that ignores it, a deaf parent; proc_pid2task's
 # proof; fork with mm out of tasks and a parent killed mid-fork, nothing
 # left behind (glibcroot's last check: mm has forgotten every task and has
 # every page). 1, 2 and 4 CPUs, emulated and under KVM. Skipped where
@@ -1041,7 +1049,9 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
         "fork: a fork while another thread holds a descriptor's cell (in a Hurd critical section): the child writes on it, the parent's thread goes on ok" \
         "fork: pthread_atfork: prepare in reverse order, parent and child in order ok" \
         "fork: the child's capability space, every slot read: nothing of the parent's threads, task, regions or receive rights ok" \
+        "fork: a kill's sender: si_pid is the child's own for its own kill, its parent's for the parent's, the child's in the parent's handler; si_code SI_USER each ok" \
         "fork: SIGCHLD with SA_SIGINFO: si_pid, si_status 5, si_code CLD_EXITED ok" \
+        "fork: 300 children one after another, each waited for: no SIGCHLD of a child already waited for (procstub answers a wait after the child's SIGCHLD) ok" \
         "fork: sigtimedwait for SIGCHLD (blocked), pending and waited for: si_pid, si_status, si_code CLD_EXITED ok" \
         "fork: kill of a group (kill (-pgrp)): the child and its two children ended by SIGTERM (theirs reaped by procstub) ok" \
         "fork: a child whose six threads take and leave the proc port's cell all the while is ended by SIGTERM, 20 times (no thread is stopped with a cell's lock held) ok" \

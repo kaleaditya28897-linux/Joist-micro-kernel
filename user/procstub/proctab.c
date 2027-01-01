@@ -269,9 +269,11 @@ int pt_dostop(struct pt_table *t, int i, int have_thread)
     return 0;
 }
 
-/* A SIGCHLD for the parent PAR about its child PID: one pending at most
- * (signals don't queue), the latest child's. A zombie is told nothing. */
-static void notify(struct pt_table *t, int par, int32_t pid, int code, int status)
+/* A SIGCHLD for the parent PAR about its child C: one pending at most
+ * (signals don't queue), the latest child's. A zombie is told nothing.
+ * The child's own SIGCHLD is owed from now (a wait reports nothing of it
+ * until the post was tried). */
+static void notify(struct pt_table *t, int par, int c, int code, int status)
 {
     struct pt_proc *p = &t->p[par];
     if (p->zombie) {
@@ -279,9 +281,10 @@ static void notify(struct pt_table *t, int par, int32_t pid, int code, int statu
     }
     p->notice = 1;
     p->late = 0; /* a new one: tried again */
-    p->n_pid = pid;
+    p->n_pid = t->p[c].pid;
     p->n_code = code;
     p->n_status = status;
+    t->p[c].chld = PT_CHLD_OWED;
 }
 
 int pt_mark_stop(struct pt_table *t, int i, int signo, int sigcode)
@@ -303,7 +306,7 @@ int pt_mark_stop(struct pt_table *t, int i, int signo, int sigcode)
      * (proc_mod_stopchild: SA_NOCLDSTOP). */
     int par = pt_by_pid(t, t->p[i].ppid);
     if (par >= 0 && !t->p[par].nostopchild) {
-        notify(t, par, t->p[i].pid, PT_CLD_STOPPED, signo);
+        notify(t, par, i, PT_CLD_STOPPED, signo);
     }
     return 0;
 }
@@ -423,6 +426,14 @@ int pt_set_msgport(struct pt_table *t, int i)
     t->p[i].fresh = 0;
     t->p[i].late = 0;
     t->p[i].ids_late = 0;
+    if (t->p[i].notice) {
+        /* A notice kept for this port is tried now: its child's SIGCHLD
+         * is owed again, so a wait for that child comes after it. */
+        int c = pt_by_pid(t, t->p[i].n_pid);
+        if (c >= 0 && c != i && t->p[c].ppid == t->p[i].pid) {
+            t->p[c].chld = PT_CHLD_OWED;
+        }
+    }
     return 0;
 }
 
@@ -469,9 +480,9 @@ void pt_died(struct pt_table *t, int i, int *gone, uint32_t *ngone)
         p->zombie = 1;
         int st = p->status;
         if ((st & 0x7f) == 0) {
-            notify(t, par, p->pid, PT_CLD_EXITED, (st >> 8) & 0xff);
+            notify(t, par, i, PT_CLD_EXITED, (st >> 8) & 0xff);
         } else {
-            notify(t, par, p->pid, (st & 0x80) ? PT_CLD_DUMPED : PT_CLD_KILLED, st & 0x7f);
+            notify(t, par, i, (st & 0x80) ? PT_CLD_DUMPED : PT_CLD_KILLED, st & 0x7f);
         }
     }
     /* Its children (and theirs, if one of them leaves) go to pid 1: a
@@ -493,6 +504,7 @@ void pt_died(struct pt_table *t, int i, int *gone, uint32_t *ngone)
                 leave(t, (int)k, gone, ngone);
             } else {
                 c->ppid = 1;
+                c->chld = PT_CHLD_NONE; /* nobody is told of it now */
             }
             changed = 1;
         }
@@ -505,7 +517,7 @@ int pt_wait(struct pt_table *t, int i, int32_t pid, int options, int *q, int32_t
     if (!valid(t, i) || (options & ~(PT_WNOHANG | PT_WUNTRACED)) != 0) {
         return t->e.einval;
     }
-    const struct pt_proc *me = &t->p[i];
+    struct pt_proc *me = &t->p[i];
     int any = 0;
     for (uint32_t k = 0; k < PROCSTUB_PROCS; k++) {
         struct pt_proc *c = &t->p[k];
@@ -517,6 +529,17 @@ int pt_wait(struct pt_table *t, int i, int32_t pid, int options, int *q, int32_t
             continue;
         }
         any = 1;
+        if (c->chld != PT_CHLD_NONE) {
+            continue; /* its SIGCHLD first: nothing of it to report yet */
+        }
+        if ((c->zombie || (c->stopped && !c->reported && (options & PT_WUNTRACED))) && me->notice &&
+            me->n_pid == c->pid) {
+            /* A notice kept for the caller's next message port names this
+             * child (its post failed): reported by this wait, its SIGCHLD
+             * is not sent after it. */
+            me->notice = 0;
+            me->late = 0;
+        }
         if (c->zombie) {
             *q = (int)k;
             *pid_out = c->pid;
@@ -553,10 +576,27 @@ int pt_notice(struct pt_table *t, uint32_t from, int32_t *pid, int *code, int *s
             *pid = p->n_pid;
             *code = p->n_code;
             *status = p->n_status;
+            for (uint32_t c = 0; c < PROCSTUB_PROCS; c++) {
+                if (t->p[c].used && t->p[c].ppid == p->pid && t->p[c].chld == PT_CHLD_OWED) {
+                    t->p[c].chld = PT_CHLD_TRYING;
+                }
+            }
             return (int)k;
         }
     }
     return -1;
+}
+
+void pt_notice_tried(struct pt_table *t, int k, int32_t whose)
+{
+    if (!valid(t, k) || t->p[k].pid != whose) {
+        return;
+    }
+    for (uint32_t c = 0; c < PROCSTUB_PROCS; c++) {
+        if (t->p[c].used && t->p[c].ppid == whose && t->p[c].chld == PT_CHLD_TRYING) {
+            t->p[c].chld = PT_CHLD_NONE;
+        }
+    }
 }
 
 int pt_setpgrp(struct pt_table *t, int i, int32_t pid, int32_t pgid)
@@ -747,6 +787,22 @@ int pt_check(const struct pt_table *t)
         if (p->notice && (p->n_code < PT_CLD_EXITED || p->n_code > PT_CLD_STOPPED || p->n_code == PT_CLD_TRAPPED ||
                           p->n_pid < PT_FIRST_PID || p->n_pid >= t->next_pid)) {
             return 0;
+        }
+        /* A child's own SIGCHLD is owed or being tried only to a parent
+         * in the table; owed, the parent's notice is there to be taken
+         * (not one that failed), unless the parent has no message port
+         * yet. */
+        if (p->chld != PT_CHLD_NONE && p->chld != PT_CHLD_OWED && p->chld != PT_CHLD_TRYING) {
+            return 0;
+        }
+        if (p->chld != PT_CHLD_NONE && p->ppid == 1) {
+            return 0;
+        }
+        if (p->chld == PT_CHLD_OWED) {
+            int par = pt_by_pid(t, p->ppid);
+            if (par < 0 || !t->p[par].notice || t->p[par].late) {
+                return 0;
+            }
         }
         /* A live process's task is no other live one's. */
         for (uint32_t k = i + 1; p->task != 0 && !p->zombie && k < PROCSTUB_PROCS; k++) {

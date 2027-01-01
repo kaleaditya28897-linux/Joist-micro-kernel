@@ -455,6 +455,42 @@
 #                           child whose six threads ..." on 1 CPU; on
 #                           more, under KVM, not caught)
 #
+# Phase 7 step 9's follow-up (a kill's sender in its signal's code; a wait
+# answered after the child's SIGCHLD): the first four must fail the
+# `signals` selftest, the last two the `fork` selftest:
+#
+#   kill-sender-not-sent    sysdeps/joist/kill.c: kill sends SI_USER and
+#                           no pid, as until 2026-12-31 (si_pid is -1)
+#   siginfo-sender-not-read  sysdeps/joist/joist-sigframe.h: a kill's code
+#                           is not read for a siginfo_t (a handler's
+#                           si_code is the raw code, si_pid -1)
+#   sigwait-sender-not-read  sysdeps/joist/sigtimedwait.c: sigwaitinfo's
+#                           and sigtimedwait's siginfo_t without the
+#                           sender (a handler's has it)
+#   sig-sender-in-preemptors-code  sysdeps/joist/hurdsig.c: the code a
+#                           preemptor's range is held against is the one
+#                           with the sender in it (a preemptor for SI_USER
+#                           misses a kill's signal)
+#   procstub-wait-before-sigchld  user/procstub/proctab.c: a wait reports
+#                           a child before its SIGCHLD was tried, and the
+#                           notice that names the child stays, as until
+#                           2026-12-31 (without the second part the
+#                           notice goes with the report and no SIGCHLD is
+#                           sent at all: the selftest's line passes, as
+#                           first written, 0 of 9 boots; the fork
+#                           selftest's "300 children
+#                           ...": with main's procstub 300, 300 and 267
+#                           of the 300 SIGCHLDs came after their child's
+#                           wait, on 1, 2 and 4 CPUs under KVM; the host
+#                           test catches the first part alone:
+#                           user/procstub/test/mutations.txt's
+#                           chld-wait-before-sigchld)
+#   procstub-tried-waits-not-answered  user/procstub/procstub.c: the
+#                           notifier doesn't answer the parent's waits
+#                           after its post (a wait held for a child that
+#                           dies is answered only when something else
+#                           happens: the fork selftest stands still)
+#
 # and a build that is no mutant, made only when named, for the measurement
 # of what an open costs without its io_stat (with it the `recover`
 # selftest fails as with recover-open-no-stat: the file's record has no
@@ -472,7 +508,7 @@
 #         exitprog.elf): the
 #         selftest's GLIBCTEST and STUBFS. OUT/NAME-wg is the copy of
 #         GLIBCWORK of each of glibc's mutants.
-#   $5... (optional) the mutants to build; without, all eighty-seven (the
+#   $5... (optional) the mutants to build; without, all ninety-three (the
 #         three of getcwd's leaks too with GETCWD_LEAK_MUTANTS=1).
 # The working tree is never touched. Then, where QEMU is, from kernel/, for
 # each NAME (a build directory of its own, or make keeps the last ELFs):
@@ -947,9 +983,13 @@ MUTANT_STOPS=
 ! wanted regs-touch-once || glibc_mutant regs-touch-once joist-sys.h \
     '#define JOIST_TOUCH_TRIES	4' '#define JOIST_TOUCH_TRIES	1' || r=1
 ! wanted sigwait-chld-undecoded || glibc_mutant sigwait-chld-undecoded sigtimedwait.c \
-    '      joist_chld_info (w->signo, detail->code, info);
-' '' sigtimedwait.c '		joist_chld_info (signo, code, info);
-' '' || r=1
+    '      joist_sig_info (w->signo, detail->code, info);
+' '      if (joist_sigcode_kill_pid (detail->code) != 0)
+	joist_sig_info (w->signo, detail->code, info);
+' sigtimedwait.c '		joist_sig_info (signo, code, info);
+' '		if (joist_sigcode_kill_pid (code) != 0)
+		  joist_sig_info (signo, code, info);
+' || r=1
 ! wanted procstub-setpgrp-silent || procstub_mutant procstub-setpgrp-silent proctab.c \
     '    p->newids = 1; /* (told even if its group is the same, as the Hurd'"'"'s) */
     p->ids_late = 0;
@@ -1124,6 +1164,51 @@ PAUSE_ON='#define JOIST_SIG_TEST_PAUSE 1'
     '	  && !ports_lock_held ())
 ' '	  )
 ' || r=1
+# Phase 7 step 9's follow-up.
+! wanted kill-sender-not-sent || glibc_mutant kill-sender-not-sent kill.c \
+    '    return __msg_sig_post (msgport, sig, joist_sigcode_kill (_hurd_pid),
+			   refport);' '    return __msg_sig_post (msgport, sig, SI_USER, refport);' || r=1
+! wanted siginfo-sender-not-read || glibc_mutant siginfo-sender-not-read joist-sigframe.h \
+    '  if (sender != 0)
+    {
+      si->si_code = SI_USER;
+      si->si_pid = sender;
+    }
+  else if (signo == SIGCHLD' '  if (signo == SIGCHLD' || r=1
+! wanted sigwait-sender-not-read || glibc_mutant sigwait-sender-not-read sigtimedwait.c \
+    '      joist_sig_info (w->signo, detail->code, info);
+' '      if (joist_sigcode_kill_pid (detail->code) == 0)
+	joist_sig_info (w->signo, detail->code, info);
+      else
+	info->si_code = SI_USER;
+' sigtimedwait.c '		joist_sig_info (signo, code, info);
+' '		if (joist_sigcode_kill_pid (code) == 0)
+		  joist_sig_info (signo, code, info);
+' || r=1
+! wanted sig-sender-in-preemptors-code || glibc_mutant sig-sender-in-preemptors-code hurdsig.c \
+    '  d.exc_subcode = joist_sigcode_plain (d.code);
+  d.exc = 0;
+
+  /* Post the signal to a global receiver thread' '  d.exc_subcode = d.code;
+  d.exc = 0;
+
+  /* Post the signal to a global receiver thread' || r=1
+! wanted procstub-wait-before-sigchld || procstub_mutant procstub-wait-before-sigchld proctab.c \
+    '        if (c->chld != PT_CHLD_NONE) {
+            continue; /* its SIGCHLD first: nothing of it to report yet */
+        }
+' '' '            me->notice = 0;
+            me->late = 0;
+' '' || r=1
+! wanted procstub-tried-waits-not-answered || procstub_mutant procstub-tried-waits-not-answered procstub.c \
+    '            pt_notice_tried(&table, k, whose);
+            waits_check();
+        }
+    }
+    return NULL;' '            pt_notice_tried(&table, k, whose);
+        }
+    }
+    return NULL;' || r=1
 # (No mutant: only when named.)
 named() { [ "$ONLY" != "  " ] && wanted "$1"; }
 ! named recover-no-stat-at-open || glibc_mutant recover-no-stat-at-open joist-recover.h \

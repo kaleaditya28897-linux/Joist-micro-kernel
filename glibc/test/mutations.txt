@@ -980,3 +980,91 @@ JOIST_RPC (io_stat, 21013, IDEMPOTENT, NONE)
   return a->have && b->have && a->fsid == b->fsid && a->ino == b->ino
 -- replace
   return a->fsid == b->fsid && a->ino == b->ino
+
+# Phase 7 step 9's follow-up: a signal's code between processes
+# (joist-sigcode.h; test_sigcode.c): kill's code with its sender's pid.
+
+== sigcode-kill-sends-no-pid sysdeps/joist/joist-sigcode.h
+-- find
+	  ? JOIST_SIGCODE_KILL | (uint32_t) sender : 0);
+-- replace
+	  ? 0 : 0);
+
+== sigcode-kill-sends-any-pid sysdeps/joist/joist-sigcode.h
+-- find
+  return (sender > 0 && sender <= JOIST_SIGCODE_PID_MAX
+-- replace
+  return (sender <= JOIST_SIGCODE_PID_MAX
+
+== sigcode-kill-sends-pid-past-its-bits sysdeps/joist/joist-sigcode.h
+-- find
+  return (sender > 0 && sender <= JOIST_SIGCODE_PID_MAX
+-- replace
+  return (sender > 0
+
+== sigcode-kill-bit-30-not-read sysdeps/joist/joist-sigcode.h
+-- find
+  if ((c & JOIST_SIGCODE_KILL_MASK) != JOIST_SIGCODE_KILL)
+    return 0;
+-- replace
+  if ((c & JOIST_SIGCODE_KILL) == 0)
+    return 0;
+
+== sigcode-kill-not-an-int sysdeps/joist/joist-sigcode.h
+-- find
+  if (code != (long int) (int32_t) c)
+    return 0;			/* not an int's value: nobody sent it */
+-- replace
+
+== sigcode-kill-pid-short sysdeps/joist/joist-sigcode.h
+-- find
+  return (int32_t) (c & JOIST_SIGCODE_PID_MAX);	/* (0: no pid, none) */
+-- replace
+  return (int32_t) (c & 0x7ffff);	/* (0: no pid, none) */
+
+== sigcode-plain-keeps-the-pid sysdeps/joist/joist-sigcode.h
+-- find
+  return joist_sigcode_kill_pid (code) != 0 ? 0 : code;
+-- replace
+  return code;
+
+== sigcode-plain-every-negative sysdeps/joist/joist-sigcode.h
+-- find
+  return joist_sigcode_kill_pid (code) != 0 ? 0 : code;
+-- replace
+  return code < 0 ? 0 : code;
+
+== sigcode-chld-negative-taken sysdeps/joist/joist-sigcode.h
+-- find
+  if (code <= 0 || code != (long int) (int32_t) c
+-- replace
+  if (code != (long int) (int32_t) c
+
+== sigcode-chld-not-an-int sysdeps/joist/joist-sigcode.h
+-- find
+  if (code <= 0 || code != (long int) (int32_t) c
+-- replace
+  if (code <= 0
+
+== sigcode-chld-code-zero-taken sysdeps/joist/joist-sigcode.h
+-- find
+      || (c & 0xf) < JOIST_SIGCODE_CLD_FIRST
+-- replace
+
+== sigcode-chld-code-past-the-last sysdeps/joist/joist-sigcode.h
+-- find
+      || (c & 0xf) > JOIST_SIGCODE_CLD_LAST)
+-- replace
+      || (c & 0xf) > JOIST_SIGCODE_CLD_LAST + 1)
+
+== sigcode-chld-no-pid-is-zero sysdeps/joist/joist-sigcode.h
+-- find
+  *pid = (c >> 12) != 0 ? (int32_t) (c >> 12) : -1;
+-- replace
+  *pid = (int32_t) (c >> 12);
+
+== sigcode-chld-status-short sysdeps/joist/joist-sigcode.h
+-- find
+  *status = (int) ((c >> 4) & 0xff);
+-- replace
+  *status = (int) ((c >> 4) & 0x7f);

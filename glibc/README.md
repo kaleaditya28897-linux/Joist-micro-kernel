@@ -98,11 +98,27 @@ Mach's `.defs` (`mach_port_allocate.c`, `RPC_mach_port_mod_refs.c`, ...).
   `io_write`'s replies carry the file pointer. The module starts from a
   constructor, not from glibc's start-up hooks: those run before a static
   program's IFUNCs are resolved.
+- Phase 7 step 9's follow-up, the sender of a signal from `kill`
+  (`docs/phase7-plan.md`, step 9's entry, the owner's answer 1):
+  `sysdeps/joist/joist-sigcode.h` says what a signal's code means between
+  processes (`msg_sig_post`'s `sigcode`). `kill.c` sends `SI_USER` with
+  the sender's pid in it (bit 31 set, bit 30 clear, the pid in bits 0-29);
+  a handler's `siginfo_t` (`trampoline.c`) and `sigwaitinfo`'s and
+  `sigtimedwait`'s (`sigtimedwait.c`) get `si_code` `SI_USER` and `si_pid`
+  from it, as they get `SIGCHLD`'s pid and status from `procstub`'s code
+  since step 6; a preemptor's range, `proc_mark_stop` and the crash server
+  see `SI_USER` (`hurdsig.c`). Every other signal has `si_pid` -1, as on
+  the Hurd. The pid is the sender's word (it can write any): accepted
+  until Phase 8's `proc` posts `kill`'s signals itself. The codes are
+  plain C, tested on the host (`test/test_sigcode.c`).
 - `test/`: host tests (`make check`: the futex queues with real threads on
   an exact emulation of Joist's notifications, aborts included, the
   buckets' locks counted as critical sections; the critical-section count
   with a POSIX signal handler playing the signal thread (`test_crit.c`);
-  the reservations against their model; and the recovery records
-  (`test_recover.c`), under ASan, UBSan, MSan and TSan; the RPCs' table
-  against the document), mutations (`make mutate`) and CBMC proofs
+  the reservations against their model; the recovery records
+  (`test_recover.c`); and a signal's codes (`test_sigcode.c`), under ASan,
+  UBSan, MSan and TSan; the RPCs' table
+  against the document), mutations (`make mutate`: each mutant's tests
+  under a limit of their address space, 2 GiB, a mutant stopped by it
+  listed as "over the memory limit", not as caught) and CBMC proofs
   (`make cbmc`).

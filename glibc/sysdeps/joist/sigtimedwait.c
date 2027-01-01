@@ -78,8 +78,9 @@ preempt_fun (struct hurd_signal_preemptor *pe,
       info->si_status = 0;
       info->si_band = 0;
       info->si_value.sival_int = 0;
-      /* Joist: SIGCHLD's pid, status and code (joist-sigframe.h).  */
-      joist_chld_info (w->signo, detail->code, info);
+      /* Joist: SIGCHLD's pid, status and code, and a kill's sender
+	 (joist-sigframe.h).  */
+      joist_sig_info (w->signo, detail->code, info);
     }
 
   /* Make sure this is all kosher */
@@ -161,7 +162,7 @@ __sigtimedwait (const sigset_t *set, siginfo_t *info,
 	       code kept for the siginfo below: the Hurd's gives the
 	       signal's number alone, Joist SIGCHLD's pid, status and code
 	       too (glibc's posix/tst-wait4 and tst-waitid take a stopped
-	       child's SIGCHLD with sigwaitinfo).  */
+	       child's SIGCHLD with sigwaitinfo), and a kill's sender.  */
 	    long int code;
 	    if (__sigismember (&ss->pending, signo))
 	      {
@@ -179,7 +180,7 @@ __sigtimedwait (const sigset_t *set, siginfo_t *info,
 		info->si_signo = signo;
 		info->si_pid = -1;
 		info->si_uid = -1;
-		joist_chld_info (signo, code, info);
+		joist_sig_info (signo, code, info);
 	      }
 	    goto all_done;
 	  }

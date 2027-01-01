@@ -9,7 +9,9 @@
    task's, 0035) and no control of it.  So SIGKILL to another process
    can't destroy its task as the Hurd's does (task_terminate): it is
    posted to its message port like any signal, and its signal thread ends
-   it.  Changes marked "Joist:".
+   it.  The signal's code is SI_USER with the sender's pid in it
+   (joist-sigcode.h; Phase 7 step 9's follow-up), so the receiver's
+   siginfo_t has si_pid.  Changes marked "Joist:".
 
    Copyright (C) 1991-2026 Free Software Foundation, Inc.
    This file is part of the GNU C Library.
@@ -37,6 +39,7 @@
 #include <hurd/port.h>
 #include <hurd/signal.h>
 #include <hurd/msg.h>
+#include "joist-sigcode.h"
 
 /* Send SIG to the process whose message port is MSGPORT, or translate it
    to a task operation if it has none (TASKERR the error fetching its task,
@@ -47,8 +50,13 @@ kill_port (int sig, error_t taskerr, mach_port_t msgport,
 	   mach_port_t refport)
 {
   if (msgport != MACH_PORT_NULL)
-    /* Send a signal message to his message port.  */
-    return __msg_sig_post (msgport, sig, SI_USER, refport);
+    /* Send a signal message to his message port.  Joist: SI_USER (0)
+       with our pid, for the receiver's si_pid: the code a kill's signal
+       has (joist-sigcode.h).  It is our word alone: the receiver checks
+       REFPORT, not who we are (the owner, 2026-12-31: accepted until
+       Phase 8's proc posts kill's signals itself).  */
+    return __msg_sig_post (msgport, sig, joist_sigcode_kill (_hurd_pid),
+			   refport);
 
   /* The process has no message port.  Perhaps try direct
      frobnication of the task.  */

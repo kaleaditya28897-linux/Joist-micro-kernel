@@ -1608,6 +1608,8 @@ anything else):
   once are one `SIGCHLD`, as POSIX allows), the parent's task capability
   as proof. A parent that doesn't answer costs the notifier its 100 ms,
   never the server; its `wait` works all the same. (An amendment to 0034.)
+  *Amended 2026-12-31: a wait for a child is answered only after that
+  child's `SIGCHLD` post was tried; see "Step 9's follow-up" in Progress.*
 
 **6. `kill` of another process** (step 5's `kill.c`): `proc_getmsgport`
 and `proc_pid2task` as on the Hurd; the target's `msg_sig_post` compares
@@ -2759,3 +2761,23 @@ found and proposed by this step (recommended), or left to the exit run?
   `mmap`; `pager_memcpy`'s preemptor and libports' 1 in 21 to step 11;
   (6) the core dump's path checked in step 11. Items 1-3 and the stubs'
   mutations under a memory limit go to a follow-up hand-off.
+
+### Step 9's follow-up: `si_pid`, `-j 4`'s children, the wait after `SIGCHLD`, mutations under a memory limit (2026-12-31)
+
+- **`si_pid` of a signal from `kill`:** the sender's pid is in `msg_sig_post`'s code (bit 31 set, bit 30 clear, pid in bits 0-29; `glibc/sysdeps/joist/joist-sigcode.h` is the whole encoding); a handler's `siginfo_t` and `sigtimedwait`'s read it; preemptors, `proc_mark_stop` and the crash server see `SI_USER` as before. A sender can name any pid (accepted until Phase 8's `proc` sends `kill`'s signals).
+- **`-j 4`:** each copy forks 16 divided by the copies ("4 children at once"); mm's 48 tasks stay. The `-j 4` Linux transcript changed in that line only.
+- **`procstub` answers a wait for a child only after that child's `SIGCHLD` post was tried** (step 6's design amended: `PT_CHLD_OWED`, `PT_CHLD_TRYING`, `pt_notice_tried`). With `main`'s `procstub` 300, 300 and 267 of 300 `SIGCHLD`s came after their child's wait on 1, 2 and 4 CPUs; now none. `forkbench`'s medians are unchanged.
+- **The host mutation sets run under `ulimit -v`** (2 GiB; `tools/mutate/memlimit.c`); "over the memory limit" is counted apart from "caught". One mutant grew, `stubfs`'s `pool-no-limit`, through the test's own unbounded loop (bounded now); step 9's run had counted it as caught when the OOM killer ended it.
+- **Runs:** `exitprog` 180 of 180 boots, `-j 4` 60 of 60; `exec`, `recover`, `fork`, `signals` 30 of 30; glibc's sets 185, 240, 125, 166 and malloc 80, 88, one test different from step 9's (`malloc/tst-mallocfork3`, FAIL where it was TIMEOUT: a `fork` refused by mm for want of 1024 pages in a row, which item 3's timing reaches every time and `main` sometimes); host mutation sets 147, 107, 38, 52, none over the limit; the model's check, 599 mutations and refinement; `make -C kernel check` exit 0, 197 selftests.
+- **Left open:** mm's pool cut up until a `fork` is refused (above); a blocking `waitpid` with a `SIGCHLD` handler without `SA_RESTART` now returns `EINTR` every time (Linux: the child); `WNOHANG` says "none yet" while the post is on its way; `raise (SIGCHLD)` is read as a child's; `si_uid`; limits in the tree for the model's and mig-test's mutation sets.
+- **Step 6's design, amended (the owner, 2026-12-31):** Step 6's design, point 5, `SIGCHLD`, said: "A parent that doesn't answer costs the notifier its 100 ms, never the server; its `wait` works all the same." That last clause changes. As the owner decided on 2026-12-31: **`procstub` answers a wait for a child only after that child's `SIGCHLD` post was tried.** A child's death or stop (where the parent is told of stops) makes its `SIGCHLD` *owed*; when the notifier takes the parent's notice, every owed child of that parent is *being tried* (signals do not queue: the one post stands for each); when the post has been answered, refused or timed out, or there was no message port to send it to, they owe nothing and the notifier answers the parent's held waits. Until then a wait reports nothing of such a child: a blocking wait is held, a `WNOHANG` wait says none yet, and if it is the only child that matches the wait is still not `ECHILD`. So a handler never sees, after `waitpid` returned, the `SIGCHLD` of a child already waited for. What is kept: the serving thread never sends; one pending notice a parent; a parent that does not answer costs the notifier 100 ms, and now its own wait for that child the same 100 ms, and nobody else anything. A notice whose post failed is kept for the parent's next message port as before; a wait that reports the child it names drops it (its `SIGCHLD` would come after the wait), and a new message port makes that child owed again. Stops are treated as deaths are (`WUNTRACED`). A parent that is a zombie is told nothing and its children owe nothing; children moved to pid 1 owe nothing. Two consequences are Questions 1 and 2.
+- **The owner's answers (2027-01-01), each as recommended:** (1) a wait
+  interrupted for its own child's `SIGCHLD` is answered with the child
+  (to do); (2) `WNOHANG`'s "none yet" kept, a known difference; (3) mm's
+  `kreg_clone` takes a child's region in shorter runs when no long run is
+  free (to do); (4) a mutant over the limit fails the run; (5) the
+  selftest doesn't require all 300 `SIGCHLD`s; (6) the limit 256 MiB and
+  (7) the same limit for the model's and mig-test's sets (to do); (8)
+  `raise (SIGCHLD)` and (9) `si_uid` in Phase 8; (10) known. The "to do"
+  items go to a second follow-up.
+

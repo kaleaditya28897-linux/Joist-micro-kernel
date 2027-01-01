@@ -554,10 +554,12 @@ static void test_pool(void)
           p[STUBFS_PAGE] == 0);
     CHECK(fs_resize(a, 0) == 0 && fs_pool_used == 0 && fs_nodes[a].data == NULL && fs_check());
     /* Writes until ENOSPC: every page of the pool, no more; the file is
-     * whole and what failed left nothing. */
+     * whole and what failed left nothing. (At most twice the pool: a
+     * tree with no limit must fail the check below, not write until the
+     * host has no memory left, as this loop did until 2026-12-31.) */
     unsigned wrote = 0;
     int e = 0;
-    while ((e = fs_write(a, (size_t)wrote * STUBFS_PAGE, page, sizeof page)) == 0) {
+    while (wrote < 2u * STUBFS_POOL_PAGES && (e = fs_write(a, (size_t)wrote * STUBFS_PAGE, page, sizeof page)) == 0) {
         wrote++;
     }
     CHECK(e == ENOSPC && wrote == STUBFS_POOL_PAGES && fs_pool_used == STUBFS_POOL_PAGES);

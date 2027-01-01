@@ -18,6 +18,10 @@ BUILD    := build
 SEEDS    ?= 200
 SRC      := ../execlay.c $(KERNEL)/elf/elf.c test_execlay.c
 
+# mutate.sh's alone: a mutant's test is linked with tools/mutate/memlimit.c,
+# which says when an allocation is refused under the run's memory limit.
+MEMLIMIT ?=
+
 VARIANTS := plain asan ubsan msan
 SAN_plain :=
 SAN_asan  := -fsanitize=address
@@ -31,7 +35,7 @@ all: test
 define variant
 $(BUILD)/$(1)/test-execlay: $(SRC) ../execlay.h $(KERNEL)/elf/elf.h
 	@mkdir -p $$(@D)
-	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(SAN_$(1)) $(SRC) -o $$@
+	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(SAN_$(1)) $(SRC) $$(MEMLIMIT) -o $$@
 $(1): $(BUILD)/$(1)/test-execlay
 	./$(BUILD)/$(1)/test-execlay $$(SEEDS)
 endef

@@ -60,7 +60,8 @@ static void fill_siginfo (siginfo_t *si, int signo,
   si->si_code = detail->code;
 
   /* XXX We would need a protocol change for sig_post to include
-   * this information.  */
+   * this information.  (Joist: a kill's code has its sender's pid,
+   * below.)  */
   si->si_pid = -1;
   si->si_uid = -1;
 
@@ -78,8 +79,9 @@ static void fill_siginfo (siginfo_t *si, int signo,
   si->si_status = 0;
 
   /* Joist (Phase 7 step 6, the design's item 5): procstub's SIGCHLD
-     carries them in its code (joist-sigframe.h).  */
-  joist_chld_info (signo, detail->code, si);
+     carries them in its code; and a kill's code its sender's pid (step
+     9's follow-up).  joist-sigframe.h, joist-sigcode.h.  */
+  joist_sig_info (signo, detail->code, si);
 
   si->si_band = 0;              /* SIGPOLL is not supported yet.  */
   si->si_value.sival_int = 0;   /* sigqueue() is not supported yet.  */

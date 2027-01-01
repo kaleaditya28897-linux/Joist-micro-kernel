@@ -20,6 +20,10 @@ BUILD    := build
 SEEDS    ?= 200
 SRC      := ../proctab.c test_proctab.c
 
+# mutate.sh's alone: a mutant's test is linked with tools/mutate/memlimit.c,
+# which says when an allocation is refused under the run's memory limit.
+MEMLIMIT ?=
+
 VARIANTS := plain asan ubsan msan
 SAN_plain :=
 SAN_asan  := -fsanitize=address
@@ -33,7 +37,7 @@ all: test
 define variant
 $(BUILD)/$(1)/test-proctab: $(SRC) ../proctab.h
 	@mkdir -p $$(@D)
-	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(SAN_$(1)) $(SRC) -o $$@
+	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(SAN_$(1)) $(SRC) $$(MEMLIMIT) -o $$@
 $(1): $(BUILD)/$(1)/test-proctab
 	./$(BUILD)/$(1)/test-proctab $$(SEEDS)
 endef

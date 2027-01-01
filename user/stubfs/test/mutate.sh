@@ -5,9 +5,25 @@
 # fail: built, run with a time limit, and caught by a failed check (or a
 # crash, or the limit). At most MUTATE_JOBS (default 4) at once. As
 # glibc/test/mutate.sh.
+# Each mutant's test runs under a limit of its address space (ulimit -v,
+# MUTATE_MEM_KB KiB, default 2 GiB: the unmutated test peaks at 3 MiB), so that
+# a mutant that asks for memory without bound is stopped by the limit, not
+# by the host's memory. A test stopped so is counted and listed as "over
+# the memory limit", apart from "caught": it has not shown that a check
+# catches the mutant (tools/mutate/memlimit.c says when an allocation was
+# refused; "over" is that line before any failed check). The summary says
+# how many, and they fail the run as a survivor does.
 set -u
 CC=${1:-clang}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
+MEM_KB=${MUTATE_MEM_KB:-2097152}
+MEMLIMIT="-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc $HERE/../../tools/mutate/memlimit.c"
+# over OUT PATTERN: the test's output has memlimit.c's line before any line
+# of a failed check (PATTERN, an extended regex).
+over() {
+    [ "$(awk -v pat="$2" '/^memlimit: over the memory limit/ { print "over"; exit }
+        $0 ~ pat && $0 !~ / 0 failed/ { print "check"; exit }' "$1")" = over ]
+}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 python3 - "$HERE/test/mutations.txt" "$WORK" <<'PY'
@@ -52,10 +68,12 @@ open(p, 'w').write(s.replace(a, b))
 PY
     then
         echo "STALE    $name: text not found once" > "$d/res"
-    elif ! make -s -C "$d/stubfs/test" CC="$CC" WARN=-w build/plain/test-fstree build/tar.ustar > "$d/build.log" 2>&1; then
+    elif ! make -s -C "$d/stubfs/test" CC="$CC" WARN=-w MEMLIMIT="$MEMLIMIT" build/plain/test-fstree build/tar.ustar > "$d/build.log" 2>&1; then
         echo "STALE    $name: does not build" > "$d/res"
-    elif (cd "$d/stubfs/test" && timeout 120 build/plain/test-fstree build/tar.ustar 50) > "$d/out" 2>&1; then
+    elif (ulimit -v "$MEM_KB" && cd "$d/stubfs/test" && timeout 120 build/plain/test-fstree build/tar.ustar 50) > "$d/out" 2>&1; then
         echo "SURVIVED $name" > "$d/res"
+    elif over "$d/out" 'test-fstree: .*failed'; then
+        echo "MEMLIMIT $name: over the memory limit: $(grep -m1 '^memlimit: ' "$d/out" | cut -c33-110)" > "$d/res"
     else
         echo "caught   $name: $(grep -E 'test-fstree: .*failed' "$d/out" | grep -v ' 0 failed' | head -1 | cut -c1-110)" > "$d/res"
     fi
@@ -71,10 +89,12 @@ for d in "$WORK"/[0-9]*; do
 done
 wait
 bad=0
+mem=0
 for d in "$WORK"/[0-9]*; do
     cat "$d/res"
     grep -q '^caught' "$d/res" || bad=$((bad + 1))
+    grep -q '^MEMLIMIT' "$d/res" && mem=$((mem + 1))
 done
 n=$(ls -d "$WORK"/[0-9]* | wc -l)
-echo "mutate: $((n - bad)) of $n caught"
+echo "mutate: $((n - bad)) of $n caught, $mem over the memory limit ($MEM_KB KiB)"
 [ "$bad" -eq 0 ]
