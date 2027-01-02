@@ -1024,7 +1024,8 @@ done
 # shared offset; kill of a child, of the parent and of a group, each with
 # its sender's pid (step 9's follow-up); SIGCHLD's
 # siginfo (a handler's and sigtimedwait's), none of a child already waited
-# for (step 9's follow-up), a parent that ignores it, a deaf parent; proc_pid2task's
+# for (step 9's follow-up), a waitpid its own child's SIGCHLD interrupts
+# given the child, not EINTR (the second follow-up), a parent that ignores it, a deaf parent; proc_pid2task's
 # proof; fork with mm out of tasks and a parent killed mid-fork, nothing
 # left behind (glibcroot's last check: mm has forgotten every task and has
 # every page). 1, 2 and 4 CPUs, emulated and under KVM. Skipped where
@@ -1052,6 +1053,7 @@ for cpus in "" smp2- smp4- kvm-smp1- kvm-smp2- kvm-smp4-; do
         "fork: a kill's sender: si_pid is the child's own for its own kill, its parent's for the parent's, the child's in the parent's handler; si_code SI_USER each ok" \
         "fork: SIGCHLD with SA_SIGINFO: si_pid, si_status 5, si_code CLD_EXITED ok" \
         "fork: 300 children one after another, each waited for: no SIGCHLD of a child already waited for (procstub answers a wait after the child's SIGCHLD) ok" \
+        "fork: 300 children one after another, waitpid called once for each under a SIGCHLD handler without SA_RESTART: never EINTR, the handler seen before waitpid returns each time (procstub answers a wait interrupted for its own child's SIGCHLD with the child) ok" \
         "fork: sigtimedwait for SIGCHLD (blocked), pending and waited for: si_pid, si_status, si_code CLD_EXITED ok" \
         "fork: kill of a group (kill (-pgrp)): the child and its two children ended by SIGTERM (theirs reaped by procstub) ok" \
         "fork: a child whose six threads take and leave the proc port's cell all the while is ended by SIGTERM, 20 times (no thread is stopped with a cell's lock held) ok" \

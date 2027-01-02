@@ -559,6 +559,12 @@ static void test_quota(void)
 static void test_region(void)
 {
     struct worker k = client(MMC_REGION);
+    /* Its tree's ceiling past the pool: the client's last fork is with the
+     * pool cut up (mmclient.c's region_cut), which takes more of it than a
+     * ceiling leaves for anonymous pages (its last 64 are cached pages'). */
+    struct j_msg l = {.r = {MM_REQ_SET_LIMIT, last_badge, (uint64_t)(2u * POOL_PAGES) << 32, MM_MAX_TASKS}};
+    must(j_call(mm_root, &l, J_FOREVER), "call (mm)");
+    check(l.r[0] == MM_OK, "SET_LIMIT refused the region client's ceiling");
     at_mark(&k, 1, "the region client failed");
     expect_mm(1, POOL_PAGES - 8u, "mm's records after REGION_GROW are wrong");
     go_on(&k, 1);
@@ -570,6 +576,13 @@ static void test_region(void)
     expect_mm(1, POOL_PAGES, "a freed region's pages, or its child's, didn't come back");
     go_on(&k, 5);
     serve(&k, 99);
+    if (k.w->count != 2 || k.w->arg != 0) {
+        j_puts("mm: region: count ");
+        j_putu(k.w->count);
+        j_puts(", failed at step ");
+        j_putu(k.w->arg);
+        j_puts("\n");
+    }
     check(k.w->count == 2 && k.w->arg == 0, "the region client failed at the end");
     finish(&k); /* its last region's page comes back with it */
     j_puts("mm: region ok\n");

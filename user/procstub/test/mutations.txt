@@ -639,10 +639,9 @@ if (par >= 0) {
 
 == chld-wait-before-sigchld proctab.c
 -- find
-        if (c->chld != PT_CHLD_NONE) {
-            continue; /* its SIGCHLD first: nothing of it to report yet */
-        }
+        if (c->chld != (interrupted ? PT_CHLD_TRYING : PT_CHLD_NONE)) {
 -- replace
+        if (interrupted && c->chld != PT_CHLD_TRYING) {
 
 == chld-notify-not-owed proctab.c
 -- find
@@ -747,3 +746,60 @@ if (par >= 0) {
         if (c >= 0 && c != i && t->p[c].ppid == t->p[i].pid) {
 -- replace
         if (c >= 0 && c != i) {
+
+# Phase 7 step 9's second follow-up (the owner, 2027-01-01): a held wait
+# whose caller's interrupt_operation comes while a child's SIGCHLD is being
+# tried is answered with that child (pt_wait_interrupted). The first is
+# the procstub before the change: EINTR always.
+
+== intr-never-the-child proctab.c
+-- find
+        if (c->chld != (interrupted ? PT_CHLD_TRYING : PT_CHLD_NONE)) {
+-- replace
+        if (interrupted || c->chld != PT_CHLD_NONE) {
+
+== intr-any-child proctab.c
+-- find
+        if (c->chld != (interrupted ? PT_CHLD_TRYING : PT_CHLD_NONE)) {
+-- replace
+        if (!interrupted && c->chld != PT_CHLD_NONE) {
+
+== intr-owed-child-too proctab.c
+-- find
+        if (c->chld != (interrupted ? PT_CHLD_TRYING : PT_CHLD_NONE)) {
+-- replace
+        if (interrupted ? c->chld == PT_CHLD_NONE : c->chld != PT_CHLD_NONE) {
+
+== intr-child-that-owes-nothing proctab.c
+-- find
+        if (c->chld != (interrupted ? PT_CHLD_TRYING : PT_CHLD_NONE)) {
+-- replace
+        if (interrupted ? c->chld == PT_CHLD_OWED : c->chld != PT_CHLD_NONE) {
+
+== intr-answers-as-a-wait proctab.c
+-- find
+    if (interrupted) {
+        return PT_WAIT_LATER; /* none whose SIGCHLD is on its way: EINTR is the caller's to say */
+    }
+-- replace
+
+== intr-is-a-plain-wait proctab.c
+-- find
+    return wait_for(t, i, pid, options, 1, q, pid_out, status, sigcode);
+-- replace
+    return wait_for(t, i, pid, options, 0, q, pid_out, status, sigcode);
+
+== wait-is-an-interrupted-one proctab.c
+-- find
+    return wait_for(t, i, pid, options, 0, q, pid_out, status, sigcode);
+-- replace
+    return wait_for(t, i, pid, options, 1, q, pid_out, status, sigcode);
+
+== intr-stop-reported-again proctab.c
+-- find
+        if (c->stopped && !c->reported && (options & PT_WUNTRACED)) {
+            c->reported = 1;
+-- replace
+        if (c->stopped && !c->reported && (options & PT_WUNTRACED)) {
+            c->reported = !interrupted;
+

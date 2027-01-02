@@ -38,7 +38,7 @@ permanent; a superseded decision keeps its number and gains a
 | 0027 | Fault routing: a pager for page faults, an exception handler for the rest | accepted 2026-10-30 | Phases 6–7 (the routing, model first; then signals) |
 | 0028 | `mm`: a limit per task tree now, set by the process server later | accepted 2026-10-30; amended 2026-11-10 (overcommit) and 2026-12-23 (room for a program's code at its ceiling) | Phase 5 (interim bound), Phase 8 (`proc` sets it) |
 | 0029 | `mm`'s restart: the records the kernel can't give back | accepted 2026-10-30 | Phase 11 (class C restart) |
-| 0030 | The region capability: a task maps its own pages inside a range `mm` gives it | accepted 2026-10-30 (several frames a region) | Phase 5 |
+| 0030 | The region capability: a task maps its own pages inside a range `mm` gives it | accepted 2026-10-30 (several frames a region); amended 2027-01-02 | Phase 5 |
 | 0031 | Reused Hurd code runs on glibc from Phase 5: the port starts early | accepted 2026-10-30 | Phases 5 and 7 |
 | 0032 | Bulk data crosses by a kernel copy through the caller's windows, not by moving pages | accepted 2026-11-14 (amends 0006's move-grant) | Phase 5 step 10 |
 | 0033 | The paging protocol: `mm` and the servers that back files | accepted 2026-11-21 (`cap_read` returns an endpoint's identity); amended 2026-11-29 (only `mm` may page) and 2026-12-01 (deaths read by a watcher) | Phase 6 steps 5-8 |

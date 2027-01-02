@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 /* memlimit.c - for the host tests' mutation runs (user/stubfs/test,
- * user/procstub/test, user/execstub/test, glibc/test: their mutate.sh).
+ * user/procstub/test, user/execstub/test, glibc/test, model/test: their
+ * mutate.sh; tools/mig-test/run.sh's mutated joistmig).
  * Each mutant's test runs under a limit of its address space (ulimit -v),
  * so that a mutant which makes the code or its test ask for memory
  * without bound is stopped by the limit and not by the host's memory. A
@@ -19,8 +20,8 @@
  *
  * What it sees: malloc, calloc and realloc called by the test and by the
  * code under test. What it doesn't: an allocation made inside libc
- * (strdup, stdio's buffers) or a stack that grows; none of the four tests
- * grows by those. */
+ * (strdup, stdio's buffers) or a stack that grows; none of the tests grows
+ * by those. */
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>

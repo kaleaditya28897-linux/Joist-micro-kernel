@@ -512,7 +512,10 @@ void pt_died(struct pt_table *t, int i, int *gone, uint32_t *ngone)
     ids_after(t, &b);
 }
 
-int pt_wait(struct pt_table *t, int i, int32_t pid, int options, int *q, int32_t *pid_out, int *status, int *sigcode)
+/* pt_wait, and pt_wait_interrupted (INTERRUPTED): the one reports a child
+ * that owes no SIGCHLD, the other a child whose SIGCHLD is being tried. */
+static int wait_for(struct pt_table *t, int i, int32_t pid, int options, int interrupted, int *q, int32_t *pid_out,
+                    int *status, int *sigcode)
 {
     if (!valid(t, i) || (options & ~(PT_WNOHANG | PT_WUNTRACED)) != 0) {
         return t->e.einval;
@@ -529,8 +532,11 @@ int pt_wait(struct pt_table *t, int i, int32_t pid, int options, int *q, int32_t
             continue;
         }
         any = 1;
-        if (c->chld != PT_CHLD_NONE) {
-            continue; /* its SIGCHLD first: nothing of it to report yet */
+        if (c->chld != (interrupted ? PT_CHLD_TRYING : PT_CHLD_NONE)) {
+            /* Its SIGCHLD first: nothing of it to report yet. (The
+             * caller interrupted: the child whose SIGCHLD is on its way
+             * to the caller now, and no other.) */
+            continue;
         }
         if ((c->zombie || (c->stopped && !c->reported && (options & PT_WUNTRACED))) && me->notice &&
             me->n_pid == c->pid) {
@@ -560,10 +566,24 @@ int pt_wait(struct pt_table *t, int i, int32_t pid, int options, int *q, int32_t
             return 0;
         }
     }
+    if (interrupted) {
+        return PT_WAIT_LATER; /* none whose SIGCHLD is on its way: EINTR is the caller's to say */
+    }
     if (!any) {
         return t->e.echild;
     }
     return (options & PT_WNOHANG) ? t->e.eagain : PT_WAIT_LATER;
+}
+
+int pt_wait(struct pt_table *t, int i, int32_t pid, int options, int *q, int32_t *pid_out, int *status, int *sigcode)
+{
+    return wait_for(t, i, pid, options, 0, q, pid_out, status, sigcode);
+}
+
+int pt_wait_interrupted(struct pt_table *t, int i, int32_t pid, int options, int *q, int32_t *pid_out, int *status,
+                        int *sigcode)
+{
+    return wait_for(t, i, pid, options, 1, q, pid_out, status, sigcode);
 }
 
 int pt_notice(struct pt_table *t, uint32_t from, int32_t *pid, int *code, int *status)

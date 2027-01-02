@@ -109,6 +109,13 @@ static int k_protect(void *ctx, uint32_t ts, uint64_t va, uint64_t n, unsigned p
 /* The pool's frame, or its two halves when a test splits it (POOL keeps
  * the first pool_split pages, POOL2 has the rest). */
 static uint64_t pool_split = POOL_PAGES;
+/* A pool large enough for a region's extent of 1024 pages and its copy
+ * (Phase 7 step 9's second follow-up; setup_big): BIG_PAGES pages at
+ * BIG_BASE in place of the 48, while big_on. */
+#define BIG_BASE 0x40000u
+#define BIG_PAGES 2560u
+static uint8_t big[BIG_PAGES][JOIST_PAGE_SIZE];
+static int big_on;
 
 static uint8_t *k_page(void *ctx, uint32_t fs, uint64_t off)
 {
@@ -117,6 +124,9 @@ static uint8_t *k_page(void *ctx, uint32_t fs, uint64_t off)
         off += pool_split;
     } else if (fs != POOL || off >= pool_split) {
         return NULL;
+    }
+    if (big_on) {
+        return off < BIG_PAGES ? big[off] : NULL;
     }
     return off < POOL_PAGES ? pool[off] : NULL;
 }
@@ -265,6 +275,7 @@ static int clean(void)
 static void setup(void)
 {
     joist_init(&k);
+    big_on = 0;
     maps = 0;
     map_fail = 0;
     pool_split = POOL_PAGES;
@@ -339,6 +350,9 @@ static uint8_t *seen_in(joist_cspace s, uint64_t va)
     }
     const struct joist_object *f = &k.obj[JOIST_PTE_FRAME(e)];
     uint64_t pfn = f->base + JOIST_PTE_OFF(e);
+    if (big_on) {
+        return pfn >= BIG_BASE && pfn < BIG_BASE + BIG_PAGES ? big[pfn - BIG_BASE] : NULL;
+    }
     return pfn >= POOL_BASE && pfn < POOL_BASE + POOL_PAGES ? pool[pfn - POOL_BASE] : NULL;
 }
 
@@ -1191,6 +1205,499 @@ JT_TEST(mm_clone_copies_region_pages_and_maps_them_alike)
     JT_REQUIRE(mm_map_anon(&m, d, 0x400, 4, MM_W) == MM_OK);
     JT_CHECK(mm_share(&m, d, 0x400, 2, t, LO + 40u) == MM_E_STATE);
     JT_CHECK(clean());
+}
+
+
+/* ---- Phase 7 step 9's second follow-up (the owner, 2027-01-01): a clone
+ * takes a region's extent in shorter runs where the pool has no run that
+ * long ---- */
+
+/* The world with the large pool: T, C (T's tree) and D (its own), the pool
+ * one frame or two (POOL keeps the first `first` pages), each tree allowed
+ * all of it; the free list in the pool's order, but that the pages `firstp`
+ * says come first (so that D's anonymous pages, taken from the list's
+ * head, lie where a test wants the pool cut). */
+static void setup_big(uint64_t first, int (*firstp)(uint32_t p, uint32_t arg), uint32_t arg)
+{
+    setup();
+    big_on = 1;
+    pool_split = first;
+    joist_init(&k);
+    memset(mem, 0, sizeof mem);
+    memset(big, 0xa5, sizeof big);
+    k.hooks.page = page;
+    if (joist_boot(&k, 128, &root) != JOIST_OK || joist_boot_frame(&k, root, MEM, MEM_BASE, 32) != JOIST_OK ||
+        joist_boot_frame(&k, root, POOL, BIG_BASE, BIG_PAGES) != JOIST_OK ||
+        joist_boot_frame(&k, root, MEMC, MEM_BASE + 32u, 32) != JOIST_OK ||
+        joist_boot_frame(&k, root, MEMD, MEM_BASE + 64u, 32) != JOIST_OK ||
+        joist_boot_self(&k, root, SELF) != JOIST_OK || joist_task_create(&k, root, 20, TK) != JOIST_OK ||
+        joist_space_donate(&k, root, TK, MEM) != JOIST_OK ||
+        (first < BIG_PAGES && joist_frame_split(&k, root, POOL, first, POOL2) != JOIST_OK)) {
+        jt_fail(__FILE__, __LINE__, "the test's large world could not be set up as written", 0);
+        return;
+    }
+    T = k.obj[k.cs[root].slot[TK].obj - 1u].target - 1u;
+    mm_init(&m, &kops);
+    m.kreg_slot = KREG;
+    if (mm_add_frame(&m, POOL, first) != MM_OK ||
+        (first < BIG_PAGES && mm_add_frame(&m, POOL2, BIG_PAGES - first) != MM_OK) || mm_task_add(&m, TK, &t) != MM_OK ||
+        mm_set_limit(&m, t, 0, BIG_PAGES + MM_FILE_RESERVE, MM_MAX_TASKS) != MM_OK) {
+        jt_fail(__FILE__, __LINE__, "mm could not be set up with the large pool", 0);
+        return;
+    }
+    more_tasks();
+    if (mm_set_limit(&m, d, 0, BIG_PAGES + MM_FILE_RESERVE, MM_MAX_TASKS) != MM_OK) {
+        jt_fail(__FILE__, __LINE__, "mm could not be set up with the large pool", 0);
+    }
+    uint32_t *at = &m.free;
+    for (int pass = 1; pass >= 0; pass--) {
+        for (uint32_t p = 0; p < BIG_PAGES; p++) {
+            if ((firstp != NULL && firstp(p, arg)) == pass) {
+                *at = p + 1u;
+                at = &m.pg[p].next;
+            }
+        }
+    }
+    *at = 0;
+}
+
+static int every(uint32_t p, uint32_t s)
+{
+    return p % s == 0;
+}
+
+static int from_1300(uint32_t p, uint32_t arg)
+{
+    (void)arg;
+    return p >= 1300u;
+}
+
+/* D takes n pages from the free list's head (anonymous memory, written). */
+static int hog(uint32_t n)
+{
+    if (n == 0) {
+        return 1;
+    }
+    if (mm_map_anon(&m, d, 0x400, n, MM_W) != MM_OK) {
+        return 0;
+    }
+    for (uint64_t i = 0; i < n; i++) {
+        if (mm_fault(&m, d, 0x400 + i, MM_ACCESS_WRITE) != 1) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* What a clone must make of a parent's region, worked out apart from mm:
+ * the child's extents (their pages, where each lies in the pool, and which
+ * of the parent's pages each begins at), from the pool as it is before
+ * the clone. The rule (mmlib.c, kreg_clone): each of the parent's extents
+ * in turn gets, under its own number, the longest free run in one frame
+ * that is no longer than it (the first such in the pool's order); then
+ * the rest of each, in turn, in further extents the same way; refused
+ * when no page is free or an extent more than a region has is needed. */
+struct layout {
+    int nomem;
+    uint32_t next;
+    uint32_t n[MM_REGION_EXTENTS], page[MM_REGION_EXTENTS], ext[MM_REGION_EXTENTS], at[MM_REGION_EXTENTS];
+};
+
+static uint8_t lay_free[BIG_PAGES];
+
+static uint32_t lay_take(uint32_t want, uint32_t *where)
+{
+    uint32_t best = 0;
+    for (uint32_t p = 0; p < BIG_PAGES;) {
+        if (!lay_free[p]) {
+            p++;
+            continue;
+        }
+        uint32_t q = p + 1u;
+        while (q < BIG_PAGES && lay_free[q] && m.pg[q].frame == m.pg[p].frame) {
+            q++;
+        }
+        uint32_t len = q - p < want ? q - p : want;
+        if (len > best) {
+            best = len;
+            *where = p;
+        }
+        p = q;
+    }
+    for (uint32_t i = 0; i < best; i++) {
+        lay_free[*where + i] = 0;
+    }
+    return best;
+}
+
+static void layout_of(const struct mm_kregion *pr, struct layout *l)
+{
+    memset(l, 0, sizeof *l);
+    for (uint32_t p = 0; p < BIG_PAGES; p++) {
+        lay_free[p] = m.pg[p].refs == 0 && m.pg[p].kreg == 0 && m.pg[p].file == 0;
+    }
+    for (uint32_t x = 0; x < pr->next; x++) {
+        l->n[x] = lay_take(pr->ext[x].n, &l->page[x]);
+        l->ext[x] = x;
+        l->next++;
+        if (l->n[x] == 0) {
+            l->nomem = 1;
+            return;
+        }
+    }
+    for (uint32_t x = 0; x < pr->next; x++) {
+        for (uint32_t at = l->n[x]; at < pr->ext[x].n;) {
+            if (l->next == MM_REGION_EXTENTS) {
+                l->nomem = 1;
+                return;
+            }
+            uint32_t y = l->next++;
+            l->n[y] = lay_take(pr->ext[x].n - at, &l->page[y]);
+            l->ext[y] = x;
+            l->at[y] = at;
+            if (l->n[y] == 0) {
+                l->nomem = 1;
+                return;
+            }
+            at += l->n[y];
+        }
+    }
+}
+
+static const struct mm_kregion *kreg_in(uint32_t task)
+{
+    for (uint32_t i = 0; i < MM_KREGIONS; i++) {
+        if (m.kreg[i].live && !m.kreg[i].lost && m.kreg[i].task == task && m.kreg[i].tslot == RS) {
+            return &m.kreg[i];
+        }
+    }
+    return NULL;
+}
+
+/* T's region page (x, q) marked, so that a copy is known by its bytes. */
+static void mark(const struct mm_kregion *pr, uint32_t x, uint32_t q, uint32_t tag)
+{
+    uint32_t w[3] = {x + 1u, q, tag};
+    memcpy(big[pr->ext[x].page + q], w, sizeof w);
+}
+
+/* C's region after a clone of T that said MM_OK, against the layout worked
+ * out before it: the extents, each page a copy on a page of its own, what T
+ * maps mapped alike from the copies, and the pages named as T names them
+ * (extent, page): the copy of T's, or past the extent's end. `spare` is a
+ * page of the range that T maps nothing at. How many checks failed. */
+static unsigned cloned_as(const struct layout *l, uint64_t tables, uint64_t spare)
+{
+    unsigned bad = 0;
+    const struct mm_kregion *pr = kreg_in(t), *cr = kreg_in(c);
+    if (pr == NULL || cr == NULL || cr->next != l->next) {
+        return 1;
+    }
+    uint32_t total = 0;
+    for (uint32_t y = 0; y < cr->next; y++) {
+        bad += cr->ext[y].n != l->n[y] || cr->ext[y].page != l->page[y];
+        for (uint32_t q = 0; q < l->n[y] && bad == 0; q++) {
+            bad += memcmp(big[cr->ext[y].page + q], big[pr->ext[l->ext[y]].page + l->at[y] + q], JOIST_PAGE_SIZE) != 0;
+        }
+        total += cr->ext[y].n;
+    }
+    bad += m.task[c].rpages != total || m.task[t].rpages != total;
+    /* The numbers kept: C's extent x is the first pages of T's extent x. */
+    for (uint32_t x = 0; x < pr->next; x++) {
+        bad += l->ext[x] != x || l->at[x] != 0 || cr->ext[x].n > pr->ext[x].n;
+    }
+    /* The mappings. */
+    for (uint64_t va = LO; va < LO + tables * JOIST_PT_ENTRIES && bad == 0; va++) {
+        uint64_t pt = pte_in(T, va), pc = pte_in(C, va);
+        if ((pt != 0) != (pc != 0)) {
+            bad++;
+        }
+        if (pt == 0 || pc == 0) {
+            continue;
+        }
+        bad += JOIST_PTE_PERMS(pt) != JOIST_PTE_PERMS(pc);
+        /* T's page there: which extent's, which page of it; C's must be
+         * the copy of that one. */
+        uint32_t tp = (uint32_t)((uint8_t(*)[JOIST_PAGE_SIZE])seen_in(T, va) - big);
+        uint32_t cp = (uint32_t)((uint8_t(*)[JOIST_PAGE_SIZE])seen_in(C, va) - big);
+        uint32_t want = BIG_PAGES;
+        for (uint32_t y = 0; y < cr->next; y++) {
+            uint32_t lo = pr->ext[l->ext[y]].page + l->at[y];
+            if (tp >= lo && tp - lo < l->n[y]) {
+                want = cr->ext[y].page + (tp - lo);
+            }
+        }
+        bad += cp != want || cp == tp;
+    }
+    /* Named as T names them. */
+    for (uint32_t x = 0; x < pr->next && bad == 0; x++) {
+        uint32_t last = cr->ext[x].n - 1u;
+        bad += joist_region_map(&k, C, RS, x, last, 1, spare, 0) != JOIST_OK;
+        bad += seen_in(C, spare) == NULL ||
+               memcmp(seen_in(C, spare), big[pr->ext[x].page + last], JOIST_PAGE_SIZE) != 0;
+        bad += joist_region_unmap(&k, C, RS, spare, 1) != JOIST_OK;
+        if (cr->ext[x].n < pr->ext[x].n) {
+            bad += joist_region_map(&k, C, RS, x, cr->ext[x].n, 1, spare, 0) != JOIST_E_RANGE;
+        }
+    }
+    return bad;
+}
+
+JT_TEST(mm_clone_takes_a_region_in_shorter_runs_where_the_pool_has_no_run_that_long)
+{
+    /* The pool cut up until no run of 1024 pages is left (what
+     * malloc/tst-mallocfork3 reached after a thousand forks): T's extent
+     * of 1024 pages at the pool's start, then D holding every 256th page,
+     * so the free pages are six runs of 255. */
+    setup_big(BIG_PAGES, every, 256);
+    JT_REQUIRE(mm_region_new(&m, t, LO, 3, MM_W, RS) == MM_OK);
+    uint32_t x;
+    JT_REQUIRE(mm_region_grow(&m, t, RS, 1024, &x) == MM_OK && x == 0);
+    const struct mm_kregion *pr = kreg_in(t);
+    JT_REQUIRE(pr != NULL && pr->ext[0].page == 0);
+    JT_REQUIRE(joist_region_map(&k, T, RS, 0, 0, 512, LO, JOIST_MAP_W) == JOIST_OK);
+    JT_REQUIRE(joist_region_map(&k, T, RS, 0, 512, 512, LO + JOIST_PT_ENTRIES, JOIST_MAP_W) == JOIST_OK);
+    for (uint32_t q = 0; q < 1024u; q++) {
+        mark(pr, 0, q, 7);
+    }
+    JT_REQUIRE(hog(6));
+    uint32_t longest = 0, len = 0;
+    for (uint32_t p = 0; p < BIG_PAGES; p++) {
+        len = m.pg[p].refs == 0 && m.pg[p].kreg == 0 ? len + 1u : 0;
+        longest = len > longest ? len : longest;
+    }
+    JT_REQUIRE(longest == 255u && m.nfree == BIG_PAGES - 1024u - 6u);
+    struct layout l;
+    layout_of(pr, &l);
+    JT_REQUIRE(!l.nomem && l.next == 5u);
+    /* The clone: refused before this follow-up (no run of 1024). */
+    JT_REQUIRE(mm_clone(&m, t, c) == MM_OK);
+    const struct mm_kregion *cr = kreg_in(c);
+    JT_REQUIRE(cr != NULL);
+    /* Five runs: 255 under the parent's number 0, then 255, 255, 255 and
+     * the last 4, each from the first run that holds it. */
+    JT_CHECK(cr->next == 5u && cr->ext[0].n == 255u && cr->ext[1].n == 255u && cr->ext[2].n == 255u &&
+             cr->ext[3].n == 255u && cr->ext[4].n == 4u);
+    JT_CHECK(cr->ext[0].page == 1025u && cr->ext[1].page == 1281u && cr->ext[2].page == 1537u &&
+             cr->ext[3].page == 1793u && cr->ext[4].page == 2049u);
+    JT_CHECK(m.nfree == BIG_PAGES - 2048u - 6u && m.task[c].rpages == 1024u);
+    JT_CHECK(cloned_as(&l, 3, LO + 2u * JOIST_PT_ENTRIES + 5u) == 0);
+    /* Every page the parent maps is the child's copy of it, at the same
+     * place: its mark, and a write in either not seen by the other. */
+    for (uint64_t q = 0; q < 1024u; q += 37u) {
+        uint32_t w[3];
+        memcpy(w, seen_in(C, LO + q), sizeof w);
+        JT_CHECK(w[0] == 1u && w[1] == q && w[2] == 7u && seen_in(C, LO + q) != seen(LO + q));
+    }
+    seen_in(C, LO + 300u)[100] = 0x51;
+    seen(LO + 301u)[100] = 0x52;
+    JT_CHECK(seen(LO + 300u)[100] == 0 && seen_in(C, LO + 301u)[100] == 0);
+    /* The child's own names: page 254 of its extent 0 is the parent's
+     * (0, 254); the parent's (0, 255) is past the child's extent 0 (never
+     * another page) and is page 0 of its extent 1. */
+    uint64_t sp = LO + 2u * JOIST_PT_ENTRIES + 9u;
+    JT_CHECK(joist_region_map(&k, C, RS, 0, 255, 1, sp, 0) == JOIST_E_RANGE);
+    JT_CHECK(joist_region_map(&k, C, RS, 1, 0, 1, sp, 0) == JOIST_OK);
+    uint32_t w[3] = {0, 0, 0};
+    memcpy(w, seen_in(C, sp), sizeof w);
+    JT_CHECK(w[0] == 1u && w[1] == 255u && w[2] == 7u);
+    JT_CHECK(joist_region_map(&k, C, RS, 4, 3, 1, sp + 1u, 0) == JOIST_OK);
+    memcpy(w, seen_in(C, sp + 1u), sizeof w);
+    JT_CHECK(w[1] == 1023u && joist_region_map(&k, C, RS, 4, 4, 1, sp + 2u, 0) == JOIST_E_RANGE);
+    JT_CHECK(clean());
+    /* The child gone: every page of its five runs back. */
+    JT_REQUIRE(joist_task_destroy(&k, root, TC) == JOIST_OK && k_finish(NULL) == 1);
+    mm_task_gone(&m, c);
+    JT_CHECK(m.nfree == BIG_PAGES - 1024u - 6u && clean());
+}
+
+JT_TEST(mm_clone_keeps_an_extent_whole_where_a_run_holds_it_and_its_runs_in_one_frame)
+{
+    /* Two frames, 900 and 1660 pages. T's extents of 600 and 40 pages at
+     * the pool's start; D holds pages 1300 to 2323. Free: 640-899 in the
+     * first frame; 900-1299 and 2324-2559 in the second. The 660 free
+     * pages from 640 on cross the frames' border: no run. The 600: the
+     * longest run, 400 at 900, then 200 of the 260 at 640; the 40, taken
+     * between them under its own number, whole: the first run that holds
+     * it, at 640. */
+    setup_big(900, from_1300, 0);
+    JT_REQUIRE(mm_region_new(&m, t, LO, 2, MM_W, RS) == MM_OK);
+    uint32_t x;
+    JT_REQUIRE(mm_region_grow(&m, t, RS, 600, &x) == MM_OK && mm_region_grow(&m, t, RS, 40, &x) == MM_OK);
+    const struct mm_kregion *pr = kreg_in(t);
+    JT_REQUIRE(pr != NULL && pr->ext[0].page == 0 && pr->ext[1].page == 600u);
+    JT_REQUIRE(joist_region_map(&k, T, RS, 0, 90, 422, LO + 90u, JOIST_MAP_W) == JOIST_OK);
+    JT_REQUIRE(joist_region_map(&k, T, RS, 0, 390, 20, LO + JOIST_PT_ENTRIES, 0) == JOIST_OK);
+    JT_REQUIRE(joist_region_map(&k, T, RS, 1, 0, 40, LO + JOIST_PT_ENTRIES + 100u, JOIST_MAP_W) == JOIST_OK);
+    for (uint32_t q = 0; q < 600u; q++) {
+        mark(pr, 0, q, 9);
+    }
+    for (uint32_t q = 0; q < 40u; q++) {
+        mark(pr, 1, q, 9);
+    }
+    JT_REQUIRE(hog(1024));
+    JT_REQUIRE(m.pg[1299].refs == 0 && m.pg[1300].refs == 1u && m.pg[2323].refs == 1u && m.pg[2324].refs == 0);
+    struct layout l;
+    layout_of(pr, &l);
+    JT_REQUIRE(mm_clone(&m, t, c) == MM_OK);
+    const struct mm_kregion *cr = kreg_in(c);
+    JT_REQUIRE(cr != NULL);
+    JT_CHECK(cr->next == 3u && cr->ext[0].n == 400u && cr->ext[0].page == 900u && cr->ext[1].n == 40u &&
+             cr->ext[1].page == 640u && cr->ext[2].n == 200u && cr->ext[2].page == 680u);
+    JT_CHECK(cloned_as(&l, 2, LO + 5u) == 0);
+    /* (a run of 422 mapped pages of the parent's is two of the child's:
+     * its extent 0's pages 90-399 and its extent 2's pages 0-111) */
+    uint32_t w[3];
+    memcpy(w, seen_in(C, LO + 400u), sizeof w);
+    JT_CHECK(w[0] == 1u && w[1] == 400u && seen_in(C, LO + 400u) == big[680]);
+    /* The child's next extent is number 3, whatever its parent's would be. */
+    JT_CHECK(mm_region_grow(&m, c, RS, 1, &x) == MM_OK && x == 3u);
+    JT_CHECK(mm_region_grow(&m, t, RS, 1, &x) == MM_OK && x == 2u);
+    JT_CHECK(clean());
+}
+
+JT_TEST(mm_clone_of_a_region_is_refused_where_shorter_runs_cannot_hold_it)
+{
+    uint32_t x;
+    /* More runs than a region has extents: one extent of 600 pages and
+     * free runs of 63 (ten runs). Refused as before, and the child
+     * unmade (as mm's server does) leaves nothing taken. */
+    setup_big(BIG_PAGES, every, 64);
+    JT_REQUIRE(mm_region_new(&m, t, LO, 2, MM_W, RS) == MM_OK);
+    JT_REQUIRE(mm_region_grow(&m, t, RS, 600, &x) == MM_OK);
+    JT_REQUIRE(hog(31)); /* pages 640, 704, ... 2560 - 64 */
+    uint32_t nf = m.nfree;
+    JT_CHECK(nf == BIG_PAGES - 631u && mm_clone(&m, t, c) == MM_E_NOMEM);
+    JT_CHECK(kreg_in(c) != NULL && kreg_in(c)->next == MM_REGION_EXTENTS && clean());
+    JT_REQUIRE(joist_task_destroy(&k, root, TC) == JOIST_OK && k_finish(NULL) == 1);
+    mm_task_gone(&m, c);
+    JT_CHECK(m.nfree == nf && kreg_in(c) == NULL && clean());
+
+    /* A region with all its eight extents (glibc's break, full grown)
+     * has none left for a second run: one extent too long for any run is
+     * refused, though seven pages would do it. */
+    setup_big(BIG_PAGES, every, 64);
+    JT_REQUIRE(mm_region_new(&m, t, LO, 2, MM_W, RS) == MM_OK);
+    for (unsigned i = 0; i < MM_REGION_EXTENTS; i++) {
+        JT_REQUIRE(mm_region_grow(&m, t, RS, i == 3u ? 70u : 10u, &x) == MM_OK && x == i);
+    }
+    JT_REQUIRE(hog(37)); /* (T's 140 pages: the list's head is page 192) */
+    nf = m.nfree;
+    JT_CHECK(mm_clone(&m, t, c) == MM_E_NOMEM && kreg_in(c) != NULL && kreg_in(c)->ext[3].n == 63u && clean());
+    JT_REQUIRE(joist_task_destroy(&k, root, TC) == JOIST_OK && k_finish(NULL) == 1);
+    mm_task_gone(&m, c);
+    JT_CHECK(m.nfree == nf && clean());
+
+    /* Seven extents and one of them in two runs: the eight a region has,
+     * and the clone is made. */
+    setup_big(BIG_PAGES, every, 64);
+    JT_REQUIRE(mm_region_new(&m, t, LO, 2, MM_W, RS) == MM_OK);
+    for (unsigned i = 0; i < MM_REGION_EXTENTS - 1u; i++) {
+        JT_REQUIRE(mm_region_grow(&m, t, RS, i == 3u ? 70u : 10u, &x) == MM_OK && x == i);
+        for (uint32_t q = 0; q < (i == 3u ? 70u : 10u); q++) {
+            mark(kreg_in(t), i, q, 3);
+        }
+    }
+    JT_REQUIRE(hog(37));
+    struct layout l;
+    layout_of(kreg_in(t), &l);
+    JT_REQUIRE(!l.nomem && l.next == MM_REGION_EXTENTS && l.ext[7] == 3u && l.at[7] == 63u && l.n[7] == 7u);
+    JT_REQUIRE(mm_clone(&m, t, c) == MM_OK);
+    JT_CHECK(cloned_as(&l, 2, LO + 5u) == 0 && clean());
+    /* (and its region is full: the child's next extent is refused) */
+    JT_CHECK(mm_region_grow(&m, c, RS, 1, &x) == MM_E_NOMEM);
+
+    /* Too few free pages at all: refused, as before. */
+    setup_big(BIG_PAGES, every, 2);
+    JT_REQUIRE(mm_region_new(&m, t, LO, 2, MM_W, RS) == MM_OK);
+    JT_REQUIRE(mm_region_grow(&m, t, RS, 1000, &x) == MM_OK);
+    JT_REQUIRE(hog(780)); /* every second page from 1000 on: 780 free pages left, none beside another */
+    nf = m.nfree;
+    JT_CHECK(nf == 780u && mm_clone(&m, t, c) == MM_E_NOMEM && clean());
+    JT_REQUIRE(joist_task_destroy(&k, root, TC) == JOIST_OK && k_finish(NULL) == 1);
+    mm_task_gone(&m, c);
+    JT_CHECK(m.nfree == nf && clean());
+}
+
+/* Random pools, regions and mappings: the clone against the layout worked
+ * out apart from mm (layout_of), every page and mapping checked
+ * (cloned_as), a refusal undone without a page lost. */
+static uint64_t sr_state;
+static uint32_t sr(uint32_t n)
+{
+    sr_state ^= sr_state << 13;
+    sr_state ^= sr_state >> 7;
+    sr_state ^= sr_state << 17;
+    return (uint32_t)((sr_state >> 11) % n);
+}
+
+JT_TEST(mm_clone_of_regions_in_random_cut_up_pools)
+{
+    static const uint32_t gaps[] = {3, 9, 17, 33, 50, 64, 100, 129, 180, 257, 400, 700};
+    unsigned made = 0, refused = 0, shorter = 0, whole = 0;
+    for (unsigned seed = 0; seed < 400u; seed++) {
+        sr_state = 0x9e3779b97f4a7c15ull * (seed + 1u);
+        uint32_t gap = gaps[sr(sizeof gaps / sizeof gaps[0])];
+        uint64_t first = sr(2) != 0 ? BIG_PAGES : 500u + sr(1500);
+        setup_big(first, every, gap);
+        JT_REQUIRE(mm_region_new(&m, t, LO, 3, MM_W, RS) == MM_OK);
+        /* T's extents: up to eight, 1024 pages in all at most; each
+         * mapped in part, writable or not, a page now and then twice. */
+        uint32_t np = 1u + sr(sr(2) != 0 ? 4u : MM_REGION_EXTENTS), left = 1024u;
+        uint64_t va = LO;
+        for (uint32_t i = 0; i < np && left != 0; i++) {
+            uint32_t big_one = sr(2) == 0;
+            uint32_t n = 1u + sr(big_one ? left : (left < 60u ? left : 60u));
+            uint32_t x;
+            JT_REQUIRE(mm_region_grow(&m, t, RS, n, &x) == MM_OK && x == i);
+            left -= n;
+            for (uint32_t q = 0; q < n; q++) {
+                mark(kreg_in(t), i, q, seed);
+            }
+            for (uint32_t q = sr(3); q < n;) {
+                uint32_t run = 1u + sr(n - q < 300u ? n - q : 300u);
+                uint32_t room = (uint32_t)(JOIST_PT_ENTRIES - va % JOIST_PT_ENTRIES);
+                run = run > room ? room : run;
+                JT_REQUIRE(joist_region_map(&k, T, RS, i, q, run, va, sr(2) != 0 ? JOIST_MAP_W : 0) == JOIST_OK);
+                va += run;
+                if (sr(8) == 0 && va % JOIST_PT_ENTRIES != 0) {
+                    JT_REQUIRE(joist_region_map(&k, T, RS, i, q, 1, va, 0) == JOIST_OK);
+                    va++;
+                }
+                q += run + sr(4);
+            }
+        }
+        /* D cuts the rest of the pool: some of the pages `gap` apart. */
+        uint32_t cuts = BIG_PAGES / gap;
+        JT_REQUIRE(hog(sr(4) != 0 ? (cuts < 1024u ? cuts : 1024u) : sr(cuts < 1024u ? cuts + 1u : 1024u)));
+        struct layout l;
+        layout_of(kreg_in(t), &l);
+        uint32_t nf = m.nfree, total = 1024u - left;
+        int e = mm_clone(&m, t, c);
+        int ok;
+        if (l.nomem || nf < total) {
+            ok = e == MM_E_NOMEM && clean();
+            JT_REQUIRE(joist_task_destroy(&k, root, TC) == JOIST_OK && k_finish(NULL) == 1);
+            mm_task_gone(&m, c);
+            ok = ok && m.nfree == nf && clean();
+            refused++;
+        } else {
+            ok = e == MM_OK && m.nfree == nf - total && cloned_as(&l, 3, LO + 3u * JOIST_PT_ENTRIES - 1u) == 0 && clean();
+            made++;
+            shorter += l.next > kreg_in(t)->next;
+            whole += l.next == kreg_in(t)->next;
+        }
+        JT_CHECK(ok);
+        if (!ok) {
+            fprintf(stderr, "  seed %u: gap %u, first frame %llu, %u extents, clone %d, the layout %s\n", seed, gap,
+                    (unsigned long long)first, kreg_in(t) != NULL ? kreg_in(t)->next : 0u, e,
+                    l.nomem ? "refused" : "made");
+            break;
+        }
+    }
+    fprintf(stderr, "  coverage mm clone in shorter runs: %u made (%u in more runs than the parent's, %u as the parent's), %u refused\n",
+            made, shorter, whole, refused);
+    JT_CHECK(made > 100u && shorter > 40u && whole > 40u && refused > 20u);
 }
 
 
@@ -3914,6 +4421,47 @@ JT_TEST(mm_file_reserve_a_region_grows_into_room_made_below_it)
     JT_CHECK(mm_region_grow(&m, d, RS, 6, &x) == MM_OK && g->pages == 18u && m.evicted == 12u);
     JT_CHECK(mm_region_grow(&m, d, RS, 1, &x) == MM_E_NOMEM && g->pages == 18u && m.evicted == 12u && clean());
     JT_CHECK(fault_f(d, 0x800, MM_ACCESS_READ, &code) == MM_FAULT_RESUME && g->pages == 19u && clean());
+}
+
+/* A clone's region pages where the pool's free pages are too few and a
+ * file's cached pages lie among them (Phase 7 step 9's second follow-up):
+ * room is made before the runs are looked for, so that the cached pages
+ * which give way are free pages then; and a cached page that stays is
+ * counted into no run (run_longest as run_take). */
+JT_TEST(mm_clone_makes_room_for_a_regions_runs_among_cached_pages)
+{
+    reserve_world(); /* D's 12 cached pages, read turn about from two files */
+    JT_REQUIRE(mm_set_limit(&m, d, 0, WHOLE_POOL, MM_MAX_TASKS) == MM_OK);
+    JT_REQUIRE(mm_region_new(&m, t, LO, 1, MM_W, RS) == MM_OK);
+    uint32_t x;
+    JT_REQUIRE(mm_region_grow(&m, t, RS, 8, &x) == MM_OK);
+    JT_REQUIRE(joist_region_map(&k, T, RS, 0, 0, 8, LO, JOIST_MAP_W) == JOIST_OK);
+    for (uint64_t i = 0; i < 8; i++) {
+        seen(LO + i)[0] = (uint8_t)(0x60u + i);
+    }
+    /* D takes the free pages but 2, and unmaps its files: their pages stay
+     * cached, with no mapper. */
+    JT_REQUIRE(hog((uint32_t)m.nfree - 2u) && m.nfree == 2u && m.evicted == 0);
+    JT_REQUIRE(mm_unmap(&m, d, 0x800, 6) == MM_OK && mm_unmap(&m, d, 0x810, 6) == MM_OK && m.nfree == 2u);
+    /* 8 pages for C's copy: the 6 oldest cached pages give way (each file's
+     * first 3, the pool's pages 0 to 5), and with the 2 free pages they are
+     * its two runs; the cached pages that stay, next to the first run, are
+     * none of it. */
+    JT_REQUIRE(mm_clone(&m, t, c) == MM_OK);
+    const struct mm_kregion *cr = kreg_in(c);
+    JT_REQUIRE(cr != NULL && cr->next == 2u);
+    JT_CHECK(m.evicted == 6u && m.nfree == 0 && m.task[c].rpages == 8u);
+    JT_CHECK(cr->ext[0].n == 6u && cr->ext[1].n == 2u);
+    for (uint64_t q = 0; q < 6; q++) {
+        JT_CHECK((cached(0, q) < 0) == (q < 3u) && (cached(1, q) < 0) == (q < 3u));
+        int64_t at = cached(q % 2u, 3u + q / 2u);
+        JT_CHECK(at >= 0 && m.pg[at].kreg == 0 && m.pg[at].refs == 0);
+    }
+    for (uint64_t i = 0; i < 8; i++) {
+        JT_CHECK(seen_in(C, LO + i) != NULL && seen_in(C, LO + i) != seen(LO + i) &&
+                 seen_in(C, LO + i)[0] == (uint8_t)(0x60u + i));
+    }
+    JT_CHECK(clean());
 }
 
 /* The room for a write's copy is not made of the page it copies: that page,

@@ -50,7 +50,10 @@
  * owner's change to step 6's design, 2026-12-31; proctab.h's PT_CHLD_*):
  * the notifier answers the parent's held waits when its post has been
  * answered, refused or timed out, so a parent that doesn't answer costs
- * its own wait 100 ms more, and nobody else anything.
+ * its own wait 100 ms more, and nobody else anything. One wait is answered
+ * while the post is on its way: the parent's own, when its
+ * interrupt_operation comes then (its signal thread taking the SIGCHLD):
+ * with the child, not EINTR (the owner, 2027-01-01).
  *
  * It trusts no argument. The process a request is for is the one whose
  * port it came to (libports finds the record by the port's badge; a port
@@ -331,19 +334,36 @@ static void waits_check(void)
 }
 
 /* Record I's held requests (it asked them): answered with ERR (EINTR: its
- * interrupt_operation), or dropped (0: it is gone). */
+ * interrupt_operation), or dropped (0: it is gone). An interrupted wait
+ * that matches a child whose SIGCHLD is being tried is answered with that
+ * child, not EINTR (the owner, 2027-01-01; pt_wait_interrupted): the
+ * interrupt is the parent's signal thread taking that SIGCHLD, and its
+ * handler runs before the wait returns to the program. */
 static void held_of(int i, int err)
 {
+    int reaped = 0;
     for (unsigned h = 0; h < PROCSTUB_HELD; h++) {
         if (held[h].kind != HELD_FREE && held[h].proc == i) {
             if (err != 0) {
-                out_error(err);
+                int q = -1, st = 0, sc = 0;
+                int32_t pid = 0;
+                if (held[h].kind == HELD_WAIT &&
+                    pt_wait_interrupted(&table, i, held[h].pid, held[h].options, &q, &pid, &st, &sc) == 0) {
+                    reaped |= !table.p[q].used;
+                    out_wait(pid, st, sc);
+                } else {
+                    out_error(err);
+                }
                 held_answer((int)h);
             } else {
                 __joist_mig_reply_drop(held[h].reply);
                 held[h].kind = HELD_FREE;
             }
         }
+    }
+    if (reaped) {
+        session_gc();
+        pthread_cond_signal(&notice_cv); /* (as waits_check) */
     }
 }
 

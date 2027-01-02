@@ -119,6 +119,6 @@ Mach's `.defs` (`mach_port_allocate.c`, `RPC_mach_port_mod_refs.c`, ...).
   (`test_recover.c`); and a signal's codes (`test_sigcode.c`), under ASan,
   UBSan, MSan and TSan; the RPCs' table
   against the document), mutations (`make mutate`: each mutant's tests
-  under a limit of their address space, 2 GiB, a mutant stopped by it
+  under a limit of their address space, 256 MiB, a mutant stopped by it
   listed as "over the memory limit", not as caught) and CBMC proofs
   (`make cbmc`).

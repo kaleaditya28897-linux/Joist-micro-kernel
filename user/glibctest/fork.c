@@ -31,7 +31,9 @@
  *     rights; a descriptor shared (one offset); the child's own message
  *     port answers (its own kill and its parent's).
  *  5. SIGCHLD with SA_SIGINFO (si_pid, si_status, si_code: exited and
- *     killed), and through sigtimedwait (pending, and waited for); a
+ *     killed), and through sigtimedwait (pending, and waited for); none
+ *     of a child already waited for, and a waitpid its own child's
+ *     SIGCHLD interrupts returns the child, not EINTR; a
  *     parent that ignores it; a parent whose signal thread is
  *     stopped doesn't stop procstub serving others (0034's deaf client).
  *  6. kill of a child, of the parent, of a group; proc_pid2task's
@@ -1281,6 +1283,71 @@ static void test_sigchld_wait(void)
     note("SIGCHLD taken in all, of children", (long)late_seen, (long)rounds);
 }
 
+/* ---- 5c. a wait interrupted for its own child's SIGCHLD is answered
+ * with the child (Phase 7 step 9's second follow-up; the owner,
+ * 2027-01-01) ----
+ *
+ * With 5b's rule alone the SIGCHLD reaches the parent while its thread is
+ * still in proc_wait; the signal thread sends interrupt_operation,
+ * procstub answered the held wait EINTR, and a blocking waitpid under a
+ * SIGCHLD handler without SA_RESTART returned -1/EINTR every time (Linux
+ * returns the child). Now procstub answers that wait with the child whose
+ * SIGCHLD is being tried, and the handler still runs before waitpid
+ * returns. INTR_ROUNDS children one after another, waitpid called once
+ * for each: never EINTR, and the handler has seen the child's SIGCHLD
+ * when waitpid returns it. */
+enum { INTR_ROUNDS = 300 };
+static volatile pid_t intr_seen_pid; /* the child the handler saw last */
+static volatile int intr_seen;
+static void on_intr(int sig, siginfo_t *si, void *ctx)
+{
+    (void)sig;
+    (void)ctx;
+    intr_seen++;
+    intr_seen_pid = si->si_pid;
+}
+
+static void test_sigchld_intr(void)
+{
+    at = "wait interrupted for its child's sigchld";
+    struct sigaction sa, old;
+    ms(200); /* (the other tests' children's notices first) */
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_intr;
+    sa.sa_flags = SA_SIGINFO; /* no SA_RESTART: an interrupted waitpid is the program's to see */
+    (void)sigemptyset(&sa.sa_mask);
+    intr_seen = 0;
+    intr_seen_pid = 0;
+    (void)sigaction(SIGCHLD, &sa, &old);
+    int ok = 1, rounds = 0, eintr = 0, unseen = 0;
+    for (int i = 0; i < INTR_ROUNDS && ok; i++) {
+        pid_t p = fork();
+        if (p == 0) {
+            _exit(i & 0x3f);
+        }
+        int st = -1;
+        errno = 0;
+        pid_t w = p > 0 ? waitpid(p, &st, 0) : -1; /* once */
+        if (p > 0 && w < 0 && errno == EINTR) {
+            eintr++;
+            w = reap(p, &st, 0); /* (so that the rounds go on) */
+        } else if (w == p && intr_seen_pid != p) {
+            unseen++; /* waitpid returned the child before its SIGCHLD's handler ran */
+        }
+        ok = p > 0 && w == p && WIFEXITED(st) && WEXITSTATUS(st) == (i & 0x3f);
+        rounds += ok;
+    }
+    ms(200);
+    (void)sigaction(SIGCHLD, &old, NULL);
+    check(ok && rounds == INTR_ROUNDS && eintr == 0 && unseen == 0,
+          "300 children one after another, waitpid called once for each under a SIGCHLD handler without SA_RESTART: never "
+          "EINTR, the handler seen before waitpid returns each time (procstub answers a wait interrupted for its own "
+          "child's SIGCHLD with the child)");
+    note("waitpid ended by EINTR: how many of the rounds", (long)eintr, (long)rounds);
+    note("waitpid returned the child before its SIGCHLD's handler ran: how many; SIGCHLD taken in all", (long)unseen,
+         (long)intr_seen);
+}
+
 static void test_deaf(void)
 {
     at = "deaf";
@@ -1757,6 +1824,7 @@ int fork_mode(const char *mode)
     test_msgport();
     test_sigchld();
     test_sigchld_wait();
+    test_sigchld_intr();
     test_deaf();
     test_kill();
     test_portcell();

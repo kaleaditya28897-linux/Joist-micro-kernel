@@ -135,3 +135,23 @@ means finding every holder: what 0022 avoids by killing the object.
 - **Performance:** the reason it exists; measured against RPCs to `mm`
   before Phase 5's exit, as 0008 asks. Performance does not buy anything
   from 1-4 here.
+
+## Amendment, 2027-01-02: a fork's regions when mm has no run that long (accepted)
+
+The point **Fork (0023)** above said: "The child gets new regions of the
+same shape, with new frames." Since Phase 7 step 9's second follow-up
+(`kreg_clone` in shorter runs) it reads: *The child gets new regions of
+the same range, ceiling and slot, its extents holding copies of the
+pages. The extents are the parent's, of the same sizes under the same
+numbers, wherever `mm` has a run that long; where it has none, the
+child's extent of that number holds the copy's first pages and the rest
+follows in further extents, in order. A page the child names as its
+parent did is the copy of the parent's, or out of range (`E_RANGE`):
+never another page. What the parent had mapped is mapped in the child
+all the same.* Two consequences, neither a fault today: a child that
+maps an inherited extent again by (extent, page), as `cowstress` and
+`mmclient`'s children do, gets `E_RANGE` for the pages past the first
+run; and a child whose region was copied in more runs has fewer extents
+left to grow by, so its `brk` can be refused earlier than its parent's.
+Region pages are still never COW-shared.
+

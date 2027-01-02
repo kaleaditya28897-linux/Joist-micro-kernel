@@ -6,7 +6,7 @@
 # crash, or the limit). At most MUTATE_JOBS (default 4) at once. As
 # glibc/test/mutate.sh.
 # Each mutant's test runs under a limit of its address space (ulimit -v,
-# MUTATE_MEM_KB KiB, default 2 GiB: the unmutated test peaks at 4 MiB), so that
+# MUTATE_MEM_KB KiB, default 256 MiB: the unmutated test peaks at 4 MiB), so that
 # a mutant that asks for memory without bound is stopped by the limit, not
 # by the host's memory. A test stopped so is counted and listed as "over
 # the memory limit", apart from "caught": it has not shown that a check
@@ -16,7 +16,7 @@
 set -u
 CC=${1:-clang}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-MEM_KB=${MUTATE_MEM_KB:-2097152}
+MEM_KB=${MUTATE_MEM_KB:-262144}
 MEMLIMIT="-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc $HERE/../../tools/mutate/memlimit.c"
 # over OUT PATTERN: the test's output has memlimit.c's line before any line
 # of a failed check (PATTERN, an extended regex).

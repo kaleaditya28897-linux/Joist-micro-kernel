@@ -398,6 +398,24 @@ static int64_t run_take(struct mm *m, uint32_t n, uint32_t i, uint32_t r)
     return -1;
 }
 
+/* The longest run of free pages in one frame that run_take would find,
+ * n at most: its length (0: no page is free). */
+static uint32_t run_longest(const struct mm *m, uint32_t n)
+{
+    uint32_t best = 0, len = 0;
+    for (uint32_t p = 0; p < m->npages && best < n; p++) {
+        const struct mm_page *g = &m->pg[p];
+        int same = len != 0 && g->frame == m->pg[p - 1u].frame;
+        if (g->refs != 0 || g->kreg != 0 || g->file != 0) {
+            len = 0; /* in use (a cached page with no mapper too) */
+            continue;
+        }
+        len = same ? len + 1u : 1u;
+        best = len > best ? len : best;
+    }
+    return best;
+}
+
 /* Pages [first, first + n) back in the pool, the last first (so they come
  * back out in order: see mm_unmap). */
 static void run_give(struct mm *m, uint32_t first, uint32_t n)
@@ -1174,9 +1192,16 @@ static int krun_flush(struct mm *m, uint32_t j, struct krun *r)
     return e == 0 ? MM_OK : MM_E_KERNEL;
 }
 
-static int kreg_copy_maps(struct mm *m, uint32_t i, uint32_t j)
+/* Where a child's extent lies in its parent's region (kreg_clone): the
+ * parent's extent and the page of it the child's extent begins at. */
+struct kpiece {
+    uint32_t ext, at;
+};
+
+static int kreg_copy_maps(struct mm *m, uint32_t i, uint32_t j, const struct kpiece *of)
 {
     const struct mm_kregion *pr = &m->kreg[i];
+    const struct mm_kregion *cr = &m->kreg[j];
     uint32_t pslot = m->task[pr->task].slot;
     uint64_t q[MM_QUERY_MAX];
     for (uint32_t x = 0; x < pr->next; x++) {
@@ -1215,7 +1240,19 @@ static int kreg_copy_maps(struct mm *m, uint32_t i, uint32_t j)
                 if (y == pr->next) {
                     return MM_E_KERNEL; /* not its extents' (the kernel's I12 says never) */
                 }
-                if (run.n != 0 && run.ext == y && run.page + run.n == page &&
+                /* The child's extent that holds the copy of that page: a
+                 * run ends where the child's extent does. */
+                uint32_t c = 0;
+                for (; c < cr->next; c++) {
+                    if (of[c].ext == y && page >= of[c].at && page - of[c].at < cr->ext[c].n) {
+                        page -= of[c].at;
+                        break;
+                    }
+                }
+                if (c == cr->next) {
+                    return MM_E_KERNEL; /* (kreg_clone copied every page) */
+                }
+                if (run.n != 0 && run.ext == c && run.page + run.n == page &&
                     run.va + run.n == va + k && run.perms == perms) {
                     run.n++;
                     continue;
@@ -1223,7 +1260,7 @@ static int kreg_copy_maps(struct mm *m, uint32_t i, uint32_t j)
                 if (krun_flush(m, j, &run) != MM_OK) {
                     return MM_E_KERNEL;
                 }
-                run = (struct krun){.ext = y, .page = page, .va = va + k, .n = 1, .perms = perms};
+                run = (struct krun){.ext = c, .page = page, .va = va + k, .n = 1, .perms = perms};
             }
             if (krun_flush(m, j, &run) != MM_OK) {
                 return MM_E_KERNEL;
@@ -1233,10 +1270,46 @@ static int kreg_copy_maps(struct mm *m, uint32_t i, uint32_t j)
     return MM_OK;
 }
 
+/* The child's region j grown by WANT pages in one run where the pool has
+ * a run that long in one frame (mm_region_grow, which makes room for them
+ * first: one walk of the pool, as a clone's extent always cost), else by
+ * the longest free run in one frame: the new extent's index in *GOT, its
+ * pages in *LEN. */
+static int kreg_piece(struct mm *m, uint32_t child, uint32_t tslot, uint32_t want, uint32_t *got, uint32_t *len)
+{
+    uint32_t n = want;
+    int e = mm_region_grow(m, child, tslot, n, got);
+    if (e == MM_E_NOMEM) {
+        /* No run that long: the longest there is. (Refused for the tree's
+         * room or the region's extents: refused again.) */
+        n = run_longest(m, want);
+        if (n == 0) {
+            return MM_E_NOMEM;
+        }
+        e = mm_region_grow(m, child, tslot, n, got);
+    }
+    *len = n;
+    return e;
+}
+
 /* The parent's region capabilities made again for the child (mm_clone):
- * the same shape and slot, extents of the same sizes holding copies, the
- * same pages mapped. A failure leaves what was made recorded as the
- * child's, for mm_task_gone. */
+ * the same range, ceiling and slot, the extents holding copies, the same
+ * pages mapped. A failure leaves what was made recorded as the child's,
+ * for mm_task_gone.
+ *
+ * The child's extents are the parent's, of the same sizes under the same
+ * numbers, wherever the pool has a run that long in one frame. Where it
+ * has none (the pool cut up: Phase 7 step 9's second follow-up; the owner,
+ * 2027-01-01) the extent's copy is taken in shorter runs, as any region of
+ * several runs is made: the child's extent of that number is the copy's
+ * first pages, as many as the longest free run holds, and the rest of the
+ * copy follows in extents after all of the parent's numbers, the parent's
+ * extents in order and each one's pages in order. So a page the child
+ * names as its parent did (extent, page) is the copy of the parent's, or
+ * past its extent's end (the kernel's E_RANGE): never another page. What
+ * the parent had mapped is mapped in the child all the same. Where even
+ * that can't be had (no free page, or more runs than a region has
+ * extents), the clone fails as before, MM_E_NOMEM. */
 static int kreg_clone(struct mm *m, uint32_t parent, uint32_t child)
 {
     for (uint32_t i = 0; i < MM_KREGIONS; i++) {
@@ -1249,17 +1322,33 @@ static int kreg_clone(struct mm *m, uint32_t parent, uint32_t child)
             return e;
         }
         uint32_t j = (uint32_t)kreg_of(m, child, pr->tslot);
+        const struct mm_kregion *cr = &m->kreg[j];
+        struct kpiece of[MM_REGION_EXTENTS];
+        uint32_t got = 0, len = 0;
+        /* Each extent's first pages, under the parent's number. */
         for (uint32_t x = 0; x < pr->next; x++) {
-            uint32_t got;
-            e = mm_region_grow(m, child, pr->tslot, pr->ext[x].n, &got);
+            e = kreg_piece(m, child, pr->tslot, pr->ext[x].n, &got, &len);
             if (e != MM_OK) {
                 return e;
             }
-            for (uint32_t k = 0; k < pr->ext[x].n; k++) {
-                memcpy(bytes(m, m->kreg[j].ext[x].page + k), bytes(m, pr->ext[x].page + k), PAGE_BYTES);
+            of[got] = (struct kpiece){.ext = x, .at = 0};
+        }
+        /* The rest of each, where its first run was shorter. */
+        for (uint32_t x = 0; x < pr->next; x++) {
+            for (uint32_t at = cr->ext[x].n; at < pr->ext[x].n; at += len) {
+                e = kreg_piece(m, child, pr->tslot, pr->ext[x].n - at, &got, &len);
+                if (e != MM_OK) {
+                    return e;
+                }
+                of[got] = (struct kpiece){.ext = x, .at = at};
             }
         }
-        e = kreg_copy_maps(m, i, j);
+        for (uint32_t c = 0; c < cr->next; c++) {
+            for (uint32_t k = 0; k < cr->ext[c].n; k++) {
+                memcpy(bytes(m, cr->ext[c].page + k), bytes(m, pr->ext[of[c].ext].page + of[c].at + k), PAGE_BYTES);
+            }
+        }
+        e = kreg_copy_maps(m, i, j, of);
         if (e != MM_OK) {
             return e;
         }

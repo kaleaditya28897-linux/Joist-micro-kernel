@@ -10,6 +10,21 @@
 #   mutate   each mutation in tools/mig-test/mutations.txt must make the
 #            round trip, or a FUZZ_TIME-second fuzz (default 20), fail
 #
+# Memory, in mutate (as the host tests' mutation sets: glibc/test/mutate.sh).
+# Every test here is built with AddressSanitizer, which a limit of the
+# address space (ulimit -v) stops at its start, so the limit is of resident
+# memory: ASan's hard_rss_limit_mb and libFuzzer's -rss_limit_mb (2048 by
+# default) and -malloc_limit_mb, each MIG_MEM_MB MiB (default 256). ASan
+# keeps freed memory back (its quarantine, 256 MiB by default: the round
+# trip's 200 seeds reach 313 MiB resident with it, of which the test's own
+# are about 30), so the quarantine is a quarter of the limit. The mutated
+# joistmig, which has no sanitizer, runs under that limit of its address
+# space, linked with tools/mutate/memlimit.c. A mutant whose generator or
+# tests are stopped by a limit has not been shown caught: it is listed as
+# "MEMLIMIT name: over the memory limit", counted apart from "caught" in
+# the last line, and fails the run as a survivor does. test and fuzz run
+# as before, without these limits.
+#
 # The Hurd's and Mach's headers come from Debian's hurd-amd64 packages, each
 # checked by SHA-256 (as tools/phase5/glibc-inventory.sh); nothing downloaded
 # is run. joistmig is built from third_party/mig.
@@ -20,6 +35,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 PORTS=https://deb.debian.org/debian-ports
 SEEDS=${SEEDS:-1000}
+MIG_MEM_MB=${MIG_MEM_MB:-256}
+MIGLIMIT=  # mutate: joistmig's link flags for memlimit.c; it then runs under the limit
+FUZZLIMIT= # mutate: the fuzzer's limits
 
 get() { # URL SHA256 FILE
     [ -f "$3" ] || curl -sSf -o "$3" "$1"
@@ -56,7 +74,14 @@ MIGSRC="joistmig.c error.c global.c header.c lexxer.c parser.c routine.c server.
 generate() { # SRC OUT
     rm -rf "$2" && mkdir -p "$2/inc"
     # shellcheck disable=SC2086
-    (cd "$1" && clang -O2 -w -I. -o "$2/joistmig" $MIGSRC)
+    (cd "$1" && clang -O2 -w -I. -o "$2/joistmig.bin" $MIGSRC $MIGLIMIT)
+    if [ -n "$MIGLIMIT" ]; then
+        printf '#!/bin/sh\nulimit -v %s\nexec "$(dirname "$0")/joistmig.bin" "$@"\n' "$((MIG_MEM_MB * 1024))" \
+            > "$2/joistmig"
+        chmod +x "$2/joistmig"
+    else
+        mv "$2/joistmig.bin" "$2/joistmig"
+    fi
     cp "$3" "$2/inc/joist_mig.h"
     cp "$here/jt.h" "$here/transport.c" "$here/fuzz_demux.c" "$2/inc/"
     for d in io fs fsys exec; do
@@ -90,7 +115,8 @@ fuzz() { # DIR SECONDS
         cc_hurd -O1 -fsanitize=fuzzer-no-link,address,undefined "$1" "$f" "$1/fz/$(basename "$f" .c).o" || return 1
     done
     clang -fsanitize=fuzzer,address,undefined -o "$1/fuzz" "$1"/fz/*.o || return 1
-    "$1/fuzz" -max_total_time="$2" -max_len=4400 -artifact_prefix="$1/" "$1/corpus" > "$1/fuzz.log" 2>&1
+    # shellcheck disable=SC2086
+    "$1/fuzz" -max_total_time="$2" -max_len=4400 $FUZZLIMIT -artifact_prefix="$1/" "$1/corpus" > "$1/fuzz.log" 2>&1
 }
 
 sysroot
@@ -121,6 +147,12 @@ dtor() { # DIR OPT
     "$1/d/dtor"
 }
 
+# over LOG: a limit of memory stopped what wrote the log (ASan's "HARD rss
+# limit exhausted", libFuzzer's "out-of-memory", memlimit.c's line).
+over() {
+    grep -a -q 'rss limit exhausted\|libFuzzer: out-of-memory\|^memlimit: over the memory limit' "$1" 2> /dev/null
+}
+
 case $mode in
 test)
     generate "$MIG" "$W/gen" "$repo/user/lib/joist_mig.h"
@@ -138,7 +170,11 @@ fuzz)
     fuzz "$W/gen" "${FUZZ_TIME:-60}" && tail -1 "$W/gen/fuzz.log" && echo "fuzz: no crash"
     ;;
 mutate)
-    fail=0
+    MIGLIMIT="-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc $repo/tools/mutate/memlimit.c"
+    FUZZLIMIT="-rss_limit_mb=$MIG_MEM_MB -malloc_limit_mb=$MIG_MEM_MB"
+    ASAN_OPTIONS=${ASAN_OPTIONS:+$ASAN_OPTIONS:}hard_rss_limit_mb=$MIG_MEM_MB:quarantine_size_mb=$((MIG_MEM_MB / 4))
+    export ASAN_OPTIONS
+    mkdir -p "$W/mut"
     grep -v '^#' "$here/mutations.txt" | grep -v '^[[:space:]]*$' | sed 's/ @@ /\x1f/g' |
     while IFS="$(printf '\037')" read -r name file from to; do
         m=$W/mut/$name
@@ -160,19 +196,41 @@ EOF
             continue
         fi
         if ! generate "$m/src" "$m/gen" "$m/joist_mig.h" > "$m/gen.log" 2>&1; then
-            echo "caught   $name: (generation fails)"
+            if over "$m/gen.log"; then
+                echo "MEMLIMIT $name: over the memory limit (joistmig)"
+            else
+                echo "caught   $name: (generation fails)"
+            fi
             continue
         fi
         if ! SEEDS=200 roundtrip "$m/gen" -O1 > "$m/rt.log" 2>&1; then
-            echo "caught   $name: $(grep -m1 'mig-test:\|ERROR\|error' "$m/rt.log" | cut -c1-90)"
+            if over "$m/rt.log"; then
+                echo "MEMLIMIT $name: over the memory limit (the round trip)"
+            else
+                echo "caught   $name: $(grep -m1 'mig-test:\|ERROR\|error' "$m/rt.log" | cut -c1-90)"
+            fi
         elif ! dtor "$m/gen" -O1 > "$m/dtor.log" 2>&1; then
-            echo "caught   $name: $(grep -m1 'dtor:\|ERROR\|error' "$m/dtor.log" | cut -c1-90)"
+            if over "$m/dtor.log"; then
+                echo "MEMLIMIT $name: over the memory limit (dtor)"
+            else
+                echo "caught   $name: $(grep -m1 'dtor:\|ERROR\|error' "$m/dtor.log" | cut -c1-90)"
+            fi
         elif ! fuzz "$m/gen" "${FUZZ_TIME:-20}"; then
-            echo "caught   $name: (the fuzzer)"
+            if over "$m/gen/fuzz.log"; then
+                echo "MEMLIMIT $name: over the memory limit (the fuzzer)"
+            else
+                echo "caught   $name: (the fuzzer)"
+            fi
         else
             echo "SURVIVED $name"
         fi
-    done
+    done > "$W/mut/results"
+    cat "$W/mut/results"
+    count=$(wc -l < "$W/mut/results")
+    caught=$(grep -c '^caught ' "$W/mut/results" || true)
+    mem=$(grep -c '^MEMLIMIT ' "$W/mut/results" || true)
+    echo "mutate: $caught of $count caught, $mem over the memory limit ($MIG_MEM_MB MiB)"
+    [ "$caught" -eq "$count" ] || exit 1
     ;;
 *)
     echo "usage: $0 WORKDIR [test|fuzz|mutate]" >&2

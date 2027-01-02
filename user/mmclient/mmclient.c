@@ -1278,6 +1278,92 @@ static volatile uint64_t *rpage(uint64_t i)
     return (volatile uint64_t *)(uintptr_t)(MMC_REGION_VA + i * J_PAGE);
 }
 
+/* N pages more for the region in slot S: MM_REQ_REGION_GROW's result. */
+static uint64_t rgrow(uint64_t s, uint64_t n)
+{
+    uint64_t x;
+    return req2(MM_REQ_REGION_GROW, s, n, 0, &x);
+}
+
+/* A fork where mm's pool has no run as long as the region's extent (Phase 7
+ * step 9's second follow-up): the child's copy is in shorter runs. The
+ * pool (mmhost.h: 256 pages, all free here, and the root has put this
+ * tree's ceiling past it) is cut up with two more regions, never mapped:
+ * one's two extents of 60 pages are taken each before a single page of the
+ * other's, then freed. What is left free: two runs of 60 pages and the
+ * pool's last 54, for an extent of 80. The child's extent 0 is then the
+ * copy's first 60 pages and its extent 1 the other 20: what the parent had
+ * mapped is mapped all the same, and a page named as the parent names it
+ * is the copy or out of range, never another page. */
+#define RC_PAGES 80u
+#define RC_FIRST 60u /* the child's extent 0 */
+static uint64_t region_cut(void)
+{
+    const uint64_t s = MMC_REGION_SLOT;
+    const uint64_t gap = MMC_REGION_SLOT + 1u;
+    const uint64_t keep = MMC_ROOT_SLOT + 1u;
+    const uint64_t lo = MMC_REGION_VA / J_PAGE;
+    const uint64_t one_w = 1u | (uint64_t)MM_W << 8;
+    if (req(MM_REQ_REGION_NEW, lo, 2u | (uint64_t)MM_W << 8, s) != MM_OK || rgrow(s, RC_PAGES) != MM_OK ||
+        j_region_map(s, 0, 0, RC_PAGES, lo, J_MAP_W) != J_OK) {
+        return 20;
+    }
+    for (uint64_t i = 0; i < RC_PAGES; i++) {
+        rpage(i)[5] = val(i, 5);
+    }
+    if (req(MM_REQ_REGION_NEW, lo + 2u * MM_SPAN, one_w, gap) != MM_OK ||
+        req(MM_REQ_REGION_NEW, lo + 3u * MM_SPAN, one_w, keep) != MM_OK) {
+        return 21;
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        if (rgrow(gap, RC_FIRST) != MM_OK || rgrow(keep, 1) != MM_OK) {
+            return 22;
+        }
+    }
+    if (rgrow(gap, RC_FIRST) != MM_E_NOMEM) {
+        return 23; /* the pool's last pages: no run of 60 */
+    }
+    if (req(MM_REQ_REGION_FREE, gap, 0, 0) != MM_OK || j_cap_delete(gap) != J_OK) {
+        return 26;
+    }
+    if (fork_kid(MMC_CHILD) != 0) {
+        return 27; /* no run of 80 pages: in shorter ones */
+    }
+    struct kid *k = &kids[nkids - 1u];
+    for (uint64_t i = 0; i < RC_PAGES; i++) {
+        if (cmd(k, MMC_C_PEEK, MMC_REGION_VA + i * J_PAGE + 5u * 8u, 0, 0) != val(i, 5)) {
+            return 28; /* mapped as its parent's, each page the copy */
+        }
+    }
+    const uint64_t at = MMC_REGION_VA + 100u * J_PAGE + 5u * 8u;
+    if (cmd(k, MMC_C_RMAP, 0, RC_FIRST - 1u, lo + 100u) != J_OK || cmd(k, MMC_C_PEEK, at, 0, 0) != val(RC_FIRST - 1u, 5) ||
+        cmd(k, MMC_C_RMAP, 0, RC_FIRST, lo + 101u) != J_E_RANGE ||
+        cmd(k, MMC_C_RMAP, 0, RC_PAGES - 1u, lo + 101u) != J_E_RANGE) {
+        return 29; /* its extent 0: the first pages, and no other page under the parent's names */
+    }
+    if (cmd(k, MMC_C_RMAP, 1, 0, lo + 102u) != J_OK || cmd(k, MMC_C_PEEK, at + 2u * J_PAGE, 0, 0) != val(RC_FIRST, 5) ||
+        cmd(k, MMC_C_RMAP, 1, RC_PAGES - RC_FIRST - 1u, lo + 103u) != J_OK ||
+        cmd(k, MMC_C_PEEK, at + 3u * J_PAGE, 0, 0) != val(RC_PAGES - 1u, 5) ||
+        cmd(k, MMC_C_RMAP, 1, RC_PAGES - RC_FIRST, lo + 104u) != J_E_RANGE ||
+        cmd(k, MMC_C_RMAP, 2, 0, lo + 104u) == J_OK) {
+        return 30; /* its extent 1: the rest, and no more */
+    }
+    rpage(RC_FIRST)[5] = 7;
+    if (cmd(k, MMC_C_PEEK, MMC_REGION_VA + RC_FIRST * J_PAGE + 5u * 8u, 0, 0) != val(RC_FIRST, 5) ||
+        j_region_map(s, 0, RC_PAGES - 1u, 1, lo + 100u, 0) != J_OK || rpage(100)[5] != val(RC_PAGES - 1u, 5)) {
+        return 31; /* never shared; the parent's own extent as it was */
+    }
+    if (end_kid(k) != 0) {
+        return 32;
+    }
+    nkids -= 2u; /* this child and region_test's */
+    if (req(MM_REQ_REGION_FREE, keep, 0, 0) != MM_OK || j_cap_delete(keep) != J_OK ||
+        req(MM_REQ_REGION_FREE, s, 0, 0) != MM_OK || j_cap_delete(s) != J_OK) {
+        return 33;
+    }
+    return 0;
+}
+
 /* A region asked of mm, grown and mapped here by its capability alone;
  * a fork's child has its own copy at the same slot; freed, and the slot
  * takes another. The root looks at mm's records at each pause. */
@@ -1342,9 +1428,9 @@ static uint64_t region_test(struct work *w)
     }
     pause_for_root(w, 3); /* two tasks, 8 region pages each */
     if (end_kid(k) != 0) {
-        return 13;
+        return 13; /* (its number not used again, region_cut's child has the next: its
+                    * work page stays mapped here) */
     }
-    nkids--;
     if (req(MM_REQ_REGION_FREE, s, 0, 0) != MM_OK || j_region_map(s, 0, 0, 1, lo + 100u, 0) != J_E_GONE ||
         req(MM_REQ_REGION_FREE, s, 0, 0) != MM_E_STATE) {
         return 14;
@@ -1353,6 +1439,10 @@ static uint64_t region_test(struct work *w)
         return 15;
     }
     pause_for_root(w, 5); /* one task, no region pages */
+    uint64_t cut = region_cut();
+    if (cut != 0) {
+        return cut;
+    }
     if (req(MM_REQ_REGION_NEW, lo, two_w, s) != MM_OK || req2(MM_REQ_REGION_GROW, s, 1, 0, &x) != MM_OK ||
         j_region_map(s, 0, 0, 1, lo, J_MAP_W) != J_OK || rpage(0)[3] != 0) {
         return 16; /* the slot again, zeroed pages: kept at the exit, for mm to take back */

@@ -56,6 +56,19 @@
 #                           copy's does. GLIBCTEST and STUBFS as the
 #                           selftest has them.
 #
+# Phase 7 step 9's second follow-up (a fork refused for want of one long
+# run of mm's pool):
+#
+#   mm-clone-no-shorter-runs  servers/mm/mmlib.c: a clone asks for each
+#                           extent of a region capability in one run, as
+#                           before the mend. The `mmroot` selftest's
+#                           region client forks with the pool cut up so
+#                           that no run holds its 80-page extent
+#                           (mmclient.c's region_cut): the fork is
+#                           refused, and "mm: region ok" must not come.
+#                           Needs QEMU alone; MM_MUTANTS_CPUS as for
+#                           `mmroot-gone`.
+#
 # usage: tools/phase7/mm-mutants.sh OUT [NAME...]
 #   OUT   OUT/NAME/ gets each mutant's copy of the sources, OUT/unmutated/
 #         the copy the third is compared with. The working tree is never
@@ -212,4 +225,29 @@ newprog_mutant() {
     echo "caught   $name: unmutated '${u#"$line"}'; with it: '$(printf '%s' "${m#"$line"}" | cut -c1-150)'"
 }
 ! wanted mm-new-program-no-run || newprog_mutant || r=1
+
+# The second follow-up: the mmroot selftest in the mutant's copy must fail
+# at its region client, whose fork is refused.
+shorter_mutant() {
+    name=mm-clone-no-shorter-runs
+    copy $name
+    swap "$OUT/$name/servers/mm/mmlib.c" '        n = run_longest(m, want);' \
+        '        n = want; (void)run_longest;' || { echo "$name: NOT MADE"; return 1; }
+    t=${MM_MUTANTS_CPUS:-}mmroot
+    (cd "$OUT/$name/kernel" && sed -n '1,/^run 1 5 /p' test/selftest.sh | sed '$d' > build-fn.sh &&
+        fail=0 && . ./build-fn.sh &&
+        run "$t" 1 "mm: quota ok" "mm: region ok" "mm: all ok" "root task exited with code 0") > "$OUT/$name/selftest.out" 2>&1
+    first=$(head -1 "$OUT/$name/selftest.out")
+    case $first in
+    *"BUILD FAILED"*) echo "$name: DID NOT BUILD ($OUT/$name/selftest.out)"; return 1 ;;
+    *SKIPPED*) echo "$name: NOT RUN: $first"; return 1 ;;
+    esac
+    if grep -a -q "mm: quota ok" "$OUT/$name/selftest.out" && ! grep -a -q "mm: region ok" "$OUT/$name/selftest.out" &&
+        grep -a -q "mm: FAILED: the region client failed at the end" "$OUT/$name/selftest.out"; then
+        echo "caught   $name: $first; $(grep -a -m1 'mm: FAILED' "$OUT/$name/selftest.out" | tr -d '\r')"
+    else
+        echo "SURVIVED $name: $first"; return 1
+    fi
+}
+! wanted mm-clone-no-shorter-runs || shorter_mutant || r=1
 exit $r

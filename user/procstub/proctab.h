@@ -36,7 +36,9 @@ struct pt_errors {
  * refused or timed out (pt_notice_tried). A wait reports nothing of a
  * child whose SIGCHLD is owed or being tried: it is answered after the
  * post was tried, so no handler sees, after the wait returned, the
- * SIGCHLD of a child already waited for. */
+ * SIGCHLD of a child already waited for. One wait is answered during the
+ * try: the parent's held wait when its interrupt_operation comes
+ * (pt_wait_interrupted; the owner, 2027-01-01). */
 #define PT_CHLD_NONE 0
 #define PT_CHLD_OWED 1
 #define PT_CHLD_TRYING 2
@@ -163,6 +165,21 @@ void pt_died(struct pt_table *t, int i, int *gone, uint32_t *ngone);
  * PID: > 0 that child, -1 any, 0 any of I's group, < -1 any of group -PID.*/
 #define PT_WAIT_LATER (-1)
 int pt_wait(struct pt_table *t, int i, int32_t pid, int options, int *q, int32_t *pid_out, int *status, int *sigcode);
+
+/* I's held wait (for PID, with OPTIONS, as pt_wait's) when I's
+ * interrupt_operation comes (the owner, 2027-01-01): while a child's
+ * SIGCHLD is being tried, the interrupt is, as far as anyone here can
+ * know, the parent's signal thread taking that very SIGCHLD, whose handler
+ * runs before the wait returns to the program. So a child the wait
+ * matches whose SIGCHLD is being tried, a zombie or (WUNTRACED) a stop
+ * not reported before, is reported as pt_wait reports one: 0. Otherwise
+ * PT_WAIT_LATER, whatever the options: nothing is changed, and the wait
+ * is the caller's to answer EINTR. A child whose SIGCHLD is owed and not
+ * yet being tried, or owes none, is not this call's: the first has its
+ * post still to come, the second was reported to every wait it matched
+ * when its try ended. einval as pt_wait. */
+int pt_wait_interrupted(struct pt_table *t, int i, int32_t pid, int options, int *q, int32_t *pid_out, int *status,
+                        int *sigcode);
 
 /* The next parent with a SIGCHLD to send (from FROM on, round): its index,
  * the notice taken (cleared), the child's pid, si_code and si_status in

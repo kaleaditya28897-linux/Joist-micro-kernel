@@ -366,9 +366,31 @@ mm-kreg-freed-before-unmapped @@ ../servers/mm/mmlib.c @@     int done = m->k.fi
 mm-kreg-gone-keeps-pages @@ ../servers/mm/mmlib.c @@             kreg_release(m, i); @@             (void)i;
 mm-kreg-rpages-uncounted @@ ../servers/mm/mmlib.c @@     tk->rpages += (uint32_t)n; @@     (void)tk;
 mm-kreg-clone-skipped @@ ../servers/mm/mmlib.c @@     return kreg_clone(m, parent, child); @@     (void)kreg_clone; return MM_OK;
-mm-kreg-clone-not-copied @@ ../servers/mm/mmlib.c @@                 memcpy(bytes(m, m->kreg[j].ext[x].page + k), bytes(m, pr->ext[x].page + k), PAGE_BYTES); @@                 (void)k;
+mm-kreg-clone-not-copied @@ ../servers/mm/mmlib.c @@                 memcpy(bytes(m, cr->ext[c].page + k), bytes(m, pr->ext[of[c].ext].page + of[c].at + k), PAGE_BYTES); @@                 (void)k;
 mm-kreg-clone-maps-shared @@ ../servers/mm/mmlib.c @@     int e = m->k.region_map(m->k.ctx, m->kreg_slot + j, r->ext, r->page, r->n, r->va, r->perms); @@     int e = m->k.region_map(m->k.ctx, m->kreg_slot + j, r->ext, r->page, r->n, r->va, 0);
-mm-kreg-clone-run-ignores-extent @@ ../servers/mm/mmlib.c @@                 if (run.n != 0 && run.ext == y && run.page + run.n == page && @@                 if (run.n != 0 && run.page + run.n == page &&
+mm-kreg-clone-run-ignores-extent @@ ../servers/mm/mmlib.c @@                 if (run.n != 0 && run.ext == c && run.page + run.n == page && @@                 if (run.n != 0 && run.page + run.n == page &&
+# A clone's copy of an extent in shorter runs where the pool has no run that
+# long (Phase 7 step 9's second follow-up): run_longest, kreg_piece,
+# kreg_clone's two passes and kreg_copy_maps's translation.
+mm-kreg-clone-wants-one-run @@ ../servers/mm/mmlib.c @@         n = run_longest(m, want); @@         n = want; (void)run_longest;
+mm-kreg-longest-crosses-frames @@ ../servers/mm/mmlib.c @@         int same = len != 0 && g->frame == m->pg[p - 1u].frame; @@         int same = len != 0;
+mm-kreg-longest-counts-cached @@ ../servers/mm/mmlib.c @@         if (g->refs != 0 || g->kreg != 0 || g->file != 0) { @@         if (g->refs != 0 || g->kreg != 0) {
+mm-kreg-longest-counts-region-pages @@ ../servers/mm/mmlib.c @@         if (g->refs != 0 || g->kreg != 0 || g->file != 0) { @@         if (g->refs != 0 || g->file != 0) {
+mm-kreg-longest-counts-mapped @@ ../servers/mm/mmlib.c @@         if (g->refs != 0 || g->kreg != 0 || g->file != 0) { @@         if (g->kreg != 0 || g->file != 0) {
+mm-kreg-longest-single-pages @@ ../servers/mm/mmlib.c @@         len = same ? len + 1u : 1u; @@         len = 1u; (void)same;
+mm-kreg-grow-no-room-made @@ ../servers/mm/mmlib.c @@     evict_for(m, m->task[t].tree, n, MM_FOR_ANON); @@     (void)0;
+mm-kreg-clone-piece-grown-twice @@ ../servers/mm/mmlib.c @@     if (e == MM_E_NOMEM) { @@     if (e == MM_E_NOMEM || e == MM_OK) {
+mm-kreg-clone-piece-says-the-want @@ ../servers/mm/mmlib.c @@     *len = n; @@     *len = want;
+mm-kreg-clone-first-piece-of-another @@ ../servers/mm/mmlib.c @@             of[got] = (struct kpiece){.ext = x, .at = 0}; @@             of[got] = (struct kpiece){.ext = 0, .at = 0};
+mm-kreg-clone-rest-skipped @@ ../servers/mm/mmlib.c @@             for (uint32_t at = cr->ext[x].n; at < pr->ext[x].n; at += len) { @@             for (uint32_t at = pr->ext[x].n; at < pr->ext[x].n; at += len) {
+mm-kreg-clone-rest-wants-the-whole @@ ../servers/mm/mmlib.c @@                 e = kreg_piece(m, child, pr->tslot, pr->ext[x].n - at, &got, &len); @@                 e = kreg_piece(m, child, pr->tslot, pr->ext[x].n, &got, &len);
+mm-kreg-clone-rest-from-the-start @@ ../servers/mm/mmlib.c @@                 of[got] = (struct kpiece){.ext = x, .at = at}; @@                 of[got] = (struct kpiece){.ext = x, .at = 0};
+mm-kreg-clone-rest-of-another @@ ../servers/mm/mmlib.c @@                 of[got] = (struct kpiece){.ext = x, .at = at}; @@                 of[got] = (struct kpiece){.ext = 0, .at = at};
+mm-kreg-clone-copy-unshifted @@ ../servers/mm/mmlib.c @@ bytes(m, pr->ext[of[c].ext].page + of[c].at + k), PAGE_BYTES); @@ bytes(m, pr->ext[of[c].ext].page + k), PAGE_BYTES);
+mm-kreg-clone-copy-of-its-own-number @@ ../servers/mm/mmlib.c @@ bytes(m, pr->ext[of[c].ext].page + of[c].at + k), PAGE_BYTES); @@ bytes(m, pr->ext[c < pr->next ? c : 0].page + of[c].at + k), PAGE_BYTES);
+mm-kreg-clone-maps-unshifted @@ ../servers/mm/mmlib.c @@                         page -= of[c].at; @@                         (void)0;
+mm-kreg-clone-maps-any-extent @@ ../servers/mm/mmlib.c @@                     if (of[c].ext == y && page >= of[c].at && page - of[c].at < cr->ext[c].n) { @@                     if (page >= of[c].at && page - of[c].at < cr->ext[c].n) {
+mm-kreg-clone-maps-piece-unbounded @@ ../servers/mm/mmlib.c @@                     if (of[c].ext == y && page >= of[c].at && page - of[c].at < cr->ext[c].n) { @@                     if (of[c].ext == y && page >= of[c].at) {
 # Phase 5 step 4: mm's trees (0028).
 mm-tree-ceiling-ignored @@ ../servers/mm/mmlib.c @@     if (n > m->nfree || n > top || g->pages + g->tables > top - n) { @@     if (n > m->nfree || (top == 0 && n != 0)) {
 mm-tree-reserve-ignored @@ ../servers/mm/mmlib.c @@     return m->nfree - n >= unused_all(m) - own; @@     return own <= n;

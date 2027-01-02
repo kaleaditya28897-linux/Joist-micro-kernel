@@ -11,7 +11,22 @@
 # MUTATE_TIMEOUT=s bounds each mutant's test run (default 3600): one that runs
 # longer is reported as TIMEOUT and fails the check, as a survivor does; a
 # hang is not a catch, since it may be a test that never reaches its check.
+# Each mutant's test runs under a limit of its address space (ulimit -v,
+# MUTATE_MEM_KB KiB, default 256 MiB: the unmutated tests peak at 53 MiB), so
+# that a mutant that asks for memory without bound is stopped by the limit,
+# not by the host's memory. A test stopped so is counted and listed as "over
+# the memory limit", apart from "caught": it has not shown that a check
+# catches the mutant (tools/mutate/memlimit.c says when an allocation was
+# refused; "over" is that line before any failed check). The summary says
+# how many, and they fail the run as a survivor does. As the host tests'
+# sets (glibc/test/mutate.sh).
 set -u
+# over OUT: the test's output has memlimit.c's line before any line of a
+# failed check.
+over() {
+    [ "$(awk '/^memlimit: over the memory limit/ { print "over"; exit }
+        /failed: |^FAIL |seed .* step/ { print "check"; exit }' "$1")" = over ]
+}
 if [ "${1:-}" = "--one" ]; then
     # Worker: mutation number $2 of the list in $MUT_WORK/list.
     n=$2
@@ -43,12 +58,14 @@ open(p, 'w').write(s.replace(a, b, 1))
 PY
     then
         echo "STALE  $name: text not found in $file" > "$res"
-    elif ! make -s -C "$w/model" CC="$MUT_CC" build/plain/run-tests > "$w/build.log" 2>&1; then
+    elif ! make -s -C "$w/model" CC="$MUT_CC" MEMLIMIT="$MUT_MEMLIMIT" build/plain/run-tests > "$w/build.log" 2>&1; then
         echo "STALE  $name: mutant does not build" > "$res"
-    elif timeout "${MUTATE_TIMEOUT:-3600}" "$w/model/build/plain/run-tests" > "$w/out" 2>&1; then
+    elif (ulimit -v "$MUT_MEM_KB" && timeout "${MUTATE_TIMEOUT:-3600}" "$w/model/build/plain/run-tests") > "$w/out" 2>&1; then
         echo "SURVIVED $name" > "$res"
     elif [ $? -eq 124 ]; then
         echo "TIMEOUT $name: the tests ran over ${MUTATE_TIMEOUT:-3600} s" > "$res"
+    elif over "$w/out"; then
+        echo "MEMLIMIT $name: over the memory limit: $(grep -m1 '^memlimit: ' "$w/out" | cut -c33-110)" > "$res"
     else
         echo "caught $name: $( (grep -m1 'seed .* step' "$w/out" || grep -m1 'failed:' "$w/out") | sed 's/^ *//' | cut -c1-110)" > "$res"
     fi
@@ -59,7 +76,9 @@ fi
 MUT_CC=${1:-clang}
 MUT_HERE=$(cd "$(dirname "$0")/.." && pwd)
 MUT_WORK=$(mktemp -d)
-export MUT_CC MUT_HERE MUT_WORK
+MUT_MEM_KB=${MUTATE_MEM_KB:-262144}
+MUT_MEMLIMIT="-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc $MUT_HERE/../tools/mutate/memlimit.c"
+export MUT_CC MUT_HERE MUT_WORK MUT_MEM_KB MUT_MEMLIMIT
 trap 'rm -rf "$MUT_WORK"' EXIT
 mkdir -p "$MUT_WORK/res"
 # The selected mutations, one per line, fields separated by \037.
@@ -88,10 +107,14 @@ if [ -n "${MUTATE_ONLY:-}" ]; then
     cat "$MUT_WORK/stale"
     [ -s "$MUT_WORK/stale" ] && fail=1
 fi
+caught=0
+mem=0
 for r in "$MUT_WORK"/res/*; do
     [ -f "$r" ] || continue
     cat "$r"
-    grep -q '^caught ' "$r" || fail=1
+    if grep -q '^caught ' "$r"; then caught=$((caught + 1)); else fail=1; fi
+    if grep -q '^MEMLIMIT ' "$r"; then mem=$((mem + 1)); fi
 done
 [ "$(ls "$MUT_WORK/res" | wc -l)" -eq "$count" ] || { echo "mutate: only $(ls "$MUT_WORK/res" | wc -l) of $count mutations reported"; fail=1; }
+echo "mutate: $caught of $count caught, $mem over the memory limit ($MUT_MEM_KB KiB)"
 exit $fail

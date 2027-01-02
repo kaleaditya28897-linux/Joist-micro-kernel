@@ -491,6 +491,20 @@
 #                           dies is answered only when something else
 #                           happens: the fork selftest stands still)
 #
+# Phase 7 step 9's second follow-up (a wait interrupted for its own child's
+# SIGCHLD is answered with the child); it must fail the `fork` selftest:
+#
+#   procstub-interrupted-wait-eintr  user/procstub/procstub.c: a held wait
+#                           whose caller is interrupted is answered EINTR
+#                           whatever its children owe, as until
+#                           2027-01-01 (the fork selftest's "300 children
+#                           ... waitpid called once for each under a
+#                           SIGCHLD handler without SA_RESTART": with
+#                           main's procstub EINTR 300, 300 and 300 of 300
+#                           on 1, 2 and 4 CPUs under KVM; the host test's
+#                           part: user/procstub/test/mutations.txt's
+#                           intr-* mutations)
+#
 # and a build that is no mutant, made only when named, for the measurement
 # of what an open costs without its io_stat (with it the `recover`
 # selftest fails as with recover-open-no-stat: the file's record has no
@@ -1194,10 +1208,9 @@ PAUSE_ON='#define JOIST_SIG_TEST_PAUSE 1'
 
   /* Post the signal to a global receiver thread' || r=1
 ! wanted procstub-wait-before-sigchld || procstub_mutant procstub-wait-before-sigchld proctab.c \
-    '        if (c->chld != PT_CHLD_NONE) {
-            continue; /* its SIGCHLD first: nothing of it to report yet */
-        }
-' '' '            me->notice = 0;
+    '        if (c->chld != (interrupted ? PT_CHLD_TRYING : PT_CHLD_NONE)) {
+' '        if (interrupted && c->chld != PT_CHLD_TRYING) {
+' '            me->notice = 0;
             me->late = 0;
 ' '' || r=1
 ! wanted procstub-tried-waits-not-answered || procstub_mutant procstub-tried-waits-not-answered procstub.c \
@@ -1209,6 +1222,10 @@ PAUSE_ON='#define JOIST_SIG_TEST_PAUSE 1'
         }
     }
     return NULL;' || r=1
+! wanted procstub-interrupted-wait-eintr || procstub_mutant procstub-interrupted-wait-eintr procstub.c \
+    '                if (held[h].kind == HELD_WAIT &&
+' '                if (0 && held[h].kind == HELD_WAIT &&
+' || r=1
 # (No mutant: only when named.)
 named() { [ "$ONLY" != "  " ] && wanted "$1"; }
 ! named recover-no-stat-at-open || glibc_mutant recover-no-stat-at-open joist-recover.h \

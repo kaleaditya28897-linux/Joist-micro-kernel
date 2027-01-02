@@ -86,11 +86,16 @@ SAN_small := -DJW_FIRST=4u -DJW_RUNS=5u -DJOIST_MAX_OBJECTS=32u -DJOIST_MAX_THRE
 
 all: test
 
+# test/mutate.sh's alone: a mutant's tests are linked with
+# tools/mutate/memlimit.c, which says when an allocation is refused under
+# the run's memory limit.
+MEMLIMIT ?=
+
 # $(1): variant name, $(2): extra flags
 define variant
 $(BUILD)/$(1)/run-tests: $(SRC) $(TESTS) $(RUNNER) $(EXEC) $(STAMP) $(wildcard ../kernel/include/joist/core.h $(CORE)/*.h test/*.h $(MM)/*.h $(JNAMES)/*.h)
 	@mkdir -p $$(@D)
-	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(2) $$(SRC) $$(TESTS) $$(RUNNER) $$(EXEC) -o $$@ -lpthread
+	$$(CC) $$(CSTD) $$(OPT) $$(WARN) $$(CPPFLAGS) $(2) $$(SRC) $$(TESTS) $$(RUNNER) $$(EXEC) $$(MEMLIMIT) -o $$@ -lpthread
 endef
 
 $(eval $(call variant,plain,))

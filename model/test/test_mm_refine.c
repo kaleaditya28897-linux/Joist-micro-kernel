@@ -465,7 +465,7 @@ static struct {
     unsigned long writes;
     unsigned long cow_copies;    /* write faults on a present page that took a new page */
     unsigned long clones, shares, unmaps, protects, exits, refused;
-    unsigned long rnew, rgrow, rmaps, rrefused, runmaps, rprotects, rreads, rwrites, rfrees, rclones;
+    unsigned long rnew, rgrow, rmaps, rrefused, runmaps, rprotects, rreads, rwrites, rfrees, rclones, rsplit;
     unsigned long trefused, tclones_refused; /* refused by a tree's limits (or a full pool) */
     unsigned long trefused_reserve; /* an anonymous page refused where a file's had room: the reserve */
     unsigned long treserve_used;    /* checks that found a tree's pages among its ceiling's last */
@@ -2130,6 +2130,78 @@ static int kin_step(void)
     return process_answers() && unwait(w) && kin_read(o, a, &d1) && kin_read(w, a, &d2);
 }
 
+/* A clone's child C has its parent I's region: the same range and ceiling,
+ * its own copies, the same pages mapped (0030). Its extents are the
+ * parent's, but where mm's pool had no run as long as one: then (mmlib.c's
+ * kreg_clone) the child's extent of that number is the copy's first pages
+ * and the rest follows in extents after all of the parent's numbers, the
+ * parent's extents in order and each one's pages in order. The sizes are
+ * read from mm; that they lay the parent's pages out by that rule is
+ * checked here, and the cells and mappings follow them. */
+static int region_cloned(uint32_t i, uint32_t c)
+{
+    ar[c] = ar[i];
+    if (!ar[i].has) {
+        return 1;
+    }
+    cov.rclones++;
+    const struct mm_kregion *g = kreg_of_task(c);
+    if (g == NULL || g->next < ar[i].next) {
+        WRONG("clone(task %u into %u): the child's region has %u extents, its parent's %u", i, c,
+              g != NULL ? g->next : 0u, ar[i].next);
+    }
+    struct {
+        uint32_t ext, at;
+    } of[MM_REGION_EXTENTS];
+    uint32_t next = ar[i].next;
+    for (uint32_t x = 0; x < ar[i].next; x++) {
+        if (g->ext[x].n == 0 || g->ext[x].n > ar[i].n[x]) {
+            WRONG("clone(task %u into %u): extent %u has %u pages, its parent's %u", i, c, x, g->ext[x].n,
+                  ar[i].n[x]);
+        }
+        of[x].ext = x;
+        of[x].at = 0;
+    }
+    for (uint32_t x = 0; x < ar[i].next; x++) {
+        for (uint32_t has = g->ext[x].n; has < ar[i].n[x]; has += g->ext[next++].n) {
+            if (next == g->next || g->ext[next].n == 0 || g->ext[next].n > ar[i].n[x] - has) {
+                WRONG("clone(task %u into %u): the rest of extent %u (from page %u of %u) isn't extent %u", i, c, x,
+                      has, ar[i].n[x], next);
+            }
+            of[next].ext = x;
+            of[next].at = has;
+        }
+    }
+    if (next != g->next) {
+        WRONG("clone(task %u into %u): the child's region has %u extents, its parent's pages fill %u", i, c, g->next,
+              next);
+    }
+    cov.rsplit += next != ar[i].next;
+    ar[c].next = next;
+    memset(ar[c].cell, 0, sizeof ar[c].cell);
+    for (uint32_t y = 0; y < next; y++) {
+        ar[c].n[y] = g->ext[y].n;
+        for (uint32_t q = 0; q < ar[c].n[y]; q++) {
+            uint32_t from = ar[i].cell[of[y].ext][of[y].at + q];
+            ar[c].cell[y][q] = from != 0 ? cell_new(cell[from]) : 0;
+        }
+    }
+    for (uint64_t a = 0; a < RN; a++) {
+        struct rmapped *r = &ar[c].map[a];
+        if (!r->present) {
+            continue;
+        }
+        for (uint32_t y = 0; y < next; y++) {
+            if (of[y].ext == ar[i].map[a].ext && r->page >= of[y].at && r->page - of[y].at < ar[c].n[y]) {
+                r->ext = (uint8_t)y;
+                r->page -= of[y].at;
+                break;
+            }
+        }
+    }
+    return 1;
+}
+
 static int step(void)
 {
     for (unsigned g = 0; g < NT; g++) {
@@ -2315,15 +2387,7 @@ static int step(void)
         cov.kprivate += pr != 0;
         cov.kcopied += co != 0;
         /* Its region: the same shape and mappings, its own copies (0030). */
-        ar[c] = ar[i];
-        for (uint32_t x = 0; x < ar[c].next; x++) {
-            for (uint32_t q = 0; q < ar[c].n[x]; q++) {
-                uint32_t *cl = &ar[c].cell[x][q];
-                *cl = *cl != 0 ? cell_new(cell[*cl]) : 0;
-            }
-        }
-        cov.rclones += ar[i].has != 0;
-        return 1;
+        return region_cloned(i, c);
     }
     case 13: { /* share with another live task: from a page in a region, a short run */
         a = pick_used(i, 0);
@@ -2555,9 +2619,10 @@ JT_TEST(mm_refines_the_abstract_machine)
             cov.protects, cov.exits, cov.refused);
     fprintf(stderr,
             "  coverage mm regions: %lu made, %lu grown, %lu maps, %lu unmaps, %lu protects, %lu reads "
-            "of written pages, %lu writes, %lu faults refused, %lu frees, %lu cloned\n",
+            "of written pages, %lu writes, %lu faults refused, %lu frees, %lu cloned (%lu in more runs than "
+            "the parent's)\n",
             cov.rnew, cov.rgrow, cov.rmaps, cov.runmaps, cov.rprotects, cov.rreads, cov.rwrites,
-            cov.rrefused, cov.rfrees, cov.rclones);
+            cov.rrefused, cov.rfrees, cov.rclones, cov.rsplit);
     fprintf(stderr, "  coverage mm trees: %lu faults and %lu clones refused at a tree's limits\n",
             cov.trefused, cov.tclones_refused);
     fprintf(stderr,

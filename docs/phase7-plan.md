@@ -2781,3 +2781,21 @@ found and proposed by this step (recommended), or left to the exit run?
   `raise (SIGCHLD)` and (9) `si_uid` in Phase 8; (10) known. The "to do"
   items go to a second follow-up.
 
+### Step 9's second follow-up: the interrupted wait, a clone in shorter runs, every mutation set under 256 MiB (2027-01-02)
+
+Done: (1) `procstub` answers a held wait with the child, not `EINTR`, when the waiter's `interrupt_operation` comes while that child's `SIGCHLD` is being tried (`pt_wait_interrupted`; glibctest `fork` test 5c: `EINTR` 0 of 300 on 1, 2, 4 CPUs where `main` had 300; 8 mutations, 2 Joist-level mutants); an interrupt for another signal in that window cannot be told apart and is answered the same (open: the signal's number in the protocol, or accepted). (2) mm's `kreg_clone` takes a child's extent in shorter runs where the pool has no run that long (5 model tests, 20 mutations, an `mmroot` test and its mutant); **it does not mend `malloc/tst-mallocfork3`** (FAIL 6 of 6 as on `main`): glibc's full-grown break has all 8 extents, so its copy has none to spare (open: mm keeping long runs whole, a child's region laid out anew, or more extents). (3), (4) every mutation set runs under 256 MiB (the four host sets, the model's, mig-test's with ASan's quarantine at 64 MiB there), "over the memory limit" counted apart; unmutated peaks 2.4 to 155 MiB. (5) All runs from the final tree: `exitprog` 180 of 180 and `-j 4` 60 of 60 boots; `exec`, `recover`, `fork`, `signals` 30 of 30; glibc's six sets unchanged from the first follow-up; mutation sets 147, 115, 38, 52, 39 and the model's 618 of 618; `make -C kernel check` exit 0, 197 selftests ok. Found on the way, both on `main` too and open: **a process whose window region's capability is in slot 128 or above cannot fork** (mm gives the child its regions before `_Fork` adds the child's capability leaves; the `fork` selftest fails about 1 boot in 40 on 4 CPUs: 4 of 150 on `main`, 3 of 150 with the tree); **mm's page-fault path is 25% slower when `fault_core` lies at 0 modulo 64** (`filesbench`'s fault on a cached page 9400 against 7500 TSC counts; `main`'s own code shows it with `-falign-functions=64`; this tree's mm lies so in that build). `forkbench` with 64 MiB is 3.5% slower than `main`'s and follows the longer glibctest binary, not mm or `procstub`. 0030's sentence on a fork's regions needs the amendment proposed in the findings.
+
+**The owner's answers (2027-01-02), each as recommended:** (1) mm keeps
+its long runs whole (single pages from short runs first), measured with
+`malloc/tst-mallocfork3`: to do; (2) an interrupt for another signal in
+the window is accepted until Phase 8's `proc`; (3) 0030 amended as
+proposed (below, in 0030); (4) mig-test's quarantine of 64 MiB, the
+limits in `mutate` only, and `run.sh mutate`'s exit status confirmed;
+(6) the window region in slot 128 or above: mm adds a child's missing
+capability leaf itself where the give finds it absent (the child's quota
+pays; an amendment of 0023's clone and 0036's leaves to be written with
+it), `_Fork.c` taking `E_OCCUPIED` from its own `cspace_grow` as done:
+to do; (7) the fault path's dependence on where it is linked found and
+removed, or its alignment pinned: to do. The "to do" items go to a third
+follow-up.
+
